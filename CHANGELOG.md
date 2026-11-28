@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.prefetch_related("content_object")`, and `drift` and `migration-risk`
   ignore it, since Django never writes it to a migration.
 
+- **A method or property shadowing an abstract field is not treated as a column.**
+  Django skips copying an abstract base's field when the subclass body binds
+  that name itself, including a `def name` / `@property def name` override.
+  orm-lens still copied it, so `drift` reported "declared but never migrated"
+  and `migration-risk` rated the matching `RemoveField` as a critical
+  `remove_field_still_referenced`. Methods directly in the class body now hide
+  the inherited field like `name = None` does; `def __str__`, nested classes
+  and definitions inside an `if` block change nothing. Fixes
+  [#376](https://github.com/FROWNINGdev/orm-lens/issues/376).
+
 ## [py-1.18.5] - 2026-11-27
 
 > Findings in GitLab merge requests; treebeard columns in drift.
@@ -41,6 +51,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. Refs #81 ([#361](https://github.com/FROWNINGdev/orm-lens/pull/361)).
 
 ### Fixed
+
+- **Signal names drop the non-package `src.` prefix in a src layout.** A
+  project that keeps its packages under `src/` (pretalx, for example) had
+  every handler and custom signal named `src.pretalx...`, which is not
+  importable and does not match the names in the code. The module path now
+  starts at the topmost directory that is a package, so
+  `src/shop/receivers.py` becomes `shop.receivers`. File locations are
+  unchanged. Fixes #378.
+
+- **Test classes named like models are not models.** A class such as
+  `class Book(TestCase)` was kept as a second, empty `Book` model because
+  model detection matched the class name, not its bases. `list` showed both,
+  and `drift` compared migrations with the empty test class, producing a
+  blocking "declared, but no migration creates it" for BookWyrm's test
+  classes. Test-case bases (`TestCase`, `TransactionTestCase`,
+  `SimpleTestCase`, `LiveServerTestCase`, DRF `APITestCase`, and project
+  `*TestCase` bases) are now treated as non-model tails. Fixes #371.
+
+- **migration-risk lowers the confidence of `AddField` findings with unpacked
+  field options.** When `**options` may supply `null=True` or a default,
+  `add_field_not_null_no_default` reports `warning/low` and explains which
+  option is uncertain. Fixes #375.
 
 - **drift sees the columns of treebeard and tree-queries bases.** A model on
   `treebeard`'s `MP_Node` or `NS_Node`, or on `tree_queries`' `TreeNode`,
