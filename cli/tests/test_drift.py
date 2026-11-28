@@ -608,6 +608,47 @@ class DetectDriftTest(unittest.TestCase):
 
         self.assertEqual(detect_drift(self.root).drifted, [])
 
+    def test_parent_link_through_abstract_classes(self) -> None:
+        blog = self.root / "blog"
+        (blog / "models.py").write_text(
+            "from django.db import models\n\n"
+            "class Status(models.Model):\n"
+            "    content = models.TextField()\n"
+            "\n"
+            "class BookStatus(Status):\n"
+            "    book = models.CharField(max_length=100)\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class RatedStatus(BookStatus):\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class Comment(BookStatus):\n"
+            "    pass\n"
+            "\n"
+            "class Review(RatedStatus):\n"
+            "    pass\n"
+            "\n"
+            "class TimeStamped(models.Model):\n"
+            "    created = models.DateTimeField()\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class Note(TimeStamped):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+
+        models = {
+            model.name: model
+            for app in scan_workspace(str(self.root)).apps
+            for model in app.models
+        }
+        self.assertEqual(models["Comment"].implicit_parent_links, {"status_ptr"})
+        self.assertEqual(models["Review"].implicit_parent_links, {"status_ptr"})
+        self.assertEqual(models["Note"].implicit_parent_links, set())
+
     def test_explicit_parent_link_uses_effective_meta_app_label(self) -> None:
         blog = self.root / "blog"
         (blog / "models.py").write_text(

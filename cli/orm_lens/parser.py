@@ -2267,22 +2267,23 @@ def _attach_implicit_parent_links(
             concrete[model_key(model)] = model
 
     def concrete_key(parent: ParsedModel) -> tuple[Path, str] | None:
-        pending = [model_key(parent)]
+        pending = [parent]
         visited: set[tuple[Path, str]] = set()
         resolved: set[tuple[Path, str]] = set()
         while pending:
-            key = pending.pop()
+            node = pending.pop()
+            key = model_key(node)
             if key in visited:
                 continue
             visited.add(key)
             if key in concrete:
                 resolved.add(key)
-            elif key in proxies:
-                proxy = proxies[key]
-                for base in proxy.base_classes:
-                    ancestor = resolver.resolve(Path(proxy.file_path), base)
+            elif key in proxies or _is_abstract(node):
+                # Neither has a table of its own, so the parent is further up.
+                for base in node.base_classes:
+                    ancestor = resolver.resolve(Path(node.file_path), base)
                     if ancestor is not None:
-                        pending.append(model_key(ancestor))
+                        pending.append(ancestor)
         return next(iter(resolved)) if len(resolved) == 1 else None
 
     for model in concrete.values():

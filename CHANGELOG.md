@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **drift: multi-table inheritance through an abstract class keeps
+  `<parent>_ptr`.** For `Comment(BookStatus)`, where `BookStatus(Status)` is
+  abstract and `Status` is concrete, Django adds `status_ptr` to `Comment`,
+  but `drift` reported the migrated column as no longer declared. The
+  implicit parent link is now looked up through abstract classes, as it
+  already was through proxy models.
+
 - **nplusone: a `GenericForeignKey` gets `prefetch_related`, not
   `select_related`.** The parsers did not record
   `content_object = GenericForeignKey(...)`, so a loop over a reverse manager
