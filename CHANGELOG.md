@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A method or property shadowing an abstract field is not treated as a column.**
+  Django skips copying an abstract base's field when the subclass body binds
+  that name itself, including a `def name` / `@property def name` override.
+  orm-lens still copied it, so `drift` reported "declared but never migrated"
+  and `migration-risk` rated the matching `RemoveField` as a critical
+  `remove_field_still_referenced`. Methods directly in the class body now hide
+  the inherited field like `name = None` does; `def __str__`, nested classes
+  and definitions inside an `if` block change nothing. Fixes
+  [#376](https://github.com/FROWNINGdev/orm-lens/issues/376).
+
+## [py-1.18.5] - 2026-11-27
+
+> Findings in GitLab merge requests; treebeard columns in drift.
+
 ### Added
 
 - **`--format gitlab`: GitLab Code Quality reports.** `migration-risk`,
@@ -18,12 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new. Ready-made jobs live in `templates/migration-risk.yml` and
   `templates/nplusone.yml`; they take `spec:inputs` (stage, Python version,
   orm-lens version, path, severity or confidence, extra arguments) and work
-  through `include:remote` or as a CI/CD component.
+  through `include:remote` or as a CI/CD component ([#381](https://github.com/FROWNINGdev/orm-lens/pull/381)).
 
 - **Simplified Chinese translations for the queryset rules.** The documentation
   for `DOL001` through `DOL007` is now available in Simplified Chinese and
   linked from the locale index, the Chinese README and the complete rule
-  reference. Refs #81.
+  reference. Refs #81 ([#361](https://github.com/FROWNINGdev/orm-lens/pull/361)).
 
 ### Fixed
 
@@ -35,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   classes. Test-case bases (`TestCase`, `TransactionTestCase`,
   `SimpleTestCase`, `LiveServerTestCase`, DRF `APITestCase`, and project
   `*TestCase` bases) are now treated as non-model tails. Fixes #371.
+
+- **migration-risk lowers the confidence of `AddField` findings with unpacked
+  field options.** When `**options` may supply `null=True` or a default,
+  `add_field_not_null_no_default` reports `warning/low` and explains which
+  option is uncertain. Fixes #375.
 
 - **drift sees the columns of treebeard and tree-queries bases.** A model on
   `treebeard`'s `MP_Node` or `NS_Node`, or on `tree_queries`' `TreeNode`,
@@ -52,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new length make the migration fail the same way. The rule now covers
   Django's CharField subclasses and project fields named like them
   (`LowercaseCharField`); `TextField` stays out, as its `max_length` does
-  not reach the column.
+  not reach the column ([#367](https://github.com/FROWNINGdev/orm-lens/pull/367)).
 
 - **A one-line `class Meta: abstract = True` is read**.
   Only the lines below `class Meta:` were parsed, so options written on the
@@ -61,20 +82,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed with "declared, but no migration creates it" for the base and
   "migrated but no longer declared" for the inherited columns. Options after
   the colon (`proxy = True`, `db_table = "items"`, several separated by `;`)
-  are now read like the indented ones.
+  are now read like the indented ones ([#366](https://github.com/FROWNINGdev/orm-lens/pull/366)).
 
 - **`er --format d2` quotes names D2 reserves.** A column named `width`,
   `height`, `label`, `link`, `icon` or another D2 keyword was read as an
   attribute of the table, not as a row: wagtail's image `width` and `height`
   made `d2` reject the file, and a `label` column renamed the table. A model
   named `Label` or `Link` broke the same way. Such names are now quoted, as
-  the D2 docs ask.
+  the D2 docs ask ([#365](https://github.com/FROWNINGdev/orm-lens/pull/365)).
 
 - **`er` (Mermaid) draws SQLAlchemy foreign key columns.** The default
   Mermaid diagram left every SQLAlchemy foreign key column out of its table,
   so `Address` lost `user_id` and an association table keyed by two foreign
   keys (`order_id, tenant_id`) showed only `tenant_id`. They are now drawn
-  with their column type, as DBML, D2, PlantUML and DOT have since #356.
+  with their column type, as DBML, D2, PlantUML and DOT have since #356
+  ([#364](https://github.com/FROWNINGdev/orm-lens/pull/364)).
 
 - **A bare `.select_related()` no longer hides a nullable relation from DOL007
   and `nplusone`.** Django's no-argument `select_related()` follows only the
@@ -83,6 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row. Both analyzers read every relation as covered by it. When the schema
   knows the model they now report those accesses; without a schema, a bare
   `.select_related()` still covers every relation. Found in the review of
+  [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#363](https://github.com/FROWNINGdev/orm-lens/pull/363)).
 
 - **DOL001-DOL004 rewrite the whole queryset chain, and DOL003/DOL004 skip a
   flat `values_list()`.** In
@@ -94,7 +117,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.first()` on a flat `values_list()` returns the first value, which is also
   `None` when that row holds NULL, so DOL003 and DOL004 no longer flag it.
   Found in the review of
-  [#361](https://github.com/FROWNINGdev/orm-lens/pull/361).
+  [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#362](https://github.com/FROWNINGdev/orm-lens/pull/362)).
+
+## [0.22.5] - 2026-11-27
+
+> Quick fixes for count() comparisons keep the whole queryset chain.
+
+### Fixed
+
+- **DOL001-DOL004 rewrite the whole queryset chain, and DOL003/DOL004 skip a
+  flat `values_list()`.** In
+  `Order.objects.filter(user=user).order_by("-id").count() == 0` the rules
+  matched from `order_by`, so the DOL002 and DOL003 QuickFixes, which may
+  auto-apply, wrote
+  `Order.objects.filter(user=user).not order_by("-id").exists()`, a
+  SyntaxError, and the operator checks looked at the `.` before `order_by`.
+  `.first()` on a flat `values_list()` returns the first value, which is also
+  `None` when that row holds NULL, so DOL003 and DOL004 no longer flag it.
+  Found in the review of
+  [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#362](https://github.com/FROWNINGdev/orm-lens/pull/362)).
+
+
+- **A bare `.select_related()` no longer hides a nullable relation from DOL007
+  and `nplusone`.** Django's no-argument `select_related()` follows only the
+  non-null foreign keys and one-to-one fields declared on the model; a
+  nullable one and the reverse side of a one-to-one still cost a query per
+  row. Both analyzers read every relation as covered by it. When the schema
+  knows the model they now report those accesses; without a schema, a bare
+  `.select_related()` still covers every relation. Found in the review of
+  [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#363](https://github.com/FROWNINGdev/orm-lens/pull/363)).
+
+### Changed
+
+- **ER view runs on @xyflow/react 13** ([#350](https://github.com/FROWNINGdev/orm-lens/pull/350)). No visible change;
+  the graph library moved to its current major version.
 
 ## [py-1.18.4] - 2026-11-24
 
