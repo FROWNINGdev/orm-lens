@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
 
+- The CLI recognizes custom django-taggit tag and through models. Inherited
+  `TagBase.name` and `TagBase.slug` appear in the schema, so `drift` no longer
+  reports those columns as missing from the model (#405).
+
 ## [py-1.18.5] - 2026-11-29
 
 > GitLab Code Quality reports, and parser fixes from 24 real codebases.

@@ -1401,6 +1401,7 @@ _MODEL_ROOT_TAIL = re.compile(
 _DJANGO_MODEL_MODULE = re.compile(r"^django\.db\.models(\.base)?$")
 _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "solo.models": ("SingletonModel",),
+    "taggit.models": ("TagBase", "ItemBase", "TaggedItemBase", "GenericTaggedItemBase"),
     "tree_queries.models": ("TreeNode",),
     "treebeard.mp_tree": ("MP_Node",),
     "treebeard.ns_tree": ("NS_Node",),
@@ -1521,6 +1522,10 @@ _PERMISSIONS_MIXIN = (
 )
 
 _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
+    ("taggit.models", "TagBase"): (
+        _django_field("name", "CharField", "max_length=100, unique=True", "TagBase"),
+        _django_field("slug", "SlugField", "max_length=100, unique=True, allow_unicode=True", "TagBase"),
+    ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
         _django_field("depth", "PositiveIntegerField", "", "MP_Node"),
