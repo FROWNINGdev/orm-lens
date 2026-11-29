@@ -50,6 +50,27 @@ test('a custom user inherits the auth columns from Django', () => {
   );
 });
 
+test('a custom session inherits the session fields and primary key from Django', () => {
+  const [session] = parseModelsFile('accounts/models.py', `
+from django.contrib.sessions.base_session import AbstractBaseSession
+from django.db import models
+
+
+class Session(AbstractBaseSession):
+    device_info = models.JSONField(null=True)
+`);
+  assert.equal(session.name, 'Session');
+  assert.deepEqual(
+    session.inheritedFields.map((f) => [f.name, f.type, f.args, f.inheritedFrom]),
+    [
+      ['session_key', 'CharField', 'max_length=40, primary_key=True', 'AbstractBaseSession'],
+      ['session_data', 'TextField', '', 'AbstractBaseSession'],
+      ['expire_date', 'DateTimeField', 'db_index=True', 'AbstractBaseSession'],
+    ]
+  );
+  assert.deepEqual(session.fields.map((f) => f.name), ['device_info']);
+});
+
 test('AbstractUser adds its own fields and an own email shadows the inherited one', () => {
   const u = user(`from django.contrib.auth.models import AbstractUser
 from django.db import models

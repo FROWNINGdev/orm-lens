@@ -620,7 +620,7 @@ const PERMISSIONS_MIXIN = [
 ];
 
 /**
- * Fields of `django.contrib.auth`'s abstract bases, which live in
+ * Fields of Django's auth and session abstract bases, which live in
  * site-packages where a workspace scan never looks. `is_active` on
  * `AbstractBaseUser` is a plain class attribute, not a field.
  * `TimeStampedModel` declares `created` and `modified` in both
@@ -637,6 +637,14 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
     ],
   ],
   ['AbstractBaseUser', ABSTRACT_BASE_USER],
+  [
+    'AbstractBaseSession',
+    [
+      djangoField('session_key', 'CharField', 'max_length=40, primary_key=True', 'AbstractBaseSession'),
+      djangoField('session_data', 'TextField', '', 'AbstractBaseSession'),
+      djangoField('expire_date', 'DateTimeField', 'db_index=True', 'AbstractBaseSession'),
+    ],
+  ],
   ['PermissionsMixin', PERMISSIONS_MIXIN],
   [
     'AbstractUser',

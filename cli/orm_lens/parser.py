@@ -1548,7 +1548,7 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
     ),
 }
 
-# Fields of django.contrib.auth's abstract bases, which live in site-packages
+# Fields of Django's auth and session abstract bases, which live in site-packages
 # where a workspace scan never looks. ``is_active`` on AbstractBaseUser is a
 # plain class attribute, not a field. ``TimeStampedModel`` declares
 # ``created`` and ``modified`` in both django-extensions and django-model-utils.
@@ -1559,6 +1559,13 @@ DJANGO_ABSTRACT_BASES: dict[str, tuple[ParsedField, ...]] = {
         _django_field("modified", "DateTimeField", "auto_now=True", "TimeStampedModel"),
     ),
     "AbstractBaseUser": _ABSTRACT_BASE_USER,
+    "AbstractBaseSession": (
+        _django_field(
+            "session_key", "CharField", "max_length=40, primary_key=True", "AbstractBaseSession"
+        ),
+        _django_field("session_data", "TextField", "", "AbstractBaseSession"),
+        _django_field("expire_date", "DateTimeField", "db_index=True", "AbstractBaseSession"),
+    ),
     "PermissionsMixin": _PERMISSIONS_MIXIN,
     "AbstractUser": (
         *_ABSTRACT_BASE_USER,
