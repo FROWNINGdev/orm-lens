@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Custom session models on Django's `AbstractBaseSession` keep `session_key`,
+  `session_data` and `expire_date`, so `drift` no longer reports them as
+  dropped (#404).
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
