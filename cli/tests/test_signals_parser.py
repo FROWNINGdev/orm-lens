@@ -8,11 +8,16 @@ signal definitions and their ``.send()`` call-sites.
 
 from __future__ import annotations
 
+import ast
+import gc
 import shutil
 import unittest
+import weakref
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from orm_lens.models import WorkspaceIndex
 from orm_lens.signals_parser import signal_graph
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "miniapp"
@@ -308,6 +313,108 @@ class SignalConnectTest(unittest.TestCase):
             "db.connect(dsn)\n"
         )
         self.assertEqual(edges, [])
+
+
+class SignalGraphParsingTest(unittest.TestCase):
+    def test_files_without_signal_tokens_are_not_parsed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write(root / "helpers.py", "def total(items):\n    return sum(items)\n")
+            _write(root / "events.py", "event = Signal()\n")
+            with patch("orm_lens.signals_parser.ast.parse", wraps=ast.parse) as parse:
+                result = signal_graph(tmp, WorkspaceIndex())
+
+            filenames = [call.kwargs["filename"] for call in parse.call_args_list]
+            self.assertNotIn(str(root / "helpers.py"), filenames)
+            self.assertIn(str(root / "events.py"), filenames)
+            self.assertEqual(result["custom_signals"][0]["fqn"], "events.event")
+
+    def test_trees_do_not_accumulate_across_signal_files(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for i in range(12):
+                _write(root / f"events_{i}.py", "event = Signal()\nevent.send()\n")
+            trees: list[weakref.ReferenceType[ast.Module]] = []
+            live_counts: list[int] = []
+            parse = ast.parse
+
+            def track_tree(source: str, filename: str) -> ast.Module:
+                tree = parse(source, filename=filename)
+                trees.append(weakref.ref(tree))
+                gc.collect()
+                live_counts.append(sum(ref() is not None for ref in trees))
+                return tree
+
+            with patch("orm_lens.signals_parser.ast.parse", side_effect=track_tree):
+                result = signal_graph(tmp, WorkspaceIndex())
+
+            self.assertEqual(len(result["custom_signals"]), 12)
+            self.assertTrue(all(len(s["sent_from"]) == 1 for s in result["custom_signals"]))
+            # Allow the preceding tree to live until the next parse returns.
+            self.assertLessEqual(max(live_counts), 2)
+
+    def test_uses_before_definitions_still_resolve(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            uses = root / "uses.py"
+            definitions = root / "events.py"
+            _write(uses, "event.connect(handle)\nevent.send_robust()\n")
+            _write(definitions, "event = Signal()\n")
+            with patch("orm_lens.parser.iter_workspace_py_files", return_value=[uses, definitions]):
+                result = signal_graph(tmp, WorkspaceIndex())
+
+            self.assertEqual(result, {
+                "edges": [{"signal": "event", "sender": None, "handler": "handle", "file": "uses.py:1"}],
+                "custom_signals": [{
+                    "name": "event", "fqn": "events.event", "defined_in": "events.py:1",
+                    "sent_from": ["uses.py:2"],
+                }],
+                "orphan_handlers": [],
+            })
+
+    def test_normalized_unicode_identifiers_are_not_filtered_out(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write(root / "events.py", "event = Ｓｉｇｎａｌ()\n")
+            _write(root / "uses.py", "event.ｓｅｎｄ()\nevent.ｓｅｎｄ_robust()\n")
+            _write(root / "hooks.py", "event.ｃｏｎｎｅｃｔ(handle)\n")
+            _write(root / "handlers.py", "from django.dispatch import ｒｅｃｅｉｖｅｒ as on\n"
+                   "@on(event)\ndef handle(**kwargs): pass\n")
+
+            result = signal_graph(tmp, WorkspaceIndex())
+
+            self.assertEqual(result["custom_signals"], [{
+                "name": "event", "fqn": "events.event", "defined_in": "events.py:1",
+                "sent_from": ["uses.py:1", "uses.py:2"],
+            }])
+            self.assertCountEqual(result["edges"], [
+                {"signal": "event", "sender": None, "handler": "handle", "file": "hooks.py:1"},
+                {"signal": "event", "sender": None, "handler": "handlers.handle", "file": "handlers.py:3"},
+            ])
+            self.assertEqual(result["orphan_handlers"], [])
+
+    def test_invalid_and_unreadable_candidates_are_skipped(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sources = {
+                "bad_definition.py": "event = Signal(\n",
+                "bad_use.py": "event.send(\n",
+                "events.py": "event = Signal()\nevent.send()\n",
+            }
+            for name, source in sources.items():
+                _write(root / name, source)
+            paths = [root / name for name in [*sources, "removed.py"]]
+            with patch("orm_lens.parser.iter_workspace_py_files", return_value=paths):
+                result = signal_graph(tmp, WorkspaceIndex())
+
+            self.assertEqual(result, {
+                "edges": [],
+                "custom_signals": [{
+                    "name": "event", "fqn": "events.event", "defined_in": "events.py:1",
+                    "sent_from": ["events.py:2"],
+                }],
+                "orphan_handlers": [],
+            })
 
 
 class SrcLayoutModuleNamesTest(unittest.TestCase):

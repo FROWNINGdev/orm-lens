@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Signal graph analysis keeps candidate source text instead of every file's AST
+  and skips parsing files without signal tokens, reducing memory use on large
+  workspaces without changing graph output (#409).
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
