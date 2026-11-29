@@ -388,6 +388,16 @@ function readBalancedArgs(lines: string[], startIdx: number): {
   return { argsBlock: parts.join(''), endIdx: lines.length - 1 };
 }
 
+const polymorphicBases = new WeakMap<ParsedModel, ReadonlySet<string>>();
+
+function isPolymorphicImport(base: string, imports: Map<string, ImportTarget>): boolean {
+  const [head, ...tail] = base.split('.');
+  const target = imports.get(head);
+  if (!target) return false;
+  const qualified = [target.module, target.name, ...tail].filter(Boolean).join('.');
+  return qualified === 'polymorphic.models.PolymorphicModel';
+}
+
 /**
  * Pass 1 only: collect every class definition (name, bases, fields, Meta).
  *
@@ -412,6 +422,9 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
     .map((l) => l.replace(/\t/g, '    '));
   const insideStrings = linesInsideStrings(lines);
   const fieldAliases = fieldImportAliases(lines, insideStrings);
+  const imports = content.includes('polymorphic')
+    ? parseImports(lines.map((line, i) => insideStrings.has(i) ? '' : line).join('\n'))
+    : undefined;
   const models: ParsedModel[] = [];
   const parent = path.basename(path.dirname(filePath));
   const appName =
@@ -453,6 +466,11 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       meta: {},
       baseClasses,
     };
+
+    if (imports) {
+      const bases = baseClasses.filter((base) => isPolymorphicImport(base, imports));
+      if (bases.length) polymorphicBases.set(model, new Set(bases));
+    }
 
     const indent = detectClassIndent(lines, classHeaderEnd);
     const {
@@ -609,6 +627,20 @@ const authM2m = (name: string, target: string): ParsedField => ({
   inheritedFrom: 'PermissionsMixin',
 });
 
+const POLYMORPHIC_CTYPE: ParsedField = {
+  name: 'polymorphic_ctype',
+  type: 'ForeignKey',
+  args: '"contenttypes.ContentType", null=True, editable=False, ' +
+    'on_delete=models.CASCADE, related_name="polymorphic_%(app_label)s.%(class)s_set+"',
+  isRelation: true,
+  lineNumber: 0,
+  relatedModel: 'contenttypes.ContentType',
+  relationKind: 'ForeignKey',
+  relatedName: 'polymorphic_%(app_label)s.%(class)s_set+',
+  onDelete: 'CASCADE',
+  inheritedFrom: 'PolymorphicModel',
+};
+
 const ABSTRACT_BASE_USER = [
   djangoField('password', 'CharField', 'max_length=128', 'AbstractBaseUser'),
   djangoField('last_login', 'DateTimeField', 'blank=True, null=True', 'AbstractBaseUser'),
@@ -682,7 +714,9 @@ function abstractBasesFields(
     if (stack.includes(tail)) continue;
     const parent = byName.get(tail);
     let contributed: ParsedField[];
-    if (!parent) {
+    if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
+      contributed = [{ ...POLYMORPHIC_CTYPE }];
+    } else if (!parent) {
       contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
       continue;
@@ -743,7 +777,7 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
 export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   attachInheritedFields(allDefs);
   const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses)).map((m) => m.name)
+    allDefs.filter((m) => looksLikeModel(m.baseClasses) || polymorphicBases.has(m)).map((m) => m.name)
   );
   let changed = true;
   while (changed) {

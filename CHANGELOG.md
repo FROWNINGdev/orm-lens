@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recognize django-polymorphic’s inherited content-type foreign key without
+  reporting it again on multi-table subclasses (#403).
+
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for

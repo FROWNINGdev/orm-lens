@@ -1521,6 +1521,21 @@ _PERMISSIONS_MIXIN = (
 )
 
 _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
+    ("polymorphic.models", "PolymorphicModel"): (
+        ParsedField(
+            name="polymorphic_ctype",
+            type="ForeignKey",
+            args='"contenttypes.ContentType", null=True, editable=False, '
+            'on_delete=models.CASCADE, related_name="polymorphic_%(app_label)s.%(class)s_set+"',
+            is_relation=True,
+            line_number=0,
+            related_model="contenttypes.ContentType",
+            relation_kind="ForeignKey",
+            related_name="polymorphic_%(app_label)s.%(class)s_set+",
+            on_delete="CASCADE",
+            inherited_from="PolymorphicModel",
+        ),
+    ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
         _django_field("depth", "PositiveIntegerField", "", "MP_Node"),
