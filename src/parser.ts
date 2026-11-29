@@ -24,6 +24,8 @@ const TREE_FIELD_ALIASES: Record<string, RelationKind> = {
   TreeForeignKey: 'ForeignKey',
   TreeOneToOneField: 'OneToOneField',
   TreeManyToManyField: 'ManyToManyField',
+  // django-sortedm2m: a ManyToManyField with an ordered through table.
+  SortedManyToManyField: 'ManyToManyField',
 };
 
 const USER_BASE_MARKERS = new Set(['AbstractUser', 'AbstractBaseUser']);
@@ -177,6 +179,14 @@ const BARE_FIELD_TYPES = [
   'TaggableManager',
   'GenericForeignKey',
   'TreeForeignKey', 'TreeOneToOneField', 'TreeManyToManyField',
+  // Field classes from common third-party packages (issue #377). They live
+  // in site-packages, which the scanner never reads, so the name has to be
+  // known here. Mirrors BARE_FIELD_TYPES in cli/orm_lens/parser.py.
+  'I18nCharField', 'I18nTextField', // django-i18nfield
+  'SortedManyToManyField', // django-sortedm2m
+  'PhoneNumberField', // django-phonenumber-field
+  'CountryField', // django-countries
+  'VectorField', 'HalfVectorField', 'SparseVectorField', // pgvector
 ].join('|');
 
 const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));
