@@ -14,7 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RunSQL(sql, reverse_sql=None)` are irreversible in Django, the same as
   leaving the argument out, but `runpython_no_reverse` and
   `runsql_no_reverse` only fired when it was missing. They now fire for a
-  literal `None` too.
+  literal `None` too (#395).
+
+- **Fields from common third-party packages are parsed.** A bare
+  `I18nCharField`/`I18nTextField` (django-i18nfield), `PhoneNumberField`
+  (django-phonenumber-field), `CountryField` (django-countries),
+  `VectorField`/`HalfVectorField`/`SparseVectorField` (pgvector) or
+  `SortedManyToManyField` (django-sortedm2m) was dropped from `describe`, `er`
+  and `drift`, because only names on a fixed list count as fields. They are on
+  the list now, and `SortedManyToManyField` is read as a many-to-many relation.
+  Fixes [#377](https://github.com/FROWNINGdev/orm-lens/issues/377).
 
 - **nplusone: a `GenericForeignKey` gets `prefetch_related`, not
   `select_related`.** The parsers did not record
