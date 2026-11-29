@@ -84,10 +84,11 @@ NON_MODEL_TAIL = re.compile(
     r"Backend|Command|\w*TestCase)$"
 )
 
-# ``name = models.Manager()`` declares a manager, not a column. FIELD_RE
-# matches any ``models.<Name>(``, so these need an explicit skip in
-# _collect_defs. TaggableManager is a real relation and must stay a field.
-_NOT_A_FIELD = frozenset({"Manager", "QuerySet"})
+# ``name = models.Manager()`` declares a manager and ``models.TextChoices(...)``
+# declares a functional choices enum, not columns. FIELD_RE matches any
+# ``models.<Name>(``, so these need an explicit skip in _collect_defs.
+# TaggableManager is a real relation and must stay a field.
+_NOT_A_FIELD = frozenset({"Manager", "QuerySet", "Choices", "TextChoices", "IntegerChoices"})
 
 BARE_FIELD_TYPES = "|".join(
     [

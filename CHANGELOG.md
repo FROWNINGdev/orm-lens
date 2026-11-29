@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Parser (`cli/orm_lens/parser.py`, `src/parser.ts`): skip functional
+  `models.Choices(...)`, `models.TextChoices(...)`, and
+  `models.IntegerChoices(...)` assignments inside model bodies so they are
+  not reported as undeclared/unmigrated columns (#406).
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
