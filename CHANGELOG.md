@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
 
-## [py-1.18.5] - 2026-11-27
+## [py-1.18.5] - 2026-11-29
 
-> Findings in GitLab merge requests; treebeard columns in drift.
+> GitLab Code Quality reports, and parser fixes from 24 real codebases.
 
 ### Added
 
@@ -37,6 +37,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. Refs #81 ([#361](https://github.com/FROWNINGdev/orm-lens/pull/361)).
 
 ### Fixed
+
+- **drift: multi-table inheritance through an abstract class keeps
+  `<parent>_ptr`.** For `Comment(BookStatus)`, where `BookStatus(Status)` is
+  abstract and `Status` is concrete, Django adds `status_ptr` to `Comment`,
+  but `drift` reported the migrated column as no longer declared. The
+  implicit parent link is now looked up through abstract classes, as it
+  already was through proxy models. Fixes #373 (#393).
+
+- **migration-risk: an explicit `None` reverse counts as no reverse.**
+  `RunPython(forward, None)`, `RunPython(forward, reverse_code=None)` and
+  `RunSQL(sql, reverse_sql=None)` are irreversible in Django, the same as
+  leaving the argument out, but `runpython_no_reverse` and
+  `runsql_no_reverse` only fired when it was missing. They now fire for a
+  literal `None` too (#395).
+
+- **Fields from common third-party packages are parsed.** A bare
+  `I18nCharField`/`I18nTextField` (django-i18nfield), `PhoneNumberField`
+  (django-phonenumber-field), `CountryField` (django-countries),
+  `VectorField`/`HalfVectorField`/`SparseVectorField` (pgvector) or
+  `SortedManyToManyField` (django-sortedm2m) was dropped from `describe`, `er`
+  and `drift`, because only names on a fixed list count as fields. They are on
+  the list now, and `SortedManyToManyField` is read as a many-to-many relation.
+  Fixes [#377](https://github.com/FROWNINGdev/orm-lens/issues/377) (#394).
+
+- **nplusone: a `GenericForeignKey` gets `prefetch_related`, not
+  `select_related`.** The parsers did not record
+  `content_object = GenericForeignKey(...)`, so a loop over a reverse manager
+  that read it was guessed to be a foreign key and the suggested
+  `.select_related("content_object")` raises `FieldError` in Django. The field
+  is now parsed (it shows in `describe` and `er`), `nplusone` suggests
+  `.prefetch_related("content_object")`, and `drift` and `migration-risk`
+  ignore it, since Django never writes it to a migration. Fixes #380 (#391).
+
+- **A method or property shadowing an abstract field is not treated as a column.**
+  Django skips copying an abstract base's field when the subclass body binds
+  that name itself, including a `def name` / `@property def name` override.
+  orm-lens still copied it, so `drift` reported "declared but never migrated"
+  and `migration-risk` rated the matching `RemoveField` as a critical
+  `remove_field_still_referenced`. Methods directly in the class body now hide
+  the inherited field like `name = None` does; `def __str__`, nested classes
+  and definitions inside an `if` block change nothing. Fixes
+  [#376](https://github.com/FROWNINGdev/orm-lens/issues/376) (#392).
+
+- **drift and migration-deps group migrations by the configured app label.**
+  Apps in folders with the same name but their own `AppConfig.label` (Ralph
+  keeps five `tests` apps) were merged into one app on the migration side,
+  while their models stayed apart, so `drift` reported conflicting
+  migrations and missing tables that do not exist. Migrations are now
+  grouped by the literal `AppConfig.label`, with the folder name as the
+  fallback, the way `migration-risk` already did. Fixes #308 (#325).
+
+- **cascade and `find_relations` resolve a bare `ForeignKey("Owner")` in the
+  declaring app.** A relation string without an app label matched every
+  model of that name in the workspace, so `cascade_preview` and the MCP
+  `find_relations` tool counted `crm.Owner` as a target of `shop.Store`,
+  which points at `shop.Owner`. A bare name now resolves against the
+  declaring model's app, as in Django. Fixes #299 (#314).
+
+- **nplusone skips model internals in loops over an unknown model.** When the
+  loop model could not be resolved (a reverse manager or a many-to-many
+  queryset), reads of `_meta`, `_state`, `_prefetched_objects_cache` or a
+  dunder such as `__class__` were taken for relations and gave suggestions
+  like `.select_related("_meta")` or `.select_related("")`. They are skipped
+  now. Fixes #374 (#389).
+
+- **Signal names drop the non-package `src.` prefix in a src layout.** A
+  project that keeps its packages under `src/` (pretalx, for example) had
+  every handler and custom signal named `src.pretalx...`, which is not
+  importable and does not match the names in the code. The module path now
+  starts at the topmost directory that is a package, so
+  `src/shop/receivers.py` becomes `shop.receivers`. File locations are
+  unchanged. Fixes #378 (#385).
+
+- **Test classes named like models are not models.** A class such as
+  `class Book(TestCase)` was kept as a second, empty `Book` model because
+  model detection matched the class name, not its bases. `list` showed both,
+  and `drift` compared migrations with the empty test class, producing a
+  blocking "declared, but no migration creates it" for BookWyrm's test
+  classes. Test-case bases (`TestCase`, `TransactionTestCase`,
+  `SimpleTestCase`, `LiveServerTestCase`, DRF `APITestCase`, and project
+  `*TestCase` bases) are now treated as non-model tails. Fixes #371 (#384).
+
+- **migration-risk lowers the confidence of `AddField` findings with unpacked
+  field options.** When `**options` may supply `null=True` or a default,
+  `add_field_not_null_no_default` reports `warning/low` and explains which
+  option is uncertain. Fixes #375 (#383).
 
 - **drift sees the columns of treebeard and tree-queries bases.** A model on
   `treebeard`'s `MP_Node` or `NS_Node`, or on `tree_queries`' `TreeNode`,
@@ -100,11 +186,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Found in the review of
   [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#362](https://github.com/FROWNINGdev/orm-lens/pull/362)).
 
-## [0.22.5] - 2026-11-27
+## [0.22.5] - 2026-11-29
 
-> Quick fixes for count() comparisons keep the whole queryset chain.
+> Quick fixes keep the whole queryset chain; more fields in the ER view.
 
 ### Fixed
+
+- **`GenericForeignKey` and common third-party fields show up.** The
+  sidebar, hover cards and ER view dropped `content_object =
+  GenericForeignKey(...)` and fields from django-i18nfield,
+  django-phonenumber-field, django-countries, pgvector and django-sortedm2m
+  (`SortedManyToManyField` is read as a many-to-many relation). The factory
+  generator writes no provider for a `GenericForeignKey`, which has no
+  column of its own. Fixes #380, refs #377 (#391, #396).
 
 - **DOL001-DOL004 rewrite the whole queryset chain, and DOL003/DOL004 skip a
   flat `values_list()`.** In

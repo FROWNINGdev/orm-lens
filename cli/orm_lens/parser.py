@@ -55,6 +55,8 @@ TREE_FIELD_ALIASES: dict[str, str] = {
     "TreeForeignKey": "ForeignKey",
     "TreeOneToOneField": "OneToOneField",
     "TreeManyToManyField": "ManyToManyField",
+    # django-sortedm2m: a ManyToManyField with an ordered through table.
+    "SortedManyToManyField": "ManyToManyField",
 }
 
 # ``(?:\s*\[[^\]]*\])?`` — optional PEP-695 generic type parameter list
@@ -79,7 +81,7 @@ NON_MODEL_TAIL = re.compile(
     r"^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|"
     r"ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|"
     r"Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|"
-    r"Backend|Command)$"
+    r"Backend|Command|\w*TestCase)$"
 )
 
 # ``name = models.Manager()`` declares a manager, not a column. FIELD_RE
@@ -106,7 +108,16 @@ BARE_FIELD_TYPES = "|".join(
         "AutoField", "BigAutoField", "SmallAutoField",
         "ForeignKey", "OneToOneField", "ManyToManyField",
         "TaggableManager",
+        "GenericForeignKey",
         "TreeForeignKey", "TreeOneToOneField", "TreeManyToManyField",
+        # Field classes from common third-party packages (issue #377). They
+        # live in site-packages, which the scanner never reads, so the name
+        # has to be known here.
+        "I18nCharField", "I18nTextField",  # django-i18nfield
+        "SortedManyToManyField",  # django-sortedm2m
+        "PhoneNumberField",  # django-phonenumber-field
+        "CountryField",  # django-countries
+        "VectorField", "HalfVectorField", "SparseVectorField",  # pgvector
     ]
 )
 _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
@@ -166,6 +177,7 @@ def _read_multiline_class(lines: Sequence[str], start: int):
 
 _COND_OPENER_RE = re.compile(r"^\s*(if|elif|else|try|except|finally)\b")
 _METHOD_OR_CLASS_RE = re.compile(r"^\s*(?:(?:async\s+)?def|class)\s+")
+_DEF_NAME_RE = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)")
 
 
 def _line_indent_width(line: str) -> int:
@@ -1045,6 +1057,12 @@ def _collect_defs(
                     j = cond_header[1] + 1
                     continue
                 if _METHOD_OR_CLASS_RE.match(inner):
+                    method = _DEF_NAME_RE.match(inner)
+                    if method and not cond_stack:
+                        # Django copies a field from an abstract parent only
+                        # when the subclass doesn't define that name itself,
+                        # so a method or property hides it like ``name = None``.
+                        model.removed_fields.append(method[1])
                     skip_indent = line_indent
                     hdr_end = _find_block_header_end(lines, j)
                     j = hdr_end + 1 if hdr_end is not None else j + 1
@@ -2259,22 +2277,23 @@ def _attach_implicit_parent_links(
             concrete[model_key(model)] = model
 
     def concrete_key(parent: ParsedModel) -> tuple[Path, str] | None:
-        pending = [model_key(parent)]
+        pending = [parent]
         visited: set[tuple[Path, str]] = set()
         resolved: set[tuple[Path, str]] = set()
         while pending:
-            key = pending.pop()
+            node = pending.pop()
+            key = model_key(node)
             if key in visited:
                 continue
             visited.add(key)
             if key in concrete:
                 resolved.add(key)
-            elif key in proxies:
-                proxy = proxies[key]
-                for base in proxy.base_classes:
-                    ancestor = resolver.resolve(Path(proxy.file_path), base)
+            elif key in proxies or _is_abstract(node):
+                # Neither has a table of its own, so the parent is further up.
+                for base in node.base_classes:
+                    ancestor = resolver.resolve(Path(node.file_path), base)
                     if ancestor is not None:
-                        pending.append(model_key(ancestor))
+                        pending.append(ancestor)
         return next(iter(resolved)) if len(resolved) == 1 else None
 
     for model in concrete.values():
