@@ -70,7 +70,7 @@ class GitLabShapeTest(unittest.TestCase):
             nplusone_gitlab([_nplusone_finding()])[0],
             migration_risks_gitlab([_migration_risk()])[0],
         ):
-            self.assertTrue(issue.keys() >= REQUIRED_KEYS)
+            self.assertEqual(REQUIRED_KEYS - issue.keys(), set())
             self.assertIn(issue["severity"], GITLAB_SEVERITIES)
             self.assertIsInstance(issue["location"]["lines"]["begin"], int)
             self.assertRegex(issue["fingerprint"], r"^[0-9a-f]{32}$")
@@ -188,7 +188,7 @@ class GitLabBlastRadiusTest(unittest.TestCase):
         issues = blast_radius_gitlab(report, str(BLAST_FIXTURE.resolve()))
         self.assertTrue(issues)
         for issue in issues:
-            self.assertTrue(issue.keys() >= REQUIRED_KEYS)
+            self.assertEqual(REQUIRED_KEYS - issue.keys(), set())
             self.assertFalse(Path(issue["location"]["path"]).is_absolute())
         self.assertTrue(any("Blast radius:" in i["description"] for i in issues))
 
@@ -213,7 +213,7 @@ class GitLabCliTest(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertIsInstance(data, list)
         self.assertTrue(data)
-        self.assertTrue(data[0].keys() >= REQUIRED_KEYS)
+        self.assertEqual(REQUIRED_KEYS - data[0].keys(), set())
 
 
 if __name__ == "__main__":
