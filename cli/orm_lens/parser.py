@@ -395,10 +395,11 @@ def _build_body_regexes(indent: int):
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
         ),
         # ``a = None`` or chained ``a = b = None``; group 1 holds the targets.
-        "REMOVED_RE": re.compile(
+               "REMOVED_RE": re.compile(
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*(?:\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*)*){ann}"
-            r"\s*=\s*None\s*(?:#.*)?$"
+            r"\s*=\s*(?:None|(?:typing\.)?cast\([^,]+,\s*None\))\s*(?:#.*)?$"
         ),
+
         "META_START_RE": re.compile(rf"^{w}class\s+Meta\s*(?:\([^)]*\))?\s*:"),
         "META_ITEM_RE": re.compile(
             rf"^{w2}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*(.+?)\s*(#.*)?$"
