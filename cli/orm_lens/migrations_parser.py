@@ -2,8 +2,8 @@
 
 Standout MCP capability: agents debugging migration conflicts can inspect the
 per-app dependency graph without importing user code or running
-``manage.py showmigrations``. Every field is extracted from a plain
-``ast.parse`` of ``<app>/migrations/*.py``.
+``manage.py showmigrations``. Every field is extracted from the AST of
+``<app>/migrations/*.py``.
 
 Returned shape (see :func:`describe_migration_dependency`):
 ``{app_label, migrations[{name, dependencies, operations}], roots, leaves,
@@ -28,6 +28,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .sqlalchemy_parser import parse_source
 
 # Django's loader imports every module in the package whose name does not start
 # with "_" or "~", so a numeric prefix is not a reliable filter: hand-inserted
@@ -303,11 +305,8 @@ def _read_migration_tree(path: Path) -> ast.Module | None:
     """The AST of one migration module, or ``None`` if it cannot be read."""
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    try:
-        return ast.parse(source, filename=str(path))
-    except SyntaxError:
+        return parse_source(source, filename=str(path))
+    except (OSError, SyntaxError):
         return None
 
 
@@ -1187,13 +1186,8 @@ class MigrationRiskAnalyzer:
     # Entry
     # ------------------------------------------------------------------
     def analyze(self) -> list[MigrationRisk]:
-        try:
-            source = self.file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return []
-        try:
-            tree = ast.parse(source, filename=str(self.file_path))
-        except SyntaxError:
+        tree = _read_migration_tree(self.file_path)
+        if tree is None:
             return []
 
         # Module-level string constants, so RunSQL(SOME_SQL) can be read.

@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
+- Schema drift, migration risk, and dependency graphs read migrations that
+  use Python 3.14's unparenthesized exception types on older Python versions
+  (#400).
 
 ## [py-1.18.5] - 2026-11-29
 
