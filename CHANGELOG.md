@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
 
+- **Docs: the Simplified Chinese DOL003, DOL004 and DOL007 pages follow the
+  English ones again.** DOL003 and DOL004 say they skip a flat
+  `values_list()` (#362), and DOL007 says a bare `.select_related()` covers
+  only the non-null foreign keys and one-to-one fields declared on the model
+  (#363). Refs #81.
+
 ## [py-1.18.5] - 2026-11-29
 
 > GitLab Code Quality reports, and parser fixes from 24 real codebases.
