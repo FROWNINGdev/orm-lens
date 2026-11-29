@@ -1231,6 +1231,21 @@ class MigrationRiskAnalyzer:
                 self.field_lengths.clear()
                 continue
             op = _call_op_name(elt)
+            if op == "SeparateDatabaseAndState":
+                # State-only operations bring fields back in the historical
+                # state without touching the database. Record introductions
+                # from state_operations so a later RemoveField is not reported
+                # as "still referenced" when the field was re-introduced. Do
+                # not run the other checks: these ops never hit the database.
+                state_ops = _get_kwarg(elt, "state_operations")
+                if isinstance(state_ops, (ast.List, ast.Tuple)):
+                    for inner in state_ops.elts:
+                        if isinstance(inner, ast.Call):
+                            inner_op = _call_op_name(inner)
+                            if inner_op is not None:
+                                self._record_introduction(inner_op, inner)
+                self.field_lengths.clear()
+                continue
             if op is None or op not in _KNOWN_OP_TYPES:
                 self.field_lengths.clear()
                 continue

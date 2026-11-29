@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
+- `migration-risk` no longer reports `remove_field_still_referenced` when the
+  field was brought back in a later migration through
+  `SeparateDatabaseAndState(state_operations=[AddField(...)])` (#407).
 
 ## [py-1.18.5] - 2026-11-29
 
