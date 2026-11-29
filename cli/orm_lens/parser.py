@@ -1789,6 +1789,10 @@ def _resolve_and_filter(
 
     result: list[ParsedModel] = []
     for m in all_defs:
+        # Bare classes can contain nested abstract models, so keep them
+        # during collection but never emit them as Django models.
+        if not m.base_classes or m.base_classes == ["object"]:
+            continue
         if m.name not in is_model_name:
             continue
         abstract_val = m.meta.get("abstract", "").strip()
