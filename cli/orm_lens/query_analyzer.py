@@ -731,9 +731,13 @@ def suggest_indexes(
     existing = _existing_meta_indexes(target_model.meta)
     already_indexed = _indexed_single_fields(target_model)
     # Reverse lookups aren't declared fields; many-to-many fields use another
-    # table. Keep both in the usage counts, but never suggest indexing them.
+    # table, and a key lookup inside a JSON value needs a GIN or expression
+    # index, not a plain one. Keep all three in the usage counts, but never
+    # suggest indexing them.
     indexable_fields = {pk_name} | {
-        f.name for f in target_model.all_fields() if f.relation_kind != "ManyToManyField"
+        f.name
+        for f in target_model.all_fields()
+        if f.relation_kind != "ManyToManyField" and f.type != "JSONField"
     }
     proposed = _propose_indexes(
         filter_singles,

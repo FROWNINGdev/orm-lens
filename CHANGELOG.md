@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **suggest-indexes: no plain index for a `JSONField`.** A lookup such as
+  `filter(result__status="done")` was cut down to `result`, and a
+  `models.Index(fields=["result"])` was proposed, alone or as part of a
+  composite. A plain B-tree index on the whole JSON value does not help a key
+  lookup, so JSON fields are now left out of proposals the way many-to-many
+  fields are. They still show up under the observed usage. Fixes #428.
+
 - **nplusone: a rebound queryset keeps its `select_related`.** After
   `slots = Slot.objects.select_related("room")`, the line
   `slots = slots.order_by("id")` (or a `filter()` in an `if`, or
