@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **cascade: include child rows linked through implicit Django parent fields.**
+- **cascade: multi-table children are listed.** Deleting a parent row also
+  deletes its child rows, but `cascade` only read declared fields and missed
+  the `<parent>_ptr` link Django adds. Those children are now listed. Parents
+  with the same name in different apps are kept apart. Fixes #424 (#446).
+
 - **cascade: custom `on_delete` functions are listed for manual review.** A
   relation with the project's own function, such as
   `on_delete=keep_history`, was left out, so the delete could look isolated.

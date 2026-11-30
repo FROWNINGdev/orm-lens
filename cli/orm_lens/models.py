@@ -145,8 +145,9 @@ class ParsedModel:
     """Names the class body sets to ``None``, which removes a field inherited
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
     implicit_parent_links: set[str] = field(default_factory=set)
-    implicit_parents: list[ParsedModel] = field(default_factory=list, repr=False, compare=False)
     """Auto-created Django parent-link columns that can suppress drift advisories."""
+    implicit_parents: list[ParsedModel] = field(default_factory=list, repr=False, compare=False)
+    """Concrete parents linked by those columns, used by ``cascade_preview``."""
     parent_table_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
     """Fields read from a concrete parent's table, nearest parent first.
 
