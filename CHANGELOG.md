@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   columns, in declared order. An index led by a column the filter never
   mentions — `(total, city, status)` here — still does not count as covering
   it, and single columns are still counted on their own.
+
 - **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
   A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
   listed as a model through the `*Mixin` suffix guess. Both names are now
