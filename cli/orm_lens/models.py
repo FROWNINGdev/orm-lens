@@ -146,6 +146,12 @@ class ParsedModel:
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
     implicit_parent_links: set[str] = field(default_factory=set)
     """Auto-created Django parent-link columns that can suppress drift advisories."""
+    parent_table_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
+    """Fields read from a concrete parent's table, nearest parent first.
+
+    Set for multi-table children and proxies. The child's own table has no
+    such columns, so :meth:`all_fields` leaves them out, but every instance
+    still has the attributes."""
     mptt_field_names: dict[str, str | None] = field(default_factory=dict, repr=False, compare=False)
     """Internal MPTTMeta names, with None for a dynamically set name."""
 

@@ -83,7 +83,7 @@ export function resolveRelatedTail(
  * recognised. Mirrors `_looks_like_model` in cli/orm_lens/parser.py.
  */
 const NON_MODEL_TAIL =
-  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command)$/;
+  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
   for (const b of baseClasses) {
