@@ -7,17 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [py-1.18.6] - 2026-11-30
+
+> Fewer false alarms in migration-risk, nplusone and suggest-indexes.
+
 ### Added
 
 - **Gemini CLI extension.** A `gemini-extension.json` at the repo root makes
   `gemini extensions install https://github.com/FROWNINGdev/orm-lens` start the
   MCP server through `uvx`, pointed at the open workspace, and lists the repo in
-  the Gemini CLI extension gallery.
+  the Gemini CLI extension gallery (#422).
 
 - **Spanish rule index.** The queryset rules `DOL001` through `DOL008` now
   have a partial-locale index in Spanish, linked from the Spanish README and
   the complete rule reference. Its rows link to the English rule pages until
-  the Spanish pages exist. Refs #99.
+  the Spanish pages exist. Refs #99 (#420).
 
 ### Fixed
 
@@ -25,20 +29,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `for row in model.objects.all()` (or `cls.objects`), a name that is a plain
   field on every model that has it, such as `row.created_on.isoformat()`, got
   `select_related("created_on")`, which Django rejects. The check from #251 now
-  also runs when the loop's model isn't in the schema. Fixes #429.
+  also runs when the loop's model isn't in the schema. Fixes #429 (#438).
 
 - **suggest-indexes: no plain index for a `JSONField`.** A lookup such as
   `filter(result__status="done")` was cut down to `result`, and a
   `models.Index(fields=["result"])` was proposed, alone or as part of a
   composite. A plain B-tree index on the whole JSON value does not help a key
   lookup, so JSON fields are now left out of proposals the way many-to-many
-  fields are. They still show up under the observed usage. Fixes #428.
+  fields are. They still show up under the observed usage. Fixes #428 (#437).
 
 - **suggest-indexes: a descending field in an existing index counts.**
   `models.Index(fields=["user", "-thread"])` already serves a filter on
   `user` and `thread`, but the leading `-` kept it from matching, so the same
   index was proposed again. The sort prefix is now dropped before comparing.
-  Fixes #427.
+  Fixes #427 (#436).
 
 - **nplusone: a rebound queryset keeps its `select_related`.** After
   `slots = Slot.objects.select_related("room")`, the line
@@ -47,39 +51,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with nothing preloaded, so `room` was reported. The new calls now extend the
   bound chain instead of replacing it. A rebound `Model.objects` queryset
   without `select_related` is reported with `high` confidence, and a rebound
-  `self.get_queryset()` without a preload is still checked. Fixes #372.
+  `self.get_queryset()` without a preload is still checked. Fixes #372 (#423).
 
 - Signal graph analysis keeps candidate source text instead of every file's AST
   and skips parsing files without signal tokens, reducing memory use on large
-  workspaces without changing graph output (#409).
+  workspaces without changing graph output. Fixes #409 (#417).
 - Custom session models on Django's `AbstractBaseSession` keep `session_key`,
   `session_data` and `expire_date`, so `drift` no longer reports them as
-  dropped (#404).
+  dropped. Fixes #404 (#415).
 - Parser (`cli/orm_lens/parser.py`, `src/parser.ts`): skip functional
   `models.Choices(...)`, `models.TextChoices(...)`, and
   `models.IntegerChoices(...)` assignments inside model bodies so they are
-  not reported as undeclared/unmigrated columns (#406).
+  not reported as undeclared/unmigrated columns. Fixes #406 (#410).
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
-  incomplete or replacement histories (#369).
+  incomplete or replacement histories. Fixes #369 (#387).
 - `migration-risk` no longer reports `remove_field_still_referenced` when the
   field was brought back in a later migration through
-  `SeparateDatabaseAndState(state_operations=[AddField(...)])` (#407).
+  `SeparateDatabaseAndState(state_operations=[AddField(...)])`. Fixes #407
+  (#414).
 - Schema drift, migration risk, and dependency graphs read migrations that
-  use Python 3.14's unparenthesized exception types on older Python versions
-  (#400).
+  use Python 3.14's unparenthesized exception types on older Python versions.
+  Fixes #400 (#419).
 - **parser: django-softdelete's `SoftDeleteModel` is a model root**
   ([#402](https://github.com/FROWNINGdev/orm-lens/issues/402)).
   A class built only on `SoftDeleteModel` was not read as a model, and models
   with another base lost the `deleted_at`, `restored_at` and `transaction_id`
-  columns it adds, so `drift` reported them as stale or missing.
+  columns it adds, so `drift` reported them as stale or missing (#416).
 
 - **Docs: the Simplified Chinese DOL003, DOL004 and DOL007 pages follow the
   English ones again.** DOL003 and DOL004 say they skip a flat
   `values_list()` (#362), and DOL007 says a bare `.select_related()` covers
   only the non-null foreign keys and one-to-one fields declared on the model
-  (#363). Refs #81.
+  (#363). Refs #81 (#421).
+
+## [0.22.6] - 2026-11-30
+
+> Session model fields show up, and Choices enums are not fields.
+
+### Changed
+
+- Updated the diagram libraries: `@xyflow/react` 13.0.3 and `elkjs` 0.12.2
+  (#433, #434).
+
+### Fixed
+
+- **Custom session models show their inherited fields.** Models built on
+  Django's `AbstractBaseSession` now include `session_key`, `session_data`
+  and `expire_date`. Fixes #404 (#415).
+
+- **Functional `Choices` enums are not listed as fields.**
+  `models.Choices(...)`, `models.TextChoices(...)` and
+  `models.IntegerChoices(...)` assigned in a model body were read as
+  columns. Fixes #406 (#410).
 
 ## [py-1.18.5] - 2026-11-29
 

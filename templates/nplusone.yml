@@ -11,7 +11,7 @@ spec:
       description: Tag of the python image the job runs in (python:<version>-slim).
     version:
       default: ""
-      description: orm-lens version to install, for example 1.18.5. Empty installs the latest.
+      description: orm-lens version to install, for example 1.18.6. Empty installs the latest.
     path:
       default: "."
       description: Project root to scan, relative to the repository root.
