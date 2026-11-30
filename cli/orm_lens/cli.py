@@ -648,7 +648,12 @@ def _cmd_cascade(args: argparse.Namespace) -> int:
         print(f"  left as-is by DO_NOTHING in ({len(left)}):")
         for e in left:
             print(f"    - {e['model']}  via {e['via_field']}{_cascade_suffix(e)}")
-    if not (kills or nulls or prot or left):
+    custom = result["custom"]
+    if custom:
+        print(f"  custom on_delete, check by hand ({len(custom)}):")
+        for e in custom:
+            print(f"    - {e['model']}  via {e['via_field']}  ({e['on_delete']})")
+    if not (kills or nulls or prot or left or custom):
         print("  no inbound relations — the delete is isolated.")
     if any(e.get("db_level") for e in kills + nulls):
         print(
