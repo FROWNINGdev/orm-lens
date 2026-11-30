@@ -25,7 +25,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from fnmatch import fnmatch
@@ -740,17 +740,24 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
     collects definitions across every file first and resolves the union
     once, so a base defined outside this file is still found.
     """
-    non_models: set[str] = set()
-    defs = _collect_defs(file_path, content, non_models)
-    resolver = _WorkspaceResolver(Path(file_path).parent, ())
-    entry = _ModuleEntry(
-        {d.name: d for d in defs},
-        _parse_imports(content),
-        frozenset(non_models),
-    )
     p = Path(file_path)
-    resolver.loaded[p] = entry
-    resolver.loaded[resolver._resolved(p)] = entry
+    keep: set[str] = set()
+    while True:
+        non_models: set[str] = set()
+        dropped: dict[str, list[str]] = {}
+        defs = _collect_defs(file_path, content, non_models, keep=keep, dropped=dropped)
+        resolver = _WorkspaceResolver(p.parent, ())
+        entry = _ModuleEntry(
+            {d.name: d for d in defs},
+            _parse_imports(content),
+            frozenset(non_models),
+        )
+        resolver.loaded[p] = entry
+        resolver.loaded[resolver._resolved(p)] = entry
+        children = _model_children(p, dropped, resolver)
+        if not children:
+            break
+        keep |= children
     return _resolve_and_filter(
         defs, resolver=resolver, known_non_models={file_path: non_models}
     )
@@ -839,6 +846,8 @@ def _collect_defs(
     non_model_names: set[str] | None = None,
     field_aliases: dict[str, str] | None = None,
     scope: str = "",
+    keep: Collection[str] = (),
+    dropped: dict[str, list[str]] | None = None,
 ) -> list[ParsedModel]:
     """Pass 1 only: collect every class def (name, bases, fields, Meta).
 
@@ -856,6 +865,11 @@ def _collect_defs(
     in the result, so the resolver needs those names to see that the chain
     ends in a non-model instead of falling back to the ``*Mixin`` guess
     (issue #249).
+
+    The names alone can be wrong: ``Response`` may be a model of the
+    workspace. ``dropped`` collects the bases of each dropped module-level
+    class, for :func:`_model_children` to check. Parsing the file again with
+    those names in ``keep`` leaves the classes in.
     """
     # Strip leading BOM (U+FEFF) — Windows editors (Notepad, VS Code with
     # certain settings) save UTF-8 files with a byte-order mark. Without this
@@ -915,7 +929,9 @@ def _collect_defs(
         # in a model inheritance chain.
         if base_classes and all(
             NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes
-        ):
+        ) and (scope or model_name not in keep):
+            if dropped is not None and not scope:
+                dropped[model_name] = base_classes
             if non_model_names is not None:
                 non_model_names.add(f"{scope}{model_name}")
             i += 1
@@ -1933,6 +1949,16 @@ class _WorkspaceResolver:
         ] = {}
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
+        self._keep: dict[Path, set[str]] = {}
+
+    def keep_classes(self, path: Path, names: set[str]) -> None:
+        """Read ``path`` again without dropping ``names`` (see ``_collect_defs``)."""
+        resolved = self._resolved(path)
+        self._keep.setdefault(resolved, set()).update(names)
+        self.loaded.pop(path, None)
+        self.loaded.pop(resolved, None)
+        self._lookups.clear()
+        self._model_roots.clear()
 
     def index_models(self, models: Sequence[ParsedModel]) -> None:
         """Index concrete classes by ``(app_label, lowercased name)``.
@@ -1983,7 +2009,8 @@ class _WorkspaceResolver:
             # A SQLAlchemy base (``class CoreModel(Model)`` on
             # Flask-AppBuilder) must not turn its importers into Django models.
             if not is_sqlalchemy_only_source(content):
-                for d in _collect_defs(str(path), content, non_models):
+                keep = self._keep.get(path, ())
+                for d in _collect_defs(str(path), content, non_models, keep=keep):
                     defs.setdefault(d.name, d)
         except Exception:
             return None
@@ -2133,6 +2160,75 @@ class _WorkspaceResolver:
     def is_model_root(self, path: Path, base: str) -> bool:
         """Does ``base`` from ``path`` resolve to a Django model root?"""
         return self.model_root(path, base) is not None
+
+
+def _is_model_def(
+    model: ParsedModel,
+    resolver: _WorkspaceResolver,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+) -> bool:
+    """Does this class reach a model root through its own imports?
+
+    Each base is followed to its definition, so a class that only shares its
+    name with a model elsewhere in the workspace does not count.
+    """
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    if key in seen:
+        return False
+    if _looks_like_model(
+        model.base_classes,
+        lambda base: resolver.lookup(path, base)[0],
+        functools.partial(resolver.is_model_root, path),
+    ):
+        return True
+    parents = (resolver.resolve(path, base) for base in model.base_classes)
+    return any(p is not None and _is_model_def(p, resolver, seen | {key}) for p in parents)
+
+
+def _model_children(
+    path: Path, dropped: dict[str, list[str]], resolver: _WorkspaceResolver
+) -> set[str]:
+    """Classes dropped for their base names whose base is a workspace model."""
+    children = set()
+    for name, bases in dropped.items():
+        parents = (resolver.resolve(path, base) for base in bases)
+        if any(p is not None and _is_model_def(p, resolver) for p in parents):
+            children.add(name)
+    return children
+
+
+def _restore_model_children(
+    all_defs: list[ParsedModel],
+    sources: dict[Path, tuple[str, dict[str, list[str]]]],
+    resolver: _WorkspaceResolver,
+) -> None:
+    """Add the dropped classes that turn out to extend a workspace model.
+
+    ``sources`` maps each scanned file with dropped classes to its content and
+    their bases. A restored class can be the base of another dropped one, so
+    this repeats until nothing changes.
+    """
+    keep: dict[Path, set[str]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for path, (_content, dropped) in sources.items():
+            children = _model_children(path, dropped, resolver)
+            if not children:
+                continue
+            changed = True
+            keep.setdefault(path, set()).update(children)
+            for name in children:
+                del dropped[name]
+            resolver.keep_classes(path, children)
+    for path, names in keep.items():
+        # A restored class also brings the abstract models nested in its body.
+        all_defs.extend(
+            d
+            for d in _collect_defs(str(path), sources[path][0], keep=names)
+            if d.name.split(".")[0] in names
+        )
 
 
 def _pull_imported_bases(
@@ -2403,6 +2499,7 @@ def scan_workspace(
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
     star_imports: list[tuple[str, str]] = []
+    with_dropped: dict[Path, tuple[str, dict[str, list[str]]]] = {}
     scanned_files = 0
     for py in _iter_python_files(root_path, exclude_globs):
         scanned_files += 1
@@ -2412,16 +2509,20 @@ def scan_workspace(
             continue
         if is_sqlalchemy_only_source(content):
             continue
+        dropped: dict[str, list[str]] = {}
         try:
-            all_defs.extend(_collect_defs(str(py), content))
+            all_defs.extend(_collect_defs(str(py), content, dropped=dropped))
         except Exception as exc:
             print(
                 f"warning: skipping {py}: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
             continue
+        if dropped:
+            with_dropped[py] = (content, dropped)
         star_imports.extend(_star_imports(str(py), content))
     resolver = _WorkspaceResolver(root_path, exclude_globs)
+    _restore_model_children(all_defs, with_dropped, resolver)
     all_defs.extend(_pull_star_imported_defs(star_imports, all_defs, resolver))
     resolver.index_models(all_defs)
     all_defs.extend(
