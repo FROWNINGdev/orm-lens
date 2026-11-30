@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [py-1.18.7] - 2026-11-30
+
+> N+1s on inherited relations, and the child rows a delete takes along.
+
 ### Fixed
 
 - **cascade: multi-table children are listed.** Deleting a parent row also
@@ -26,9 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FormView` and `GalleryView` extend its own `View` model, so they were
   missing and `drift` reported them as only in migrations. The base is now
   followed through imports, and the class is kept when it leads to a model.
-  Classes that extend the framework's own `View` or `Response` still stay out.
+  Classes that extend the framework's own `View` or `Response` still stay out
+  (#447).
 
-- **`suggest-indexes` honours the leftmost-prefix rule (#426).** An index on
+- **`suggest-indexes` honours the leftmost-prefix rule.** An index on
   `(city, status, total)` already serves a filter on `city` and `status`, but
   the existing-index check compared whole column sets, so the two-column index
   was proposed anyway. Real projects hit this: Plane's
@@ -38,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The filter's columns are now compared against each existing index's leading
   columns, in declared order. An index led by a column the filter never
   mentions — `(total, city, status)` here — still does not count as covering
-  it, and single columns are still counted on their own.
+  it, and single columns are still counted on their own. Fixes #426 (#444).
 
 - **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
   A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
@@ -50,18 +55,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parent or a proxy's parent was taken for a plain field and its N+1 was
   missed. In GeoNode, `layer.owner` in a loop over `Dataset` (a child of
   `ResourceBase`) is reported again. Inherited plain fields are known too, so a
-  loop over an unknown model no longer takes them for relations.
+  loop over an unknown model no longer takes them for relations (#442).
 
 - **nplusone: a `JSONField` is not a manager when the model is unknown.**
   `row.payload.get(key, [])` got `prefetch_related("payload")`, with `high`
   confidence when the model was a variable. A name that is a plain field on
-  every model that has it is now skipped here too.
+  every model that has it is now skipped here too (#442).
 
 - **suggest-indexes: inherited abstract Meta options.** Indexes, unique constraints
   and `unique_together` inherited through an abstract model's Meta now suppress
   redundant proposals. Plain child Meta classes reset inheritance; explicit Meta
   inheritance follows Python's MRO. Own model metadata and JSON output
-  stay unchanged.
+  stay unchanged. Fixes #431 (#449).
+
+## [0.22.7] - 2026-11-30
+
+> Django view classes are no longer listed as models.
+
+### Fixed
+
+- **Views based on `ContextMixin` or `TemplateResponseMixin` are not
+  models.** A class such as
+  `class BookPage(TemplateResponseMixin, ContextMixin)` was listed as a
+  model because of its `*Mixin` bases. Fixes #430 (#441).
 
 ## [py-1.18.6] - 2026-11-30
 
