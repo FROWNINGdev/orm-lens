@@ -71,6 +71,50 @@ class CascadeCommandTest(unittest.TestCase):
         self.assertEqual(kills[0]["model"], "orders.LineItem")
         self.assertEqual(kills[0]["via_field"], "order")
 
+    def test_cascade_lists_implicit_children_of_the_resolved_parent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = "from django.db import models\nclass Customer(models.Model): pass\n"
+            _write(root / "other" / "models.py", base)
+            _write(
+                root / "shop" / "models.py",
+                base + "class Vip(Customer): pass\n"
+                "class Explicit(Customer):\n"
+                "    parent = models.OneToOneField(Customer, on_delete=models.CASCADE, parent_link=True)\n",
+            )
+            for target, expected in (
+                ("shop.Customer", {("shop.Vip", "customer_ptr"), ("shop.Explicit", "parent")}),
+                ("other.Customer", set()),
+            ):
+                code, out, _ = _run(["cascade", target, "--path", tmp, "--format", "json"])
+                self.assertEqual(code, 0)
+                entries = json.loads(out)["cascade_kills"]
+                self.assertCountEqual([(e["model"], e["via_field"]) for e in entries], expected)
+
+    def test_cascade_reports_custom_on_delete_for_manual_review(self) -> None:
+        with TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "shop" / "models.py",
+                "from django.db import models\n"
+                "def keep_history(collector, field, sub_objs, using): pass\n"
+                "class Customer(models.Model): pass\n"
+                "class Invoice(models.Model):\n"
+                "    customer = models.ForeignKey(Customer, on_delete=keep_history)\n"
+                "    billing = models.ForeignKey(Customer, on_delete=models.SET(keep_history))\n"
+                "    customers = models.ManyToManyField(Customer)\n",
+            )
+            args = ["cascade", "shop.Customer", "--path", tmp]
+            code, out, _ = _run(args)
+            self.assertEqual(code, 0)
+            self.assertIn("shop.Invoice  via customer  (keep_history)", out)
+            code, out, _ = _run([*args, "--format", "json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual(payload["custom"], [
+                {"model": "shop.Invoice", "via_field": "customer", "on_delete": "keep_history"}
+            ])
+            self.assertEqual([entry["via_field"] for entry in payload["set_null"]], ["billing"])
+
     def test_self_referential_cascade_is_reported(self) -> None:
         with TemporaryDirectory() as tmp:
             _write(

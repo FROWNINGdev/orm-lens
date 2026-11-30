@@ -489,7 +489,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Blast radius of deleting a row: inbound relations grouped by "
             "on_delete behavior (cascade_kills, set_null, protected, "
-            "unhandled for DO_NOTHING). DB_CASCADE entries list the "
+            "unhandled for DO_NOTHING, custom for manual review). DB_CASCADE entries list the "
             "pre_delete/post_delete receivers that will not run as "
             "skipped_receivers." + _WORKSPACE_HINT
         ),

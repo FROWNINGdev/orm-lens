@@ -538,7 +538,7 @@ The comment goes up **before** the job fails, so a blocked PR still explains why
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.5
+    rev: py-v1.18.7
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
@@ -573,11 +573,11 @@ repos:
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.5/templates/migration-risk.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.7/templates/migration-risk.yml
     inputs:
       path: backend            # project root, relative to the repository
       # severity: warning      # report warnings too; critical findings still fail the job
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.5/templates/nplusone.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.7/templates/nplusone.yml
 ```
 
 Or write the job yourself:
@@ -610,6 +610,7 @@ Exit codes are CI-native: `diff` and `nplusone` exit `1` on findings, `migration
 | **Aider** | add `orm-lens-mcp` to your `mcp.json` | ✅ (via MCP) |
 | **Continue.dev** | register the MCP server in `~/.continue/config.json` | ✅ (via MCP) |
 | **Zed** | register the MCP server in Zed settings | ✅ (via MCP) |
+| **Gemini CLI** | `gemini extensions install https://github.com/FROWNINGdev/orm-lens` (needs [uv](https://docs.astral.sh/uv/)) | ✅ (via MCP) |
 | **Any MCP-compatible client** | point `command` at `orm-lens-mcp`, set `ORM_LENS_ROOT` | ✅ |
 | **pre-commit** | `repo: https://github.com/FROWNINGdev/orm-lens` + two hook ids | ✅ |
 | **GitHub Actions** | `uses: FROWNINGdev/orm-lens@action-v1` — annotations or SARIF | ✅ |

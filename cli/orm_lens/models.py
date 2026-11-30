@@ -146,8 +146,27 @@ class ParsedModel:
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
     implicit_parent_links: set[str] = field(default_factory=set)
     """Auto-created Django parent-link columns that can suppress drift advisories."""
+    implicit_parents: list[ParsedModel] = field(default_factory=list, repr=False, compare=False)
+    """Concrete parents linked by those columns, used by ``cascade_preview``."""
+    parent_table_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
+    """Fields read from a concrete parent's table, nearest parent first.
+
+    Set for multi-table children and proxies. The child's own table has no
+    such columns, so :meth:`all_fields` leaves them out, but every instance
+    still has the attributes."""
     mptt_field_names: dict[str, str | None] = field(default_factory=dict, repr=False, compare=False)
     """Internal MPTTMeta names, with None for a dynamically set name."""
+    meta_bases: list[str] | None = field(default=None, repr=False, compare=False)
+    """Internal Meta declaration: None means absent, [] means a plain Meta.
+
+    Explicit bases are source references, not imported or executed classes.
+    """
+    inherited_index_options: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    """Abstract Meta options used only for index coverage, never serialized."""
+
+    def index_options(self) -> dict[str, str]:
+        """Meta for index coverage, with own declarations taking precedence."""
+        return {**self.inherited_index_options, **self.meta}
 
     def all_fields(self) -> list[ParsedField]:
         """Every field on this model's own table, parent-first.
@@ -407,7 +426,8 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     (FK nulled/reset), ``protected`` (delete blocked by PROTECT/RESTRICT),
     ``unhandled`` (DO_NOTHING: Django leaves the rows, so the FK constraint
     fails the delete; ``"db_constraint": false`` when there is none and the
-    rows are left pointing nowhere instead).
+    rows are left pointing nowhere instead), and ``custom`` (custom callables
+    whose behavior needs manual review).
     Django 6.1's ``DB_CASCADE`` / ``DB_SET_NULL`` / ``DB_SET_DEFAULT`` join
     the matching bucket with ``"db_level": true``. Static source analysis —
     ``count_hint`` stays ``"unknown"`` because we never touch a database.
@@ -431,6 +451,7 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
         "set_null": [],
         "protected": [],
         "unhandled": [],
+        "custom": [],
     }
     user_model = find_user_model(index)
     user_name = user_model.name if user_model is not None else None
@@ -438,6 +459,12 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     for app in index.apps:
         for other in app.models:
             is_self = other is m
+            if any(parent is m for parent in other.implicit_parents):
+                out["cascade_kills"].append({
+                    "model": f"{app.name}.{other.name}",
+                    "via_field": f"{m.name.lower()}_ptr",
+                    "count_hint": "unknown",
+                })
             # Abstract-base fields are copied onto every concrete child's
             # table, so they are inbound relations too. ``fields`` alone
             # misses them: an Owned mixin's FK looked isolated.
@@ -477,6 +504,9 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
                     if _NO_DB_CONSTRAINT.search(f.args or ""):
                         entry["db_constraint"] = False
                     out["unhandled"].append(entry)
+                elif f.on_delete and f.relation_kind != "ManyToManyField":
+                    entry["on_delete"] = f.on_delete
+                    out["custom"].append(entry)
     return out
 
 

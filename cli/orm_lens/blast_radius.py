@@ -303,6 +303,9 @@ def _cascade_line(cascade: dict[str, Any]) -> str:
     left = len(cascade.get("unhandled", []))
     if left:
         line += f", {left} left by DO_NOTHING"
+    custom = len(cascade.get("custom", []))
+    if custom:
+        line += f", {custom} custom on_delete to review"
     return line
 
 
