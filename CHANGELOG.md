@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   composite. A plain B-tree index on the whole JSON value does not help a key
   lookup, so JSON fields are now left out of proposals the way many-to-many
   fields are. They still show up under the observed usage. Fixes #428.
+
 - **suggest-indexes: a descending field in an existing index counts.**
   `models.Index(fields=["user", "-thread"])` already serves a filter on
   `user` and `thread`, but the leading `-` kept it from matching, so the same
