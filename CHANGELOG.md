@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **parser: children of a model named like a framework class are kept.** A
+  class was dropped when all its bases had names such as `Response`, `View` or
+  `Form`, even if the base was a model in the workspace. Baserow's `GridView`,
+  `FormView` and `GalleryView` extend its own `View` model, so they were
+  missing and `drift` reported them as only in migrations. The base is now
+  followed through imports, and the class is kept when it leads to a model.
+  Classes that extend the framework's own `View` or `Response` still stay out.
+
 - **`suggest-indexes` honours the leftmost-prefix rule (#426).** An index on
   `(city, status, total)` already serves a filter on `city` and `status`, but
   the existing-index check compared whole column sets, so the two-column index
