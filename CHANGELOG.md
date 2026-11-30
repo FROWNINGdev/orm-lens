@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cascade` reports a relation whose `on_delete` is a project function
+  (#425).** The bucket chain knew only Django's own names — `CASCADE`,
+  `SET_NULL`, `PROTECT` and the rest — and silently dropped anything else,
+  so a model whose only inbound relation used a custom callable was
+  reported as `no inbound relations — the delete is isolated`. PostHog has
+  four of these, such as `on_delete=orphan_check_on_subject_delete`. Those
+  relations now land in a `custom` bucket carrying the function's name, and
+  the text output lists them under `custom on_delete, check by hand`, since
+  what the function does to the rows cannot be read from its name.
+  `models.SET(func)` keeps its existing bucket and a `ManyToManyField`,
+  having no `on_delete`, is not listed.
+
 ## [py-1.18.6] - 2026-11-30
 
 > Fewer false alarms in migration-risk, nplusone and suggest-indexes.

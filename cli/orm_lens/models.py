@@ -407,7 +407,9 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     (FK nulled/reset), ``protected`` (delete blocked by PROTECT/RESTRICT),
     ``unhandled`` (DO_NOTHING: Django leaves the rows, so the FK constraint
     fails the delete; ``"db_constraint": false`` when there is none and the
-    rows are left pointing nowhere instead).
+    rows are left pointing nowhere instead) and ``custom`` (``on_delete`` is
+    a project function, carried in ``on_delete``: what it does to those rows
+    cannot be read from the name, so it is reported for a human to check).
     Django 6.1's ``DB_CASCADE`` / ``DB_SET_NULL`` / ``DB_SET_DEFAULT`` join
     the matching bucket with ``"db_level": true``. Static source analysis —
     ``count_hint`` stays ``"unknown"`` because we never touch a database.
@@ -431,6 +433,7 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
         "set_null": [],
         "protected": [],
         "unhandled": [],
+        "custom": [],
     }
     user_model = find_user_model(index)
     user_name = user_model.name if user_model is not None else None
@@ -477,6 +480,12 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
                     if _NO_DB_CONSTRAINT.search(f.args or ""):
                         entry["db_constraint"] = False
                     out["unhandled"].append(entry)
+                elif f.relation_kind != "ManyToManyField" and f.on_delete:
+                    # A project's own callable. Django names are handled
+                    # above, so anything left is one we cannot interpret —
+                    # reporting it beats calling the delete isolated.
+                    entry["on_delete"] = f.on_delete
+                    out["custom"].append(entry)
     return out
 
 

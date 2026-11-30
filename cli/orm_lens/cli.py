@@ -631,6 +631,7 @@ def _cmd_cascade(args: argparse.Namespace) -> int:
     nulls = result["set_null"]
     prot = result["protected"]
     left = result["unhandled"]
+    custom = result.get("custom", [])
     print(f"deleting one {result['target']} row:")
     if kills:
         print(f"  CASCADE-deletes rows in ({len(kills)}):")
@@ -648,7 +649,11 @@ def _cmd_cascade(args: argparse.Namespace) -> int:
         print(f"  left as-is by DO_NOTHING in ({len(left)}):")
         for e in left:
             print(f"    - {e['model']}  via {e['via_field']}{_cascade_suffix(e)}")
-    if not (kills or nulls or prot or left):
+    if custom:
+        print(f"  custom on_delete, check by hand ({len(custom)}):")
+        for e in custom:
+            print(f"    - {e['model']}  via {e['via_field']}  ({e['on_delete']})")
+    if not (kills or nulls or prot or left or custom):
         print("  no inbound relations — the delete is isolated.")
     if any(e.get("db_level") for e in kills + nulls):
         print(
@@ -670,6 +675,11 @@ def _cmd_cascade(args: argparse.Namespace) -> int:
         print(
             "  (no constraint) = db_constraint=False: the delete goes "
             "through and those rows keep an id that points nowhere."
+        )
+    if custom:
+        print(
+            "  custom on_delete: a function in the project decides what "
+            "happens to those rows, so this preview cannot say."
         )
     return 0
 

@@ -105,6 +105,66 @@ class CascadeCommandTest(unittest.TestCase):
             self.assertEqual(payload["protected"][0]["via_field"], "protected_parent")
             self.assertTrue(payload["protected"][0]["self"])
 
+    def test_custom_on_delete_function_is_reported(self) -> None:
+        """``on_delete`` can be a project's own function. The bucket chain
+        knew only Django's names and dropped the rest, so a model whose one
+        inbound relation used a custom callable looked isolated (#425)."""
+        with TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "shop" / "models.py",
+                "from django.db import models\n\n"
+                "def KEEP_HISTORY(collector, field, sub_objs, using):\n"
+                "    collector.add_field_update(field, None, sub_objs)\n\n"
+                "class Customer(models.Model):\n"
+                "    name = models.CharField(max_length=50)\n\n"
+                "class Invoice(models.Model):\n"
+                "    customer = models.ForeignKey(\n"
+                "        Customer, null=True, on_delete=KEEP_HISTORY\n"
+                "    )\n",
+            )
+            code, out, _err = _run(["cascade", "shop.Customer", "--path", tmp])
+            self.assertEqual(code, 0)
+            self.assertNotIn("the delete is isolated", out)
+            self.assertIn("custom on_delete, check by hand (1):", out)
+            self.assertIn("shop.Invoice  via customer  (KEEP_HISTORY)", out)
+
+            code, out, _err = _run(
+                ["cascade", "shop.Customer", "--path", tmp, "--format", "json"]
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual(len(payload["custom"]), 1)
+            self.assertEqual(payload["custom"][0]["model"], "shop.Invoice")
+            self.assertEqual(payload["custom"][0]["via_field"], "customer")
+            self.assertEqual(payload["custom"][0]["on_delete"], "KEEP_HISTORY")
+
+    def test_set_with_a_function_and_m2m_are_not_custom(self) -> None:
+        """``models.SET(func)`` is a Django name and keeps its own bucket, and
+        a ManyToManyField has no ``on_delete`` to report (#425)."""
+        with TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "shop" / "models.py",
+                "from django.db import models\n\n"
+                "def fallback():\n"
+                "    return 1\n\n"
+                "class Customer(models.Model):\n"
+                "    name = models.CharField(max_length=50)\n\n"
+                "class Invoice(models.Model):\n"
+                "    customer = models.ForeignKey(\n"
+                "        Customer, null=True, on_delete=models.SET(fallback)\n"
+                "    )\n\n"
+                "class Tag(models.Model):\n"
+                "    customers = models.ManyToManyField(Customer)\n",
+            )
+            code, out, _err = _run(
+                ["cascade", "shop.Customer", "--path", tmp, "--format", "json"]
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual(payload["custom"], [])
+            self.assertEqual(len(payload["set_null"]), 1)
+            self.assertEqual(payload["set_null"][0]["via_field"], "customer")
+
     def test_abstract_base_relations_are_included(self) -> None:
         """Django copies an abstract base's fields onto every concrete child's
         table. ``cascade_preview`` read only ``model.fields``, so an FK declared
