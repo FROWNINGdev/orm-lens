@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Spanish rule index.** The queryset rules `DOL001` through `DOL008` now
+  have a partial-locale index in Spanish, linked from the Spanish README and
+  the complete rule reference. Its rows link to the English rule pages until
+  the Spanish pages exist. Refs #99.
+
 ### Fixed
 
 - Custom session models on Django's `AbstractBaseSession` keep `session_key`,
