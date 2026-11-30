@@ -103,6 +103,32 @@ class SuggestIndexesTest(unittest.TestCase):
             proposed_fieldsets = [p["fields"] for p in result["proposed_indexes"]]
             self.assertIn(["status", "user"], proposed_fieldsets)
 
+    def test_descending_meta_index_covers_composite_equality(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Watch(models.Model):\n"
+                "    user = models.IntegerField()\n"
+                "    thread = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["user", "-thread"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Watch\n"
+                "def watches(u, t):\n"
+                "    return Watch.objects.filter(user=u, thread=t)\n"
+                "def watch(u, t):\n"
+                "    return Watch.objects.get(user=u, thread=t)\n",
+            )
+
+            result = suggest_indexes("shop", "Watch", str(root))
+
+            self.assertEqual(result["existing_meta_indexes"], [["user", "-thread"]])
+            self.assertEqual([p["fields"] for p in result["proposed_indexes"]], [["thread"]])
+
     def test_order_by_and_lookup_stripping(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
