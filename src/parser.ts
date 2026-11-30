@@ -155,9 +155,10 @@ function detectClassIndent(lines: string[], classLineIdx: number): number {
   return 4;
 }
 
-// `models.Manager()` and `models.QuerySet()` declare managers, not columns.
-// FIELD_RE matches any `models.<Name>(`, so skip these in the model body.
-const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet']);
+// `models.Manager()`, `models.QuerySet()`, and functional `models.*Choices()`
+// declare managers or choices enums, not columns. FIELD_RE matches any
+// `models.<Name>(`, so skip these in the model body.
+const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet', 'Choices', 'TextChoices', 'IntegerChoices']);
 
 const BARE_FIELD_TYPES = [
   'CharField', 'TextField', 'SlugField', 'EmailField', 'URLField', 'UUIDField',
@@ -620,7 +621,7 @@ const PERMISSIONS_MIXIN = [
 ];
 
 /**
- * Fields of `django.contrib.auth`'s abstract bases, which live in
+ * Fields of Django's auth and session abstract bases, which live in
  * site-packages where a workspace scan never looks. `is_active` on
  * `AbstractBaseUser` is a plain class attribute, not a field.
  * `TimeStampedModel` declares `created` and `modified` in both
@@ -637,6 +638,14 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
     ],
   ],
   ['AbstractBaseUser', ABSTRACT_BASE_USER],
+  [
+    'AbstractBaseSession',
+    [
+      djangoField('session_key', 'CharField', 'max_length=40, primary_key=True', 'AbstractBaseSession'),
+      djangoField('session_data', 'TextField', '', 'AbstractBaseSession'),
+      djangoField('expire_date', 'DateTimeField', 'db_index=True', 'AbstractBaseSession'),
+    ],
+  ],
   ['PermissionsMixin', PERMISSIONS_MIXIN],
   [
     'AbstractUser',

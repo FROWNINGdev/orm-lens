@@ -578,6 +578,8 @@ Dieciséis comprobaciones del lado del editor (`DOL001`–`DOL032`) con códigos
 
 → **[Referencia completa de reglas](../rules/README.md)** — cada código con ejemplos malos/buenos, comportamiento del QuickFix y sintaxis de supresión.
 
+→ **[Referencia de reglas en español](rules/es/README.md)** — el índice de las reglas de queryset (`DOL001`–`DOL008`).
+
 ### Supresión en línea
 
 ```python
