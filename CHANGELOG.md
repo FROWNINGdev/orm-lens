@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
+  A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
+  listed as a model through the `*Mixin` suffix guess. Both names are now
+  non-model bases in the Python and TypeScript parsers. Fixes #430 (#441).
+
 - **nplusone: inherited relations count.** The schema only had fields a model
   declares itself, so a `ForeignKey` from an abstract base, a multi-table
   parent or a proxy's parent was taken for a plain field and its N+1 was
@@ -38,11 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Spanish pages exist. Refs #99 (#420).
 
 ### Fixed
-
-- **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
-  A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
-  listed as a model through the `*Mixin` suffix guess. Both names are now
-  non-model bases in the Python and TypeScript parsers (issue #430).
 
 - **nplusone: a date is not a relation when the model is a variable.** In
   `for row in model.objects.all()` (or `cls.objects`), a name that is a plain
