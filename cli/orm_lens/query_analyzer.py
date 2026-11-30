@@ -370,7 +370,7 @@ def _covered_field_groups(model: Any) -> list[list[str]]:
     ``<fk>_id`` column names are folded onto the relation's field name so a
     group written either way matches the lookups (#225).
     """
-    meta = model.meta
+    meta = model.index_options()
     aliases = _fk_column_aliases(model)
     return [
         [aliases.get(f, f) for f in (name.lstrip("-") for name in group)]
@@ -732,7 +732,7 @@ def suggest_indexes(
     order_by_summary = _summarise_order_by(all_order_by)
     aggregate_summary = _summarise_order_by(all_aggregate)  # same shape
 
-    existing = _existing_meta_indexes(target_model.meta)
+    existing = _existing_meta_indexes(target_model.index_options())
     already_indexed = _indexed_single_fields(target_model)
     # Reverse lookups aren't declared fields; many-to-many fields use another
     # table, and a key lookup inside a JSON value needs a GIN or expression

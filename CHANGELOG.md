@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confidence when the model was a variable. A name that is a plain field on
   every model that has it is now skipped here too.
 
+- **suggest-indexes: inherited abstract Meta options.** Indexes, unique constraints
+  and `unique_together` inherited through an abstract model's Meta now suppress
+  redundant proposals. Plain child Meta classes reset inheritance; explicit Meta
+  inheritance follows Python's MRO. Own model metadata and JSON output
+  stay unchanged.
+
 ## [py-1.18.6] - 2026-11-30
 
 > Fewer false alarms in migration-risk, nplusone and suggest-indexes.

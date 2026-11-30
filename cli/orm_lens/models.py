@@ -154,6 +154,17 @@ class ParsedModel:
     still has the attributes."""
     mptt_field_names: dict[str, str | None] = field(default_factory=dict, repr=False, compare=False)
     """Internal MPTTMeta names, with None for a dynamically set name."""
+    meta_bases: list[str] | None = field(default=None, repr=False, compare=False)
+    """Internal Meta declaration: None means absent, [] means a plain Meta.
+
+    Explicit bases are source references, not imported or executed classes.
+    """
+    inherited_index_options: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    """Abstract Meta options used only for index coverage, never serialized."""
+
+    def index_options(self) -> dict[str, str]:
+        """Meta for index coverage, with own declarations taking precedence."""
+        return {**self.inherited_index_options, **self.meta}
 
     def all_fields(self) -> list[ParsedField]:
         """Every field on this model's own table, parent-first.

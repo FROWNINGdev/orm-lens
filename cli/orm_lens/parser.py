@@ -1033,7 +1033,20 @@ def _collect_defs(
             active_rx = rx if active_indent == indent else _build_body_regexes(active_indent)
 
             is_mptt_meta = line_indent == indent and bool(re.match(r"class\s+MPTTMeta\b", stripped))
+            if line_indent == active_indent and re.match(
+                r"(?:class\s+Meta\b|Meta\s*(?::[^=]+)?=(?!=))", stripped
+            ):
+                # Headers and direct/annotated bindings supply Meta even when
+                # their value cannot be resolved without executing source.
+                model.meta_bases = ["<unresolved>"]
             if not cond_stack and (rx["META_START_RE"].match(inner) or is_mptt_meta):
+                if not is_mptt_meta:
+                    try:
+                        header = ast.parse(stripped.split(":", 1)[0] + ": pass").body[0]
+                        if isinstance(header, ast.ClassDef) and not header.keywords:
+                            model.meta_bases = [ast.unparse(base) for base in header.bases]
+                    except SyntaxError:
+                        pass
                 meta_items = _inline_meta_items(stripped)
                 k = j + 1
                 while k < len(lines):
@@ -1745,6 +1758,133 @@ def _attach_inherited_fields(
         ]
 
 
+def _attach_inherited_index_options(
+    all_defs: list[ParsedModel],
+    resolver: _WorkspaceResolver | None,
+    known_non_models: dict[str, set[str]] | None,
+) -> None:
+    """Resolve only index-bearing abstract Meta options, without changing own Meta.
+
+    Django exposes an abstract model's Meta for inheritance, resets abstract,
+    and looks up an inherited Meta unless the child explicitly subclasses Meta:
+    https://docs.djangoproject.com/en/5.2/topics/db/models/#meta-inheritance
+    Explicit multiple Meta bases use C3 order, not a union of flattened options.
+    Unresolved or inconsistent references contribute no inherited coverage.
+    """
+    by_name: dict[str, list[ParsedModel]] = {}
+    for model in all_defs:
+        by_name.setdefault(model.name, []).append(model)
+
+    def key(model: ParsedModel) -> tuple[str, str, int]:
+        return model.file_path, model.name, model.line_number
+
+    canonical = {key(model): model for model in all_defs}
+
+    def resolved_base(model: ParsedModel, reference: str) -> ParsedModel | None:
+        if resolver is not None:
+            parent = resolver.resolve(Path(model.file_path), reference)
+        else:
+            parent = _pick_base(by_name.get(reference, []), model)
+        if parent is None:
+            return None
+        return canonical.setdefault(key(parent), parent)
+
+    def abstract_base(model: ParsedModel, reference: str) -> ParsedModel | None:
+        parent = resolved_base(model, reference)
+        if parent is None:
+            return None
+        if not _is_abstract(parent) or not _has_model_ancestry(
+            parent, by_name, resolver, known_non_models=known_non_models
+        ):
+            return None
+        return parent
+
+    def known_without_meta(
+        model: ParsedModel, seen: frozenset[tuple[str, str, int]] = frozenset()
+    ) -> bool:
+        """Only skip a mixin when its entire known ancestry has no Meta."""
+        if model.meta_bases is not None or key(model) in seen:
+            return False
+        for reference in model.base_classes:
+            parent = resolved_base(model, reference)
+            if parent is None:
+                if reference == "object":
+                    continue
+                return False
+            if not known_without_meta(parent, seen | {key(model)}):
+                return False
+        return True
+
+    orders: dict[tuple[str, str, int], list[ParsedModel] | None] = {}
+
+    def meta_order(model: ParsedModel) -> list[ParsedModel] | None:
+        model_key = key(model)
+        if model_key in orders:
+            return orders[model_key]
+        orders[model_key] = None  # Also breaks cycles in malformed source.
+        parents: list[ParsedModel] = []
+        sequences: list[list[ParsedModel]] = []
+        for reference in model.meta_bases or []:
+            if reference == "object":
+                continue
+            if not reference.endswith(".Meta"):
+                return None
+            parent = abstract_base(model, reference[:-5])
+            if parent is None:
+                return None
+            order = meta_order(parent)
+            if order is None:
+                return None
+            parents.append(parent)
+            sequences.append(list(order))
+        sequences.append(parents)
+        result = [model]
+        while any(sequences):
+            candidate = next(
+                (
+                    sequence[0]
+                    for sequence in sequences
+                    if sequence and not any(
+                        sequence[0] is tail
+                        for other in sequences for tail in other[1:]
+                    )
+                ),
+                None,
+            )
+            if candidate is None:
+                return None
+            result.append(candidate)
+            for sequence in sequences:
+                if sequence and sequence[0] is candidate:
+                    sequence.pop(0)
+        orders[model_key] = result
+        return result
+
+    for model in all_defs:
+        model.inherited_index_options = {}
+        owner = model
+        if model.meta_bases is None:
+            # Known plain mixins without Meta do not mask a later base's Meta.
+            # Stop at a supplied/unknown Meta rather than unioning model bases.
+            parent = None
+            for reference in model.base_classes:
+                resolved = resolved_base(model, reference)
+                if resolved is not None and known_without_meta(resolved):
+                    continue
+                parent = abstract_base(model, reference)
+                break
+            if parent is None:
+                continue
+            owner = parent
+        order = meta_order(owner)
+        if order is None:
+            continue
+        for ancestor in order[1:] if owner is model else order:
+            for option in ("indexes", "constraints", "unique_together"):
+                if option not in model.meta and option in ancestor.meta:
+                    model.inherited_index_options.setdefault(option, ancestor.meta[option])
+
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -1768,6 +1908,7 @@ def _resolve_and_filter(
     workspace-defined too.
     """
     _attach_inherited_fields(all_defs, resolver, known_non_models)
+    _attach_inherited_index_options(all_defs, resolver, known_non_models)
     if resolver is None:
         names_by_file: dict[str, set[str]] = {}
         for m in all_defs:
