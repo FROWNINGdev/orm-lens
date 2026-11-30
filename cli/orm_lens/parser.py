@@ -2472,7 +2472,10 @@ def _iter_python_files(root: Path, excludes: Sequence[str]) -> Iterable[Path]:
             # Big apps split models/ into sub-packages: PostHog keeps Team in
             # models/team/team.py, Plane in db/models/integration/. Any .py
             # below a models/ folder is a model source, not just its children.
-            under_models = "models" in Path(dirpath).relative_to(root).parts
+            # Include the root's own name: a workspace opened at the models/
+            # folder keeps its direct files as model sources.
+            parts = (root.name,) + Path(dirpath).relative_to(root).parts
+            under_models = "models" in parts
             if name in MODEL_SOURCE_FILES or (
                 under_models and name.endswith(".py") and name != "__init__.py"
             ):

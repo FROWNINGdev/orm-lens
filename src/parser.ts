@@ -783,14 +783,30 @@ export function parseModelsFile(filePath: string, content: string): ParsedModel[
   return resolveAndFilter(collectDefs(filePath, content));
 }
 
+function isAppDir(dir: string): boolean {
+  try {
+    if (fs.statSync(path.join(dir, 'migrations')).isDirectory()) return true;
+  } catch {
+    // No migrations directory; apps.py is the other Django app marker.
+  }
+  return fs.existsSync(path.join(dir, 'apps.py'));
+}
+
 function appDirFor(fsPath: string): { dir: string; name: string } {
   const parent = path.dirname(fsPath);
-  const parentName = path.basename(parent);
-  if (parentName === 'models') {
-    const grand = path.dirname(parent);
-    return { dir: grand, name: path.basename(grand) };
+  const start = path.basename(parent) === 'models' ? path.dirname(parent) : parent;
+  // Match the CLI's _app_dir_for: walk up through package parents and stop at
+  // the first directory Django would call an app. A nested models/ package is
+  // not itself the app when the app root sits higher in the tree.
+  let current = start;
+  while (!isAppDir(current)) {
+    const up = path.dirname(current);
+    if (up === current || !fs.existsSync(path.join(up, '__init__.py'))) {
+      return { dir: start, name: path.basename(start) };
+    }
+    current = up;
   }
-  return { dir: parent, name: parentName };
+  return { dir: current, name: path.basename(current) };
 }
 
 // Convert a "**/name/**" style glob prefix/segment into a simple test.
@@ -885,9 +901,11 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         continue;
       }
       // Any module below a models/ folder is a model source, not just its
-      // direct children: PostHog keeps models in models/team/team.py.
-      const dirParts = rel.split('/').filter(Boolean);
-      if (dirParts.slice(0, -1).includes('models') && entry.name.endsWith('.py')) {
+      // direct children: PostHog keeps models in models/team/team.py. Include
+      // the root's own name so a workspace opened at models/ keeps its files.
+      const relParts = rel.split('/').filter(Boolean);
+      const dirParts = [path.basename(root), ...relParts.slice(0, -1)];
+      if (dirParts.includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }
@@ -1091,6 +1109,10 @@ export async function scanWorkspace(
       ),
       vscode.workspace.findFiles(
         new vscode.RelativePattern(folder, '**/models/*.py'),
+        excludePattern
+      ),
+      vscode.workspace.findFiles(
+        new vscode.RelativePattern(folder, '**/models/**/*.py'),
         excludePattern
       ),
     ])

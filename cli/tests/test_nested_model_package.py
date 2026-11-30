@@ -76,6 +76,14 @@ class NestedModelPackageTests(unittest.TestCase):
         self.assertEqual([f.name for f in by_name["Book"].fields], ["title"])
         self.assertEqual([f.name for f in by_name["Hook"].fields], ["url"])
 
+    def test_workspace_root_named_models_keeps_its_direct_file(self) -> None:
+        # Opening the models/ folder itself used to include book.py; the
+        # widened check must not drop it just because the root has no parent
+        # segment called "models" below it.
+        root = self.root / "shop" / "models"
+        found = {p.name for p in _iter_python_files(root, ())}
+        self.assertIn("book.py", found)
+
 
 if __name__ == "__main__":
     unittest.main()
