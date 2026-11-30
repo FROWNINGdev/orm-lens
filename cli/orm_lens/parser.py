@@ -2276,7 +2276,11 @@ def iter_workspace_py_files(
 def _attach_implicit_parent_links(
     models: list[ParsedModel], resolver: _WorkspaceResolver
 ) -> None:
-    """Find the columns Django adds for direct, resolved concrete parents."""
+    """Record what each model gets from its resolved concrete parents.
+
+    That is the parent-link columns Django adds and the fields that stay on
+    the parents' tables.
+    """
     configured_labels = _configured_app_labels(models)
 
     def model_key(model: ParsedModel) -> tuple[Path, str]:
@@ -2310,7 +2314,7 @@ def _attach_implicit_parent_links(
                         pending.append(ancestor)
         return next(iter(resolved)) if len(resolved) == 1 else None
 
-    for model in concrete.values():
+    def concrete_parents(model: ParsedModel) -> dict[tuple[Path, str], ParsedModel]:
         path = Path(model.file_path)
         parents = {}
         for base in model.base_classes:
@@ -2320,6 +2324,22 @@ def _attach_implicit_parent_links(
             key = concrete_key(parent)
             if key is not None and concrete[key] is not model:
                 parents[key] = concrete[key]
+        return parents
+
+    direct_parents = {key: concrete_parents(model) for key, model in concrete.items()}
+    for key, model in (*concrete.items(), *proxies.items()):
+        pending = list((direct_parents[key] if key in concrete else concrete_parents(model)).items())
+        visited = {key}
+        while pending:
+            parent_key, parent = pending.pop(0)
+            if parent_key in visited:
+                continue
+            visited.add(parent_key)
+            model.parent_table_fields.extend(parent.all_fields())
+            pending.extend(direct_parents[parent_key].items())
+
+    for child_key, model in concrete.items():
+        parents = dict(direct_parents[child_key])
         if not parents:
             continue
 
