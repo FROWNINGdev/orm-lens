@@ -1579,6 +1579,13 @@ class NPlusOneScanner(ast.NodeVisitor):
             kind = self._classify(model_root, attr, kind_hint)
             if kind == "scalar":
                 continue
+            if (
+                kind_hint == "m2m"
+                and model_root not in self.models_schema
+                and self._scalar_on_every_model(attr)
+            ):
+                # ``row.payload.get(key, [])`` on a JSONField, not a manager.
+                continue
             if kind in ("fk", "o2o", "reverse_o2o"):
                 # A single-valued relation is loaded by either clause:
                 # select_related joins it, prefetch_related batches it.
@@ -1906,6 +1913,45 @@ def _walk_for_accesses(
         _walk_for_accesses(child, loop_var, hits)
 
 
+_FIELD_KINDS = {"ForeignKey": "fk", "OneToOneField": "o2o", "ManyToManyField": "m2m"}
+
+
+def _add_inherited_fields(
+    schema: _RelationSchema, index: WorkspaceIndex, user_model_name: str | None
+) -> None:
+    """Add fields from abstract bases and concrete parents to ``schema``.
+
+    Runs after every declared field is in: the schema is keyed by class name,
+    and an inherited field must not replace one that a class declares. Only
+    the forward side is added, so no reverse accessor is guessed here.
+    """
+    for app in index.apps:
+        for model in app.models:
+            attrs = schema[model.name]
+            from_abstract = getattr(model, "inherited_fields", ())
+            from_parents = getattr(model, "parent_table_fields", ())
+            inherited: list[tuple[Any, str | None]] = [(f, model.name) for f in from_abstract]
+            # "self" on a concrete parent means that parent, not this model.
+            inherited += [(f, None) for f in from_parents]
+            for f, self_target in inherited:
+                if f.name in attrs:
+                    continue
+                if f.type == "GenericForeignKey":
+                    attrs[f.name] = "gfk"
+                    continue
+                if not f.is_relation:
+                    attrs[f.name] = "scalar"
+                    continue
+                attrs[f.name] = _FIELD_KINDS.get(f.relation_kind or "", "fk")
+                if attrs[f.name] in ("fk", "o2o") and _NULL_TRUE.search(f.args or ""):
+                    schema.nullable.add((model.name, f.name))
+                target = resolve_related_tail(f.related_model, user_model_name) if f.related_model else None
+                if target == "self":
+                    target = self_target
+                if target is not None:
+                    schema.targets[(model.name, f.name)] = target
+
+
 def _build_schema_from_index(index: WorkspaceIndex) -> dict[str, dict[str, str]]:
     """Flatten a ``WorkspaceIndex`` into ``{ModelName: {attr: kind}}``.
 
@@ -1938,6 +1984,7 @@ def _build_schema_from_index(index: WorkspaceIndex) -> dict[str, dict[str, str]]
                     schema.nullable.add((model.name, f.name))
     user_model = find_user_model(index)
     user_model_name = user_model.name if user_model else None
+    _add_inherited_fields(schema, index, user_model_name)
     for app in index.apps:
         for model in app.models:
             for f in model.fields:

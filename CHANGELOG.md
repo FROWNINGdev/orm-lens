@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **nplusone: inherited relations count.** The schema only had fields a model
+  declares itself, so a `ForeignKey` from an abstract base, a multi-table
+  parent or a proxy's parent was taken for a plain field and its N+1 was
+  missed. In GeoNode, `layer.owner` in a loop over `Dataset` (a child of
+  `ResourceBase`) is reported again. Inherited plain fields are known too, so a
+  loop over an unknown model no longer takes them for relations.
+
+- **nplusone: a `JSONField` is not a manager when the model is unknown.**
+  `row.payload.get(key, [])` got `prefetch_related("payload")`, with `high`
+  confidence when the model was a variable. A name that is a plain field on
+  every model that has it is now skipped here too.
+
 ## [py-1.18.6] - 2026-11-30
 
 > Fewer false alarms in migration-risk, nplusone and suggest-indexes.
