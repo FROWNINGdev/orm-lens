@@ -345,6 +345,37 @@ class SuggestIndexesTest(unittest.TestCase):
                 {"code": 2, "tags": 2},
             )
 
+    def test_json_field_key_lookups_are_counted_but_not_indexed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "from django.db.models import JSONField as J\n"
+                "class Task(models.Model):\n"
+                "    result = models.JSONField(default=dict)\n"
+                "    context = J(default=dict)\n"
+                "    state = models.CharField(max_length=20)\n",
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Task\n"
+                "def a():\n"
+                "    return Task.objects.filter(result__status='done')\n"
+                "def b():\n"
+                "    return Task.objects.exclude(result__status='failed')\n"
+                "def c():\n"
+                "    return Task.objects.filter(context__k='x', state='y')\n"
+                "def d():\n"
+                "    return Task.objects.filter(context__k='z', state='w')\n",
+            )
+
+            result = suggest_indexes("shop", "Task", str(root))
+            self.assertEqual([p["fields"] for p in result["proposed_indexes"]], [["state"]])
+            fields = [u["field"] for u in result["filter_usages"] if not u.get("composite")]
+            self.assertIn("result", fields)
+            self.assertIn("context", fields)
+
     def test_get_call_is_captured(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
