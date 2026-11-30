@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cascade: include child rows linked through implicit Django parent fields.**
+
 - **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
   A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
   listed as a model through the `*Mixin` suffix guess. Both names are now

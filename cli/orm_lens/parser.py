@@ -2377,7 +2377,8 @@ def _attach_implicit_parent_links(
                 if related is not None:
                     parents.pop(model_key(related), None)
 
-        model.implicit_parent_links = {f"{parent.name.lower()}_ptr" for parent in parents.values()}
+        model.implicit_parents = list(parents.values())
+        model.implicit_parent_links = {f"{parent.name.lower()}_ptr" for parent in model.implicit_parents}
 
 
 def scan_workspace(

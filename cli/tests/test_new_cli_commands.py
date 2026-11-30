@@ -71,6 +71,26 @@ class CascadeCommandTest(unittest.TestCase):
         self.assertEqual(kills[0]["model"], "orders.LineItem")
         self.assertEqual(kills[0]["via_field"], "order")
 
+    def test_cascade_lists_implicit_children_of_the_resolved_parent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = "from django.db import models\nclass Customer(models.Model): pass\n"
+            _write(root / "other" / "models.py", base)
+            _write(
+                root / "shop" / "models.py",
+                base + "class Vip(Customer): pass\n"
+                "class Explicit(Customer):\n"
+                "    parent = models.OneToOneField(Customer, on_delete=models.CASCADE, parent_link=True)\n",
+            )
+            for target, expected in (
+                ("shop.Customer", {("shop.Vip", "customer_ptr"), ("shop.Explicit", "parent")}),
+                ("other.Customer", set()),
+            ):
+                code, out, _ = _run(["cascade", target, "--path", tmp, "--format", "json"])
+                self.assertEqual(code, 0)
+                entries = json.loads(out)["cascade_kills"]
+                self.assertCountEqual([(e["model"], e["via_field"]) for e in entries], expected)
+
     def test_self_referential_cascade_is_reported(self) -> None:
         with TemporaryDirectory() as tmp:
             _write(

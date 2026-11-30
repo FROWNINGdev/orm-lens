@@ -145,6 +145,7 @@ class ParsedModel:
     """Names the class body sets to ``None``, which removes a field inherited
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
     implicit_parent_links: set[str] = field(default_factory=set)
+    implicit_parents: list[ParsedModel] = field(default_factory=list, repr=False, compare=False)
     """Auto-created Django parent-link columns that can suppress drift advisories."""
     parent_table_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
     """Fields read from a concrete parent's table, nearest parent first.
@@ -444,6 +445,12 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     for app in index.apps:
         for other in app.models:
             is_self = other is m
+            if any(parent is m for parent in other.implicit_parents):
+                out["cascade_kills"].append({
+                    "model": f"{app.name}.{other.name}",
+                    "via_field": f"{m.name.lower()}_ptr",
+                    "count_hint": "unknown",
+                })
             # Abstract-base fields are copied onto every concrete child's
             # table, so they are inbound relations too. ``fields`` alone
             # misses them: an Owned mixin's FK looked isolated.
