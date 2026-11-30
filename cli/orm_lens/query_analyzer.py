@@ -557,8 +557,10 @@ def _propose_indexes(
     unique = unique_fields or set()
     existing_set = {tuple(x) for x in existing}
     # Every column group already backed by an index, whichever Meta option
-    # declared it — indexes, unique_together or a UniqueConstraint.
-    existing_sets = [set(x) for x in (covered_groups or existing)]
+    # declared it — indexes, unique_together or a UniqueConstraint. Kept in
+    # declared order, because a B-tree is usable by any leftmost prefix of
+    # its columns and that order is what says which prefixes exist (#426).
+    existing_groups = [list(x) for x in (covered_groups or existing)]
     proposed: list[dict[str, Any]] = []
     covered_leaders: set[str] = set()
     # Bare column names already proposed as a single-column index. ``-field``
@@ -575,9 +577,11 @@ def _propose_indexes(
         key = tuple(fields)
         if key in existing_set:
             continue
-        # An existing index over the same columns answers this combo whatever
-        # order it was declared in.
-        if any(set(fields) == grp for grp in existing_sets):
+        # An existing index answers this combo when the combo's columns are
+        # a leftmost prefix of it: (city, status, total) already serves a
+        # filter on city and status. Within the prefix the order is free —
+        # these are all equalities — so compare the prefix as a set (#426).
+        if any(set(fields) == set(grp[: len(fields)]) for grp in existing_groups):
             continue
         # The equality on a unique column already narrows the scan to one row,
         # so the columns after it are never reached.
