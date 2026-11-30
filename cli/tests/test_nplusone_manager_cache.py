@@ -18,6 +18,7 @@ from tests.test_nplusone_detector import BLOG_SCHEMA, SHOP_SCHEMA, _write
     pytest.param(("", True), id="bare"),
     pytest.param((".all()", True), id="all"),
     pytest.param((".filter(pk=1)", False), id="filter"),
+    pytest.param((".filter(pk=1).first()", False), id="filter-first"),
     pytest.param((".exclude(pk=1)", False), id="exclude"),
     pytest.param((".count()", True), id="count"),
     pytest.param((".exists()", True), id="exists"),
@@ -124,7 +125,21 @@ def test_manager_cache_coverage(
         expected = relation.split(".")[-1] if prefetched else path
         assert len(findings) == 1
         assert findings[0].accessed == [expected]
-        assert findings[0].suggested_fix == f'.prefetch_related("{path}")'
+        filtered_fix = (
+            f'Batch the filtered `{path}` with `Prefetch("{path}", queryset=..., to_attr=...)`'
+            ' and read the stored list in the loop.'
+        )
+        if cache_served:
+            expected_fix = f'.prefetch_related("{path}")'
+        elif suffix == ".filter(pk=1).first()":
+            expected_fix = (
+                f"{filtered_fix} Preserve the original ordering and use None if the list is empty."
+            )
+        elif suffix in {".filter(pk=1)", ".exclude(pk=1)", ".exclude(pk=1)[:5]"}:
+            expected_fix = filtered_fix
+        else:
+            expected_fix = f"Move or batch the per-row operation on `{path}`."
+        assert findings[0].suggested_fix == expected_fix
     # Missing cache readers otherwise fall through as bare accesses with the same verdict.
     assert accesses[0][2] == tuple(re.findall(r"\.([a-z_]+)\(", suffix))
 
@@ -200,8 +215,32 @@ def test_non_manager_receivers_preserve_loaded_prefixes(
         assert findings[0].suggested_fix == f'.{method}("{path}")'
 
 
-@pytest.mark.parametrize("operation", ["get(pk=1)", "exclude(pk=1)"])
-def test_direct_manager_bypass_keeps_schema_less_heuristic(tmp_path: Path, operation: str) -> None:
+def test_mixed_single_valued_and_filtered_manager_advice(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "for post in Post.objects.all():\n"
+        "    print(post.author.name, post.tags.filter(pk=1).first(), post.comment_set.all())\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), BLOG_SCHEMA)
+    assert finding.accessed == ["author", "tags", "comment_set"]
+    assert finding.suggested_fix == (
+        '.select_related("author").prefetch_related("comment_set"). Batch the filtered `tags` with '
+        '`Prefetch("tags", queryset=..., to_attr=...)` and read the stored list in the loop. '
+        'Preserve the original ordering and use None if the list is empty.'
+    )
+
+
+@pytest.mark.parametrize(("operation", "expected_fix"), [
+    ("get(pk=1)", "Move or batch the per-row operation on `tags`."),
+    (
+        "exclude(pk=1)",
+        'Batch the filtered `tags` with `Prefetch("tags", queryset=..., to_attr=...)`'
+        ' and read the stored list in the loop.',
+    ),
+])
+def test_direct_manager_bypass_keeps_schema_less_heuristic(
+    tmp_path: Path, operation: str, expected_fix: str,
+) -> None:
     _write(
         tmp_path / "views.py",
         "for post in Post.objects.prefetch_related('tags'):\n"
@@ -210,4 +249,45 @@ def test_direct_manager_bypass_keeps_schema_less_heuristic(tmp_path: Path, opera
     findings = scan_for_nplusone(str(tmp_path))
     assert len(findings) == 1
     assert findings[0].accessed == ["tags"]
-    assert findings[0].suggested_fix == '.prefetch_related("tags")'
+    assert findings[0].suggested_fix == expected_fix
+
+
+@pytest.mark.parametrize(("imports", "expression"), [
+    ('from django.db.models import Subquery', 'Subquery(item.addresses.values("pk"))'),
+    (
+        'from django.db.models import Exists, OuterRef',
+        'Exists(item.addresses.filter(city=OuterRef("city")))',
+    ),
+    ('from django.db import models', 'models.Subquery(item.addresses.values("pk")[:1])'),
+    ('import django.db.models as dm', 'dm.Exists(queryset=item.addresses.all())'),
+    ('from django.db.models import Subquery as SQ', 'SQ(item.addresses.values("pk"))'),
+])
+def test_manager_chain_in_subquery(tmp_path: Path, imports: str, expression: str) -> None:
+    _write(
+        tmp_path / "views.py",
+        f"{imports}\n\n"
+        "def in_subquery():\n"
+        "    for item in Item.objects.all():\n"
+        f"        Address.objects.annotate(match={expression})\n\n"
+        "def plain():\n"
+        "    for item in Item.objects.all():\n"
+        '        item.addresses.values("pk")\n',
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), {"Item": {"addresses": "reverse"}})
+    assert finding.line == 8
+    assert finding.accessed == ["addresses"]
+
+
+def test_subquery_preserves_other_related_accesses(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "from django.db.models import Subquery\n"
+        "from helpers import Exists\n"
+        "for item in Item.objects.all():\n"
+        '    Subquery(item.order.items.filter(name=item.product.name).values("pk"))\n'
+        '    Subquery(item.order.items.values("pk"))\n'
+        "    Subquery(item.backup_order.items.first())\n"
+        '    Exists(item.backup_order.backup_items.values("pk"))\n',
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), SHOP_SCHEMA)
+    assert finding.accessed == ["order", "product", "backup_order__items", "backup_order__backup_items"]

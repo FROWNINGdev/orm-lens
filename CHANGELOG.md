@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **nplusone: actionable advice for cache-bypassing related-manager calls.**
+  Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
+  and reading the stored list. Other cache-bypassing calls suggest moving or
+  batching the per-row operation. Related-manager querysets passed directly to
+  Django's `Subquery` or `Exists` are no longer flagged. Refs #443.
+
 - **parser: children of a model named like a framework class are kept.** A
   class was dropped when all its bases had names such as `Response`, `View` or
   `Form`, even if the base was a model in the workspace. Baserow's `GridView`,
