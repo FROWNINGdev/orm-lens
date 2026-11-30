@@ -155,9 +155,10 @@ function detectClassIndent(lines: string[], classLineIdx: number): number {
   return 4;
 }
 
-// `models.Manager()` and `models.QuerySet()` declare managers, not columns.
-// FIELD_RE matches any `models.<Name>(`, so skip these in the model body.
-const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet']);
+// `models.Manager()`, `models.QuerySet()`, and functional `models.*Choices()`
+// declare managers or choices enums, not columns. FIELD_RE matches any
+// `models.<Name>(`, so skip these in the model body.
+const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet', 'Choices', 'TextChoices', 'IntegerChoices']);
 
 const BARE_FIELD_TYPES = [
   'CharField', 'TextField', 'SlugField', 'EmailField', 'URLField', 'UUIDField',

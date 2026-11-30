@@ -1,4 +1,4 @@
-"""Tests for third-party tree base columns (treebeard and tree-queries)."""
+"""Tests for third-party base columns (treebeard, tree-queries and django-softdelete)."""
 
 from __future__ import annotations
 
@@ -101,6 +101,32 @@ class TreeBaseColumnsTest(unittest.TestCase):
             }
         )
         self.assertEqual(drifts, [])
+
+    def test_soft_delete_model_is_a_model_with_its_columns(self) -> None:
+        files = {
+            "notes/models.py": (
+                "from django.db import models\n"
+                "from django_softdelete.models import SoftDeleteModel\n\n"
+                "class Note(SoftDeleteModel):\n"
+                "    text = models.TextField()\n"
+            ),
+            "notes/migrations/0001_initial.py": _migration(
+                '        migrations.CreateModel(name="Note", fields=[\n'
+                '            ("id", models.AutoField(primary_key=True)),\n'
+                '            ("deleted_at", models.DateTimeField(blank=True, null=True)),\n'
+                '            ("restored_at", models.DateTimeField(blank=True, null=True)),\n'
+                '            ("transaction_id", models.UUIDField(blank=True, null=True)),\n'
+                '            ("text", models.TextField()),\n'
+                "        ]),\n"
+            ),
+        }
+        self.assertEqual(self._run_drift(files), [])
+        index = scan_workspace(str(self.root))
+        note = next(m for app in index.apps for m in app.models if m.name == "Note")
+        self.assertEqual(
+            sorted(f.name for f in note.all_fields()),
+            ["deleted_at", "restored_at", "text", "transaction_id"],
+        )
 
     def test_local_tree_node_does_not_get_parent_field(self) -> None:
         _write_files(

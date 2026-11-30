@@ -12,10 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Custom session models on Django's `AbstractBaseSession` keep `session_key`,
   `session_data` and `expire_date`, so `drift` no longer reports them as
   dropped (#404).
+- Parser (`cli/orm_lens/parser.py`, `src/parser.ts`): skip functional
+  `models.Choices(...)`, `models.TextChoices(...)`, and
+  `models.IntegerChoices(...)` assignments inside model bodies so they are
+  not reported as undeclared/unmigrated columns (#406).
 - `migration-risk` only warns about a known varchar length change when the
   column shrinks. Replay field lengths across migrations, include the old and
   new lengths in narrowing warnings, and retain conservative warnings for
   incomplete or replacement histories (#369).
+- **parser: django-softdelete's `SoftDeleteModel` is a model root**
+  ([#402](https://github.com/FROWNINGdev/orm-lens/issues/402)).
+  A class built only on `SoftDeleteModel` was not read as a model, and models
+  with another base lost the `deleted_at`, `restored_at` and `transaction_id`
+  columns it adds, so `drift` reported them as stale or missing.
+
+- **Docs: the Simplified Chinese DOL003, DOL004 and DOL007 pages follow the
+  English ones again.** DOL003 and DOL004 say they skip a flat
+  `values_list()` (#362), and DOL007 says a bare `.select_related()` covers
+  only the non-null foreign keys and one-to-one fields declared on the model
+  (#363). Refs #81.
 
 ## [py-1.18.5] - 2026-11-29
 
