@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **nplusone: a rebound queryset keeps its `select_related`.** After
+  `slots = Slot.objects.select_related("room")`, the line
+  `slots = slots.order_by("id")` (or a `filter()` in an `if`, or
+  `for slot in slots.iterator()`) made the loop look like an unknown queryset
+  with nothing preloaded, so `room` was reported. The new calls now extend the
+  bound chain instead of replacing it. A rebound `Model.objects` queryset
+  without `select_related` is reported with `high` confidence, and a rebound
+  `self.get_queryset()` without a preload is still checked. Fixes #372.
+
 - Signal graph analysis keeps candidate source text instead of every file's AST
   and skips parsing files without signal tokens, reducing memory use on large
   workspaces without changing graph output (#409).

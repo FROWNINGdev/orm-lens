@@ -24,6 +24,7 @@ SCHEMA = {
     "Profile": {"user": "o2o", "email": "scalar"},
     "User": {"email": "scalar"},
 }
+SLOT_SCHEMA = {"Room": {"name": "scalar"}, "Slot": {"room": "fk"}}
 
 
 def test_dict_values_do_not_look_like_querysets(tmp_path: Path) -> None:
@@ -583,3 +584,96 @@ def test_unknown_loop_model_still_reports_relation_alongside_model_internals(tmp
     (finding,) = scan_for_nplusone(str(tmp_path), {})
     assert finding.accessed == ["label"]
     assert finding.suggested_fix == '.select_related("label")'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """
+        slots = Slot.objects.select_related("room")
+        slots = slots.order_by("id")
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.select_related("room")
+        if flag:
+            slots = slots.filter(id=1)
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.select_related("room")
+        if flag:
+            slots = slots.exclude(id=1)
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.filter(id__gt=0).select_related("room")
+        for slot in slots.iterator():
+        """,
+    ],
+    ids=["reorder", "filter-in-branch", "exclude-in-branch", "iterator"],
+)
+def test_rebinding_a_queryset_keeps_its_select_related(tmp_path: Path, body: str) -> None:
+    # pretalx, Misago, Nautobot, saleor (#372): rebinding a queryset dropped the
+    # select_related of its earlier binding.
+    statements = dedent(body).strip()
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def a(flag):\n"
+        + "".join(f"    {line}\n" for line in statements.splitlines())
+        + "        print(slot.room.name)\n",
+    )
+    assert scan_for_nplusone(str(tmp_path), SLOT_SCHEMA) == []
+
+
+def test_rebinding_without_select_related_still_reports_the_relation(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def a():\n"
+        "    slots = Slot.objects.all()\n"
+        '    slots = slots.order_by("id")\n'
+        "    for slot in slots:\n"
+        "        print(slot.room.name)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), SLOT_SCHEMA)
+    assert finding.accessed == ["room"]
+    assert finding.confidence == "high"
+    assert finding.suggested_fix == '.select_related("room")'
+
+
+@pytest.mark.parametrize(
+    "binding",
+    ["self.get_queryset()", "super().get_queryset()"],
+    ids=["get-queryset", "super-get-queryset"],
+)
+def test_rebinding_an_unrooted_queryset_is_still_checked(tmp_path: Path, binding: str) -> None:
+    # A view's own queryset has no model root; the rebound loop is still checked
+    # as an unknown queryset, as before #372.
+    _write(
+        tmp_path / "views.py",
+        "class PostList:\n"
+        "    def get(self):\n"
+        f"        posts = {binding}\n"
+        "        posts = posts.filter(active=True)\n"
+        "        for post in posts:\n"
+        "            print(post.author.name)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), SCHEMA)
+    assert finding.accessed == ["author"]
+    assert finding.confidence == "medium"
+
+
+def test_rebinding_a_preloaded_related_manager_keeps_its_select_related(tmp_path: Path) -> None:
+    # Nautobot `dcim/models/racks.py` (#372): a related manager's queryset has no
+    # model root, but its select_related still covers the loop after an exclude().
+    _write(
+        tmp_path / "models.py",
+        "class Rack:\n"
+        "    def units(self, exclude=None):\n"
+        '        posts = self.posts.select_related("author").filter(active=True)\n'
+        "        if exclude is not None:\n"
+        "            posts = posts.exclude(pk__in=exclude)\n"
+        "        for post in posts:\n"
+        "            print(post.author.name)\n",
+    )
+    assert scan_for_nplusone(str(tmp_path), SCHEMA) == []

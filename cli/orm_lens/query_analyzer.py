@@ -1101,11 +1101,22 @@ class _QuerySetTracker(ast.NodeVisitor):
         while isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
             receiver = receiver.value
         # Aliases and slices preserve model bindings. A projected receiver also
-        # stays projected through queryset chaining.
+        # stays projected through queryset chaining; otherwise new calls extend
+        # the bound chain, so `qs = qs.order_by(...)` keeps its select_related.
         if isinstance(receiver, ast.Name):
             binding = self.bindings.get(receiver.id)
-            if binding is not None and (not chain or _projects_rows(binding[0])):
-                return binding[0]
+            if binding is not None:
+                if not chain or _projects_rows(binding[0]):
+                    return binding[0]
+                # An unrooted binding with no preload, such as `self.get_queryset()`,
+                # adds nothing to check against; the new calls alone keep the loop checked.
+                if (
+                    binding[1] is None
+                    and _chain_source_method(binding[0]) not in _QS_SOURCE_METHODS
+                    and not any(_chain_prefetch_args(binding[0]))
+                ):
+                    return chain
+                return binding[0] + chain
         return chain
 
     def visit_Assign(self, node: ast.Assign) -> None:
