@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **suggest-indexes: a descending field in an existing index counts.**
+  `models.Index(fields=["user", "-thread"])` already serves a filter on
+  `user` and `thread`, but the leading `-` kept it from matching, so the same
+  index was proposed again. The sort prefix is now dropped before comparing.
+  Fixes #427.
+
 - **nplusone: a rebound queryset keeps its `select_related`.** After
   `slots = Slot.objects.select_related("room")`, the line
   `slots = slots.order_by("id")` (or a `filter()` in an `if`, or
