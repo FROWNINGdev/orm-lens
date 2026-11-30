@@ -156,3 +156,22 @@ class RootModel(models.Model):
   const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
   assert.deepEqual(names.sort(), ['Book', 'Hook', 'RootModel']);
 });
+
+test('an outer models folder does not merge unrelated apps', async (t) => {
+  const { root, write } = makeTree(t);
+  const proj = 'work/models/proj';
+  const model = (name) => `from django.db import models
+
+class ${name}(models.Model):
+    title = models.TextField()
+`;
+  write(`${proj}/shop/__init__.py`);
+  write(`${proj}/shop/models.py`, model('Book'));
+  write(`${proj}/blog/__init__.py`);
+  write(`${proj}/blog/models.py`, model('Post'));
+  const index = await scan(path.join(root, proj));
+  const apps = Object.fromEntries(index.apps.map((a) => [a.name, a.models.map((m) => m.name)]));
+  assert.deepEqual(Object.keys(apps).sort(), ['blog', 'shop']);
+  assert.deepEqual(apps.shop, ['Book']);
+  assert.deepEqual(apps.blog, ['Post']);
+});

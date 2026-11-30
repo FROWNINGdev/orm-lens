@@ -38,7 +38,10 @@ def _models_parent(fs_path: str) -> str | None:
         if os.path.basename(current) == "models":
             return os.path.dirname(current)
         up = os.path.dirname(current)
-        if up == current:
+        # Stop at the first directory that is not a package. Otherwise a
+        # project below an unrelated folder named models/ climbs into that
+        # folder and every app under it is labelled with the same name.
+        if up == current or not os.path.isfile(os.path.join(current, "__init__.py")):
             return None
         current = up
 

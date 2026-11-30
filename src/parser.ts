@@ -801,7 +801,9 @@ function modelsParent(fsPath: string): string | null {
   for (;;) {
     if (path.basename(current) === 'models') return path.dirname(current);
     const up = path.dirname(current);
-    if (up === current) return null;
+    // Stop at the first directory that is not a package. Another folder named
+    // models/ higher in the tree must not merge unrelated apps.
+    if (up === current || !fs.existsSync(path.join(current, '__init__.py'))) return null;
     current = up;
   }
 }

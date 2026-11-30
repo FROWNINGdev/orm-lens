@@ -117,6 +117,37 @@ class HookSerializer(ValidationMixin, serializers.ModelSerializer):
         names = {m.name for app in index.apps for m in app.models}
         self.assertEqual(names, {"Book", "Hook"})
 
+    def test_outer_models_folder_does_not_merge_apps(self) -> None:
+        # A project under work/models/ must not have both apps labelled "work"
+        # just because an ancestor is named models and has no app markers.
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        proj = root / "work" / "models" / "proj"
+        _write(proj / "shop" / "__init__.py")
+        _write(
+            proj / "shop" / "models.py",
+            """from django.db import models
+
+
+class Book(models.Model):
+    title = models.TextField()
+""",
+        )
+        _write(proj / "blog" / "__init__.py")
+        _write(
+            proj / "blog" / "models.py",
+            """from django.db import models
+
+
+class Post(models.Model):
+    title = models.TextField()
+""",
+        )
+        index = scan_workspace(str(root))
+        apps = {app.name: {m.name for m in app.models} for app in index.apps}
+        self.assertEqual(apps, {"blog": {"Post"}, "shop": {"Book"}})
+
 
 if __name__ == "__main__":
     unittest.main()
