@@ -84,10 +84,11 @@ NON_MODEL_TAIL = re.compile(
     r"Backend|Command|\w*TestCase)$"
 )
 
-# ``name = models.Manager()`` declares a manager, not a column. FIELD_RE
-# matches any ``models.<Name>(``, so these need an explicit skip in
-# _collect_defs. TaggableManager is a real relation and must stay a field.
-_NOT_A_FIELD = frozenset({"Manager", "QuerySet"})
+# ``name = models.Manager()`` declares a manager and ``models.TextChoices(...)``
+# declares a functional choices enum, not columns. FIELD_RE matches any
+# ``models.<Name>(``, so these need an explicit skip in _collect_defs.
+# TaggableManager is a real relation and must stay a field.
+_NOT_A_FIELD = frozenset({"Manager", "QuerySet", "Choices", "TextChoices", "IntegerChoices"})
 
 BARE_FIELD_TYPES = "|".join(
     [
@@ -1405,6 +1406,7 @@ _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "treebeard.mp_tree": ("MP_Node",),
     "treebeard.ns_tree": ("NS_Node",),
     "treebeard.al_tree": ("AL_Node",),
+    "django_softdelete.models": ("SoftDeleteModel",),
 }
 
 
@@ -1521,6 +1523,11 @@ _PERMISSIONS_MIXIN = (
 )
 
 _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
+    ("django_softdelete.models", "SoftDeleteModel"): (
+        _django_field("deleted_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
+        _django_field("restored_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
+        _django_field("transaction_id", "UUIDField", "blank=True, null=True", "SoftDeleteModel"),
+    ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
         _django_field("depth", "PositiveIntegerField", "", "MP_Node"),
@@ -1548,7 +1555,7 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
     ),
 }
 
-# Fields of django.contrib.auth's abstract bases, which live in site-packages
+# Fields of Django's auth and session abstract bases, which live in site-packages
 # where a workspace scan never looks. ``is_active`` on AbstractBaseUser is a
 # plain class attribute, not a field. ``TimeStampedModel`` declares
 # ``created`` and ``modified`` in both django-extensions and django-model-utils.
@@ -1559,6 +1566,13 @@ DJANGO_ABSTRACT_BASES: dict[str, tuple[ParsedField, ...]] = {
         _django_field("modified", "DateTimeField", "auto_now=True", "TimeStampedModel"),
     ),
     "AbstractBaseUser": _ABSTRACT_BASE_USER,
+    "AbstractBaseSession": (
+        _django_field(
+            "session_key", "CharField", "max_length=40, primary_key=True", "AbstractBaseSession"
+        ),
+        _django_field("session_data", "TextField", "", "AbstractBaseSession"),
+        _django_field("expire_date", "DateTimeField", "db_index=True", "AbstractBaseSession"),
+    ),
     "PermissionsMixin": _PERMISSIONS_MIXIN,
     "AbstractUser": (
         *_ABSTRACT_BASE_USER,

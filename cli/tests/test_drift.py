@@ -25,6 +25,7 @@ from orm_lens.drift import (
     format_drift,
     replay_app,
 )
+from orm_lens.migrations_parser import analyze_migration_risks, describe_migration_dependency
 from orm_lens.parser import scan_workspace
 from tests.test_nested_abstract_bases import write_project
 
@@ -49,6 +50,46 @@ class ReplayTest(unittest.TestCase):
 
     def _write(self, name: str, body: str, deps: str = "[]") -> None:
         (self.migrations / name).write_text(_migration(body, deps), encoding="utf-8")
+
+    def _write_migrations_with_unparenthesized_except(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = _migration(
+            '        migrations.AddField("post", "slug", models.CharField(max_length=20)),\n',
+            '[("blog", "0001_initial")]',
+        )
+        helper = (
+            "def backfill():\n"
+            "    try:\n"
+            "        pass\n"
+            "    except ValueError, TypeError:\n"
+            "        pass\n\n\n"
+        )
+        (self.migrations / "0002_slug.py").write_text(
+            migration.replace(HEADER, HEADER + helper, 1), encoding="utf-8"
+        )
+
+    def test_drift_replays_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        report = detect_drift(self.root, declared={"blog": {"post": {"title", "slug"}}})
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual(report.drifted, [])
+
+    def test_risk_analyzes_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        findings = analyze_migration_risks(str(self.root), current_schema={})
+        self.assertIn(
+            ("add_field_not_null_no_default", "0002_slug", "slug"),
+            [(finding.rule, finding.migration, finding.field) for finding in findings],
+        )
+
+    def test_dependency_graph_includes_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        result = describe_migration_dependency("blog", str(self.root))
+        self.assertEqual(result["leaves"], ["0002_slug"])
+        self.assertEqual(result["migrations"][1]["operations"], ["AddField"])
 
     def test_create_model_seeds_the_field_set(self) -> None:
         self._write(
