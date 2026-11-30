@@ -43,6 +43,7 @@ from .migrations_parser import (
     _find_migration_class,
     _iter_migration_files,
     _literal_or_none,
+    _read_migration_tree,
     _replay_order,
 )
 
@@ -427,9 +428,8 @@ def replay_app(
     state: dict[str, set[str]] = {}
     parsed: list[tuple[Path, ast.Module]] = []
     for path in _iter_migration_files(migrations_dir):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError):
+        tree = _read_migration_tree(path)
+        if tree is None:
             # A migration we cannot parse is skipped rather than fatal: one
             # bad file must not blank out the whole app's state.
             continue
