@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Gemini CLI extension.** A `gemini-extension.json` at the repo root makes
+  `gemini extensions install https://github.com/FROWNINGdev/orm-lens` start the
+  MCP server through `uvx`, pointed at the open workspace, and lists the repo in
+  the Gemini CLI extension gallery.
+
 - **Spanish rule index.** The queryset rules `DOL001` through `DOL008` now
   have a partial-locale index in Spanish, linked from the Spanish README and
   the complete rule reference. Its rows link to the English rule pages until

@@ -610,6 +610,7 @@ Exit codes are CI-native: `diff` and `nplusone` exit `1` on findings, `migration
 | **Aider** | add `orm-lens-mcp` to your `mcp.json` | ✅ (via MCP) |
 | **Continue.dev** | register the MCP server in `~/.continue/config.json` | ✅ (via MCP) |
 | **Zed** | register the MCP server in Zed settings | ✅ (via MCP) |
+| **Gemini CLI** | `gemini extensions install https://github.com/FROWNINGdev/orm-lens` (needs [uv](https://docs.astral.sh/uv/)) | ✅ (via MCP) |
 | **Any MCP-compatible client** | point `command` at `orm-lens-mcp`, set `ORM_LENS_ROOT` | ✅ |
 | **pre-commit** | `repo: https://github.com/FROWNINGdev/orm-lens` + two hook ids | ✅ |
 | **GitHub Actions** | `uses: FROWNINGdev/orm-lens@action-v1` — annotations or SARIF | ✅ |

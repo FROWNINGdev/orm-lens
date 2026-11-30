@@ -1,0 +1,14 @@
+{
+  "name": "orm-lens",
+  "version": "1.18.5",
+  "description": "Django ORM schema tools for the agent: models and relations, ER diagrams, N+1 loops, risky migrations and model/migration drift, read straight from source without booting Django.",
+  "mcpServers": {
+    "orm-lens": {
+      "command": "uvx",
+      "args": ["--from", "orm-lens[mcp]", "orm-lens-mcp"],
+      "env": {
+        "ORM_LENS_ROOT": "${workspacePath}"
+      }
+    }
+  }
+}
