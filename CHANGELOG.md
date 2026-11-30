@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
+  A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
+  listed as a model through the `*Mixin` suffix guess. Both names are now
+  non-model bases in the Python and TypeScript parsers (issue #430).
+
 - **nplusone: a date is not a relation when the model is a variable.** In
   `for row in model.objects.all()` (or `cls.objects`), a name that is a plain
   field on every model that has it, such as `row.created_on.isoformat()`, got
