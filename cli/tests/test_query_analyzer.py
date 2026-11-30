@@ -129,6 +129,67 @@ class SuggestIndexesTest(unittest.TestCase):
             self.assertEqual(result["existing_meta_indexes"], [["user", "-thread"]])
             self.assertEqual([p["fields"] for p in result["proposed_indexes"]], [["thread"]])
 
+    def test_longer_index_covers_its_leftmost_prefix(self) -> None:
+        """A B-tree on (city, status, total) already answers a filter on
+        city and status, so no two-column index is proposed (#426)."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Order(models.Model):\n"
+                "    status = models.CharField(max_length=10)\n"
+                "    city = models.CharField(max_length=50)\n"
+                "    total = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["city", "status", "total"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Order\n"
+                "def a(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status)\n"
+                "def b(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status).count()\n",
+            )
+
+            result = suggest_indexes("shop", "Order", str(root))
+
+            proposed = [p["fields"] for p in result["proposed_indexes"]]
+            self.assertNotIn(["city", "status"], proposed)
+            # Columns are still counted one by one, which is deliberate.
+            self.assertEqual(proposed, [["status"]])
+
+    def test_index_not_led_by_the_filtered_columns_is_not_covering(self) -> None:
+        """(total, city, status) is led by a column the filter never
+        mentions, so its usable prefix is a different set and the
+        two-column index is still worth proposing (#426)."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Order(models.Model):\n"
+                "    status = models.CharField(max_length=10)\n"
+                "    city = models.CharField(max_length=50)\n"
+                "    total = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["total", "city", "status"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Order\n"
+                "def a(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status)\n"
+                "def b(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status).count()\n",
+            )
+
+            result = suggest_indexes("shop", "Order", str(root))
+
+            proposed = [p["fields"] for p in result["proposed_indexes"]]
+            self.assertIn(["city", "status"], proposed)
+
     def test_order_by_and_lookup_stripping(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
