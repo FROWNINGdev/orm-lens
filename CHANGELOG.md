@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`suggest-indexes` honours the leftmost-prefix rule (#426).** An index on
+  `(city, status, total)` already serves a filter on `city` and `status`, but
+  the existing-index check compared whole column sets, so the two-column index
+  was proposed anyway. Real projects hit this: Plane's
+  `unique_together = ["workspace", "user", "key", "deleted_at"]` still drew a
+  `["user", "workspace"]` suggestion, and BookWyrm's index on
+  `("local", "is_active", "last_active_date")` drew `["is_active", "local"]`.
+  The filter's columns are now compared against each existing index's leading
+  columns, in declared order. An index led by a column the filter never
+  mentions — `(total, city, status)` here — still does not count as covering
+  it, and single columns are still counted on their own.
+
 ## [py-1.18.6] - 2026-11-30
 
 > Fewer false alarms in migration-risk, nplusone and suggest-indexes.
