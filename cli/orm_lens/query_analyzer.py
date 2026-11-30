@@ -373,7 +373,7 @@ def _covered_field_groups(model: Any) -> list[list[str]]:
     meta = model.meta
     aliases = _fk_column_aliases(model)
     return [
-        [aliases.get(f, f) for f in group]
+        [aliases.get(f, f) for f in (name.lstrip("-") for name in group)]
         for group in (
             *_existing_meta_indexes(meta),
             *_unique_together_tuples(meta),

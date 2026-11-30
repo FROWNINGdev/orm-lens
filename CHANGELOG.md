@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field on every model that has it, such as `row.created_on.isoformat()`, got
   `select_related("created_on")`, which Django rejects. The check from #251 now
   also runs when the loop's model isn't in the schema. Fixes #429.
+- **suggest-indexes: a descending field in an existing index counts.**
+  `models.Index(fields=["user", "-thread"])` already serves a filter on
+  `user` and `thread`, but the leading `-` kept it from matching, so the same
+  index was proposed again. The sort prefix is now dropped before comparing.
+  Fixes #427.
 
 - **nplusone: a rebound queryset keeps its `select_related`.** After
   `slots = Slot.objects.select_related("room")`, the line
