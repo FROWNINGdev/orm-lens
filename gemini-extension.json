@@ -1,6 +1,6 @@
 {
   "name": "orm-lens",
-  "version": "1.18.6",
+  "version": "1.18.7",
   "description": "Django ORM schema tools for the agent: models and relations, ER diagrams, N+1 loops, risky migrations and model/migration drift, read straight from source without booting Django.",
   "mcpServers": {
     "orm-lens": {
