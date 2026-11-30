@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **cascade: report custom Django delete handlers for manual review.**
+- **cascade: custom `on_delete` functions are listed for manual review.** A
+  relation with the project's own function, such as
+  `on_delete=keep_history`, was left out, so the delete could look isolated.
+  It is now in a `custom` group with the function's name, in the text, JSON
+  and MCP output, and `blast-radius` counts it. Fixes #425 (#445).
+
 - **parser: children of a model named like a framework class are kept.** A
   class was dropped when all its bases had names such as `Response`, `View` or
   `Form`, even if the base was a model in the workspace. Baserow's `GridView`,
