@@ -1614,7 +1614,10 @@ class NPlusOneScanner(ast.NodeVisitor):
                     kind_hint == "chain"
                     and "*" not in select_set
                     and attr not in select_set
-                    and not (model_root is None and self._scalar_on_every_model(attr))
+                    and not (
+                        model_root not in self.models_schema
+                        and self._scalar_on_every_model(attr)
+                    )
                 ):
                     uncovered_fk.append(attr)
 

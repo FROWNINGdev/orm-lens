@@ -492,6 +492,59 @@ def test_unknown_loop_model_still_guesses_names_that_are_a_relation_somewhere(tm
     assert finding.confidence == "medium"
 
 
+def test_loop_over_a_model_variable_skips_scalars_but_keeps_relations(tmp_path: Path) -> None:
+    # Baserow application_types.py: the root of `model.objects.all()` is a
+    # variable, so `row.created_on.isoformat()` got select_related("created_on").
+    _write(
+        tmp_path / "shop" / "models.py",
+        "from django.db import models\n"
+        "\n"
+        "\n"
+        "class Owner(models.Model):\n"
+        "    name = models.CharField(max_length=100)\n"
+        "\n"
+        "\n"
+        "class Row(models.Model):\n"
+        "    owner = models.ForeignKey(Owner, on_delete=models.CASCADE)\n"
+        "    created_on = models.DateTimeField()\n"
+        "\n"
+        "    @classmethod\n"
+        "    def show(cls):\n"
+        "        for row in cls.objects.all():\n"
+        "            print(row.created_on.isoformat())\n",
+    )
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def export(model):\n"
+        "    for row in model.objects.all():\n"
+        "        print(row.created_on.isoformat())\n"
+        "\n"
+        "\n"
+        "def owners(model):\n"
+        "    for row in model.objects.all():\n"
+        "        print(row.owner.name, row.created_on.isoformat())\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), scan_workspace(str(tmp_path)))
+    assert finding.line == 7
+    assert finding.accessed == ["owner"]
+    assert finding.confidence == "medium"
+
+
+def test_model_variable_still_guesses_a_name_that_is_a_relation_somewhere(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "def rows(model):\n"
+        "    for x in model.objects.all():\n"
+        "        print(x.owner.name, x.title.upper(), x.missing.value)\n",
+    )
+    schema = {
+        "Note": {"owner": "scalar", "title": "scalar"},
+        "Ticket": {"owner": "fk"},
+    }
+    (finding,) = scan_for_nplusone(str(tmp_path), schema)
+    assert finding.accessed == ["owner", "missing"]
+
+
 GFK_MODELS = (
     "from django.contrib.contenttypes.fields import GenericForeignKey\n"
     "from django.contrib.contenttypes.models import ContentType\n"

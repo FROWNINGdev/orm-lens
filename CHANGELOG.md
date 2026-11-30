@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **nplusone: a date is not a relation when the model is a variable.** In
+  `for row in model.objects.all()` (or `cls.objects`), a name that is a plain
+  field on every model that has it, such as `row.created_on.isoformat()`, got
+  `select_related("created_on")`, which Django rejects. The check from #251 now
+  also runs when the loop's model isn't in the schema. Fixes #429.
+
 - **nplusone: a rebound queryset keeps its `select_related`.** After
   `slots = Slot.objects.select_related("room")`, the line
   `slots = slots.order_by("id")` (or a `filter()` in an `if`, or
