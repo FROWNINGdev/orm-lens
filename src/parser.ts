@@ -884,8 +884,10 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         results.push(full);
         continue;
       }
-      // models/<something>.py — the split-package layout.
-      if (path.basename(dir) === 'models' && entry.name.endsWith('.py')) {
+      // Any module below a models/ folder is a model source, not just its
+      // direct children: PostHog keeps models in models/team/team.py.
+      const dirParts = rel.split('/').filter(Boolean);
+      if (dirParts.slice(0, -1).includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }

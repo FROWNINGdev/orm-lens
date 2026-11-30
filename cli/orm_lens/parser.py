@@ -2469,10 +2469,12 @@ def _iter_python_files(root: Path, excludes: Sequence[str]) -> Iterable[Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
+            # Big apps split models/ into sub-packages: PostHog keeps Team in
+            # models/team/team.py, Plane in db/models/integration/. Any .py
+            # below a models/ folder is a model source, not just its children.
+            under_models = "models" in Path(dirpath).relative_to(root).parts
             if name in MODEL_SOURCE_FILES or (
-                os.path.basename(dirpath) == "models"
-                and name.endswith(".py")
-                and name != "__init__.py"
+                under_models and name.endswith(".py") and name != "__init__.py"
             ):
                 full = Path(dirpath) / name
                 rel_posix = full.relative_to(root).as_posix()
