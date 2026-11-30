@@ -338,7 +338,7 @@
   },
   "dependencies": {
     "@xyflow/react": "^13.0.3",
-    "elkjs": "^0.12.1",
+    "elkjs": "^0.12.2",
     "html-to-image": "^1.11.13",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
