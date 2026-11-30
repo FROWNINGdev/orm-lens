@@ -117,6 +117,27 @@ class HookSerializer(ValidationMixin, serializers.ModelSerializer):
         names = {m.name for app in index.apps for m in app.models}
         self.assertEqual(names, {"Book", "Hook"})
 
+    def test_serializer_with_model_mixin_is_not_propagated(self) -> None:
+        # ValidationMixin is a real model, so propagation could add the
+        # serializer back even though its excluded base rejects it.
+        _write(
+            self.root / "shop" / "models" / "integration" / "helpers.py",
+            """from django.db import models
+from rest_framework import serializers
+
+
+class ValidationMixin(models.Model):
+    pass
+
+
+class HookSerializer(ValidationMixin, serializers.ModelSerializer):
+    pass
+""",
+        )
+        index = scan_workspace(str(self.root))
+        names = {m.name for app in index.apps for m in app.models}
+        self.assertEqual(names, {"Book", "Hook", "ValidationMixin"})
+
     def test_outer_models_folder_does_not_merge_apps(self) -> None:
         # A project under work/models/ must not have both apps labelled "work"
         # just because an ancestor is named models and has no app markers.

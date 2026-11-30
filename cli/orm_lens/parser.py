@@ -1954,6 +1954,10 @@ def _resolve_and_filter(
         for m in all_defs:
             if m.name in is_model_name:
                 continue
+            # The seed check rejects excluded bases; propagation must do the
+            # same, or a Mixin base can add a serializer back through here.
+            if any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in m.base_classes):
+                continue
             for target in resolved_bases[id(m)]:
                 if target in is_model_name:
                     is_model_name.add(m.name)

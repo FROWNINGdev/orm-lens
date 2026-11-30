@@ -32,7 +32,7 @@ Module._load = function (request, parent, isMain) {
   return originalLoad.call(this, request, parent, isMain);
 };
 
-const { scanWorkspace } = require('../out/parser');
+const { scanWorkspace, looksLikeModel } = require('../out/parser');
 
 test.after(() => {
   Module._load = originalLoad;
@@ -155,6 +155,27 @@ class RootModel(models.Model):
   assert.ok(seen.includes('**/*.py'), `missing recursive query in ${seen.join(', ')}`);
   const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
   assert.deepEqual(names.sort(), ['Book', 'Hook', 'RootModel']);
+});
+
+test('TestCase exclusion matches the Python parser', () => {
+  assert.equal(looksLikeModel(['ValidationMixin', 'TestCase']), false);
+  assert.equal(looksLikeModel(['ValidationMixin', 'models.Model']), true);
+});
+
+test('a model mixin does not propagate a serializer back into models', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/integration/helpers.py', `from django.db import models
+from rest_framework import serializers
+
+class ValidationMixin(models.Model):
+    pass
+
+class HookSerializer(ValidationMixin, serializers.ModelSerializer):
+    pass
+`);
+  const index = await scan(app);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.deepEqual(names.sort(), ['Book', 'Hook', 'ValidationMixin']);
 });
 
 test('an outer models folder does not merge unrelated apps', async (t) => {

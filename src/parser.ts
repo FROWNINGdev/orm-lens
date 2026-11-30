@@ -83,7 +83,7 @@ export function resolveRelatedTail(
  * recognised. Mirrors `_looks_like_model` in cli/orm_lens/parser.py.
  */
 const NON_MODEL_TAIL =
-  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
+  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
   // An excluded base wins regardless of order: a serializer helper can list
@@ -763,6 +763,9 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     changed = false;
     for (const m of allDefs) {
       if (isModelName.has(m.name)) continue;
+      // The seed check rejects excluded bases; propagation must do the same,
+      // or a Mixin base can add a serializer back through this loop.
+      if (m.baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''))) continue;
       for (const b of m.baseClasses) {
         if (isModelName.has(b.split('.').pop() ?? '')) {
           isModelName.add(m.name);
