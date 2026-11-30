@@ -58,7 +58,7 @@ class ${name}(models.Model):
   write('shop/models/book.py', model('Book', 'title = models.CharField(max_length=100)'));
   write('shop/models/integration/__init__.py', 'from .base import Hook\n');
   write('shop/models/integration/base.py', model('Hook', 'url = models.TextField()'));
-  return { root, app: path.join(root, 'shop') };
+  return { root, app: path.join(root, 'shop'), write };
 }
 
 async function scan(folder) {
@@ -102,4 +102,57 @@ test('asks VS Code for nested model files on the warm path', async (t) => {
     patterns.includes('**/models/**/*.py'),
     `missing nested glob in ${patterns.join(', ')}`
   );
+});
+
+test('keeps a nested model with its app when there are no app markers', async (t) => {
+  const { app } = makeTree(t);
+  fs.rmSync(path.join(app, 'apps.py'));
+  const index = await scan(app);
+  assert.equal(index.apps.length, 1, JSON.stringify(index.apps.map((a) => a.name)));
+  assert.equal(index.apps[0].name, 'shop');
+  assert.deepEqual(index.apps[0].models.map((m) => m.name).sort(), ['Book', 'Hook']);
+});
+
+test('a Mixin before an excluded base is still not a model', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/integration/serializers.py', `from rest_framework import serializers
+from rest_framework.mixins import ValidationMixin
+
+class HookSerializer(ValidationMixin, serializers.ModelSerializer):
+    pass
+`);
+  const index = await scan(app);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.deepEqual(names.sort(), ['Book', 'Hook']);
+});
+
+test('warm path finds nested files when the root itself is models', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/models.py', `from django.db import models
+
+class RootModel(models.Model):
+    flag = models.BooleanField()
+`);
+  const folder = path.join(app, 'models');
+  const seen = [];
+  vscodeMock.workspace.workspaceFolders = [
+    { uri: { scheme: 'file', fsPath: folder } },
+  ];
+  vscodeMock.workspace.findFiles = async (pattern) => {
+    seen.push(pattern.pattern);
+    if (pattern.pattern === '{models,abstract_models}.py') {
+      return [{ fsPath: path.join(folder, 'models.py') }];
+    }
+    if (pattern.pattern === '**/*.py') {
+      return [
+        { fsPath: path.join(folder, 'book.py') },
+        { fsPath: path.join(folder, 'integration', 'base.py') },
+      ];
+    }
+    return [];
+  };
+  const index = await scanWorkspace([]);
+  assert.ok(seen.includes('**/*.py'), `missing recursive query in ${seen.join(', ')}`);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.deepEqual(names.sort(), ['Book', 'Hook', 'RootModel']);
 });

@@ -697,10 +697,12 @@ def _looks_like_model(
     ``class TimeStampMixin(models.Model)`` is still seeded through its
     ``models.Model`` base.
     """
+    # An excluded base wins regardless of order. A serializer helper can list
+    # a Mixin first, which used to return True before this check ran.
+    if any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes):
+        return False
     for b in base_classes:
         tail = b.split(".")[-1]
-        if NON_MODEL_TAIL.match(tail):
-            return False
         if re.search(r"models\.Model$", b):
             return True
         if re.match(

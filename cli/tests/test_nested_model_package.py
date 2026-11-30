@@ -84,6 +84,39 @@ class NestedModelPackageTests(unittest.TestCase):
         found = {p.name for p in _iter_python_files(root, ())}
         self.assertIn("book.py", found)
 
+    def test_nested_model_keeps_app_label_without_markers(self) -> None:
+        # Django can use a plain AppConfig without apps.py or migrations/.
+        # Book resolves to shop; the nested Hook must not fall back to
+        # "integration" just because the app has no marker directory.
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        app = root / "shop"
+        _write(app / "__init__.py")
+        _write(app / "models" / "__init__.py", MODELS_INIT)
+        _write(app / "models" / "book.py", BOOK)
+        _write(app / "models" / "integration" / "__init__.py", INTEGRATION_INIT)
+        _write(app / "models" / "integration" / "base.py", HOOK)
+        index = scan_workspace(str(root))
+        self.assertEqual(len(index.apps), 1)
+        self.assertEqual(index.apps[0].name, "shop")
+        self.assertEqual({m.name for m in index.apps[0].models}, {"Book", "Hook"})
+
+    def test_serializer_helper_with_mixin_first_is_not_a_model(self) -> None:
+        _write(
+            self.root / "shop" / "models" / "integration" / "serializers.py",
+            """from rest_framework import serializers
+from rest_framework.mixins import ValidationMixin
+
+
+class HookSerializer(ValidationMixin, serializers.ModelSerializer):
+    pass
+""",
+        )
+        index = scan_workspace(str(self.root))
+        names = {m.name for app in index.apps for m in app.models}
+        self.assertEqual(names, {"Book", "Hook"})
+
 
 if __name__ == "__main__":
     unittest.main()

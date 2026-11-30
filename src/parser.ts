@@ -86,9 +86,13 @@ const NON_MODEL_TAIL =
   /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
+  // An excluded base wins regardless of order: a serializer helper can list
+  // a Mixin first, which used to return true before the exclusion was seen.
+  for (const b of baseClasses) {
+    if (NON_MODEL_TAIL.test(b.split('.').pop() ?? '')) return false;
+  }
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
-    if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
       /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
@@ -792,17 +796,28 @@ function isAppDir(dir: string): boolean {
   return fs.existsSync(path.join(dir, 'apps.py'));
 }
 
+function modelsParent(fsPath: string): string | null {
+  let current = path.dirname(fsPath);
+  for (;;) {
+    if (path.basename(current) === 'models') return path.dirname(current);
+    const up = path.dirname(current);
+    if (up === current) return null;
+    current = up;
+  }
+}
+
 function appDirFor(fsPath: string): { dir: string; name: string } {
   const parent = path.dirname(fsPath);
   const start = path.basename(parent) === 'models' ? path.dirname(parent) : parent;
-  // Match the CLI's _app_dir_for: walk up through package parents and stop at
-  // the first directory Django would call an app. A nested models/ package is
-  // not itself the app when the app root sits higher in the tree.
+  // Match the CLI's _app_dir_for: prefer an app marker found walking up, but
+  // fall back to the directory above the enclosing models/ package so nested
+  // modules stay with their siblings even without apps.py or migrations/.
+  const fallback = modelsParent(fsPath) ?? start;
   let current = start;
   while (!isAppDir(current)) {
     const up = path.dirname(current);
     if (up === current || !fs.existsSync(path.join(up, '__init__.py'))) {
-      return { dir: start, name: path.basename(start) };
+      return { dir: fallback, name: path.basename(fallback) };
     }
     current = up;
   }
@@ -1098,24 +1113,26 @@ export async function scanWorkspace(
   // Primary path: ask VS Code's file index. Fast when it's warm, honours
   // user files.exclude, works for multi-root workspaces.
   const results = await Promise.all(
-    folders.flatMap((folder) => [
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/models/*.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/models/**/*.py'),
-        excludePattern
-      ),
-    ])
+    folders.flatMap((folder) => {
+      const patterns = [
+        '**/{models,abstract_models}.py',
+        '{models,abstract_models}.py',
+        '**/models/*.py',
+        '**/models/**/*.py',
+      ];
+      // RelativePattern matches below its base. A workspace opened at the
+      // models/ folder has no "models" segment under it, so nested modules
+      // also need a plain recursive query.
+      if (path.basename(folder.uri.fsPath) === 'models') {
+        patterns.push('**/*.py');
+      }
+      return patterns.map((pattern) =>
+        vscode.workspace.findFiles(
+          new vscode.RelativePattern(folder, pattern),
+          excludePattern
+        )
+      );
+    })
   );
   const seen = new Set<string>();
   const uris: vscode.Uri[] = [];
