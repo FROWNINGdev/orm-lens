@@ -203,7 +203,10 @@ def _tool_find_relations(args: dict[str, Any]) -> str:
     known_apps = workspace_app_names(idx)
     for app in idx.apps:
         for other in app.models:
-            if other is m or (other.orm == "prisma") != (m.orm == "prisma"):
+            if (other.orm == "prisma") != (m.orm == "prisma"):
+                continue
+            # A Prisma model that points at itself is inbound as well.
+            if other is m and m.orm != "prisma":
                 continue
             # Every Prisma schema is an app of its own and never refers to
             # another one, even when that one has a model of the same name.
@@ -479,7 +482,8 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Full JSON detail for one model: fields, relations, Meta, base "
             "classes, file path. SQLAlchemy and Prisma models also carry orm, "
             "tableName and relationships (SQLAlchemy ones with their lazy "
-            "loader); Prisma fields also carry nullable and primaryKey." + _WORKSPACE_HINT
+            "loader); Prisma fields also carry nullable, primaryKey and, for "
+            "a foreign key, keyColumns and references." + _WORKSPACE_HINT
         ),
     },
     "find_relations": {

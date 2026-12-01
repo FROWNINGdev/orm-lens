@@ -24,11 +24,12 @@ models even when the names are the same.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -220,8 +221,31 @@ def _attributes(text: str) -> list[_Attribute]:
 
 
 def _string(text: str | None) -> str | None:
+    """The value of a string literal. Prisma uses JSON's escapes; a literal
+    with any other escape keeps its text as written."""
     match = _STRING_RE.fullmatch((text or "").strip())
-    return re.sub(r"\\(.)", r"\1", match.group(1)) if match else None
+    if match is None:
+        return None
+    try:
+        return str(json.loads(match.group(0), strict=False))
+    except ValueError:
+        return match.group(1)
+
+
+def _one_line(text: str) -> str:
+    """``text`` with each run of whitespace outside strings as one space."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == '"':
+            end = _string_end(text, i)
+            out.append(text[i:end])
+        else:
+            end = text.find('"', i)
+            end = len(text) if end < 0 else end
+            out.append(re.sub("[ \t\r\n]+", " ", text[i:end]))
+        i = end
+    return "".join(out).strip()
 
 
 def _names(text: str | None) -> tuple[str, ...]:
@@ -254,6 +278,11 @@ class _Field:
     def relation_name(self) -> str | None:
         relation = self.attribute("relation")
         return _string(relation.value("name")) if relation is not None else None
+
+    def references(self) -> tuple[str, ...]:
+        """The fields in ``@relation(references: [...])``."""
+        relation = self.attribute("relation")
+        return _names(relation.named.get("references")) if relation is not None else ()
 
     def key_fields(self) -> tuple[str, ...]:
         """The fields in ``@relation(fields: [...])``."""
@@ -331,7 +360,7 @@ def _parse_file(path: Path, source: str) -> _File:
                 match = _FIELD_RE.fullmatch(statement)
                 if match is None:
                     continue
-                args = " ".join(match.group(4).split())
+                args = _one_line(match.group(4))
                 model.fields.append(
                     _Field(
                         name=match.group(1),
@@ -431,6 +460,10 @@ def _apply_keys(model: ParsedModel, keys: list[_Key]) -> None:
         target.related_model = key.field.type
         target.relation_kind = "OneToOneField" if key.unique else "ForeignKey"
         target.on_delete = key.on_delete
+        target.key_columns = key.columns
+        references = key.field.references()
+        if len(references) == len(key.columns):
+            target.references = references
 
 
 def _is_many_to_many(model: _Model, f: _Field, target: _Model) -> bool:
@@ -449,7 +482,7 @@ def _meta(model: _Model) -> dict[str, str]:
     joined into one value."""
     out: dict[str, list[str]] = {}
     for attribute in model.attributes:
-        out.setdefault(attribute.name, []).append(" ".join(attribute.raw.split()) or "true")
+        out.setdefault(attribute.name, []).append(_one_line(attribute.raw) or "true")
     return {name: "; ".join(values) for name, values in out.items()}
 
 
@@ -552,7 +585,11 @@ def iter_prisma_files(
             if any(fnmatch(rel, pattern) for pattern in exclude_globs):
                 continue
             try:
-                path.resolve().relative_to(root)
+                real = path.resolve()
+                real.relative_to(root)
+                # Reading a named pipe would block the scan.
+                if not real.is_file():
+                    continue
             except (OSError, RuntimeError, ValueError):
                 continue
             yield path
@@ -598,9 +635,14 @@ def _app_for(group: list[_File], root: Path) -> tuple[Path, str]:
 
 
 def scan_prisma_models(
-    root: Path | str, exclude_globs: Sequence[str] = ()
+    root: Path | str,
+    exclude_globs: Sequence[str] = (),
+    taken_names: Collection[str] = (),
 ) -> tuple[list[tuple[str, ParsedModel]], int]:
-    """Return ``([(app_directory, model), ...], file_count)`` for ``root``."""
+    """Return ``([(app_directory, model), ...], file_count)`` for ``root``.
+
+    Every schema gets an app name of its own, different from ``taken_names``.
+    """
     root_path = Path(root).resolve()
     files: list[_File] = []
     for path in iter_prisma_files(root_path, exclude_globs):
@@ -612,12 +654,19 @@ def scan_prisma_models(
 
     schemas = [(group, *_app_for(group, root_path)) for group in _group_files(files)]
     names = Counter(name for _, _, name in schemas)
+    reserved = {*taken_names, *names}
     out: list[tuple[str, ParsedModel]] = []
     for group, directory, name in schemas:
-        if names[name] > 1:
-            # Several schemas would share this name; the path tells them apart.
+        if names[name] > 1 or name in taken_names:
+            # The name is not this schema's alone; the path tells them apart,
+            # and a number does when two paths differ only in punctuation.
             rel = group[0].path.relative_to(root_path).with_suffix("")
-            name = re.sub(r"\W+", "_", rel.as_posix())
+            base = name = re.sub(r"\W+", "_", rel.as_posix())
+            number = 2
+            while name in reserved:
+                name = f"{base}_{number}"
+                number += 1
+            reserved.add(name)
         out.extend((str(directory), model) for model in _build_schema(group, name))
     return out, len(files)
 

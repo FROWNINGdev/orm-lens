@@ -44,6 +44,12 @@ class ParsedField:
     primary_key: bool = False
     """Part of the primary key, for the parsers that record it here (Prisma).
     Django and SQLAlchemy keep ``primary_key=True`` in :attr:`args`."""
+    key_columns: tuple[str, ...] = ()
+    """All columns of the foreign key, in order, for the parsers that record
+    them (Prisma). Two keys on one column have a row each, so the row's name
+    is not always one of them."""
+    references: tuple[str, ...] = ()
+    """Columns of the related model that :attr:`key_columns` point at."""
 
     def to_dict(self) -> dict:
         out = {
@@ -67,6 +73,10 @@ class ParsedField:
             out["nullable"] = self.nullable
         if self.primary_key:
             out["primaryKey"] = True
+        if self.key_columns:
+            out["keyColumns"] = list(self.key_columns)
+        if self.references:
+            out["references"] = list(self.references)
         return out
 
 

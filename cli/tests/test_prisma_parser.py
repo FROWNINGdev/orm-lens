@@ -412,6 +412,66 @@ def test_diagrams_draw_key_columns_and_edges(tmp_path: Path) -> None:
         assert "authorId" in build(index)
 
 
+def test_refs_end_at_the_declared_columns(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "schema.prisma": """
+model User {
+  id Int @id
+  email String @unique
+  posts Post[]
+}
+model Post {
+  id Int @id
+  authorEmail String
+  author User @relation(fields: [authorEmail], references: [email])
+}
+model Org {
+  region String
+  code Int
+  teams Team[]
+  @@id([region, code])
+}
+model Team {
+  id Int @id
+  region String
+  orgCode Int
+  org Org @relation(fields: [region, orgCode], references: [region, code])
+}
+model A {
+  id Int @id
+  shares Share[]
+}
+model B {
+  id Int @id
+  slug Int @unique
+  shares Share[]
+}
+model Share {
+  id Int @id
+  ownerId Int
+  a A @relation(fields: [ownerId], references: [id], map: "share_a")
+  b B @relation(fields: [ownerId], references: [slug], map: "share_b")
+}
+"""
+        },
+    )
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    dbml = build_dbml(index)
+    assert "Ref: prisma.Post.authorEmail > prisma.User.email" in dbml
+    assert "Ref: prisma.Team.(region, orgCode) > prisma.Org.(region, code)" in dbml
+    assert "Ref: prisma.Share.ownerId > prisma.A.id" in dbml
+    assert "Ref: prisma.Share.ownerId > prisma.B.slug" in dbml
+    d2 = build_d2(index)
+    assert "prisma.Post.authorEmail -> prisma.User.email" in d2
+    assert "prisma.Share.ownerId -> prisma.B.slug" in d2
+
+    team = next(m for m in index.apps[0].models if m.name == "Team").to_dict()
+    key = next(f for f in team["fields"] if f["isRelation"])
+    assert (key["keyColumns"], key["references"]) == (["region", "orgCode"], ["region", "code"])
+
+
 def test_model_without_an_id_gets_no_made_up_column(tmp_path: Path) -> None:
     _write(
         tmp_path,
@@ -429,6 +489,88 @@ def test_model_without_an_id_gets_no_made_up_column(tmp_path: Path) -> None:
     assert "[pk]" not in token
     assert "  id " not in token
     assert "Ref: prisma.Use.t > prisma.Token.token" in dbml
+    for build in (build_d2, build_plantuml, build_dot):
+        text = build(index)
+        assert "Integer" not in text  # the type of a made-up ``id``
+        assert "expires" in text
+
+
+def test_default_text_is_not_a_primary_key(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "schema.prisma": (
+                'model A {\n note String @default("primary_key=True")\n id Int @id\n}\n'
+            )
+        },
+    )
+    dbml = build_dbml(scan_workspace(str(tmp_path), include_other_orms=True))
+    assert "  note String\n  id Int [pk]\n" in dbml
+
+
+def test_strings_keep_their_escapes_and_spaces(tmp_path: Path) -> None:
+    escaped = "caf" + chr(92) + "u00e9"
+    models = _models(
+        tmp_path,
+        'model A {\n id Int @id\n note String   @default("a  b")   @map("n")\n'
+        f' @@map("{escaped}")\n @@index([note],   map: "x  y")\n}}\n'
+        f'model B {{\n id Int @id\n @@map("bad{chr(92)}q")\n}}\n',
+    )
+    assert models["A"].table_name == "caf" + chr(0xE9)
+    assert _field(models["A"], "note").args == '@default("a  b") @map("n")'
+    assert models["A"].meta["index"] == '[note], map: "x  y"'
+    assert models["B"].table_name == f"bad{chr(92)}q"
+
+
+def test_app_names_are_unique(tmp_path: Path) -> None:
+    schema = DATASOURCE + "model User {\n id Int @id\n}\n"
+    _write(
+        tmp_path,
+        {
+            "db/schema-prod.prisma": schema,
+            "db/schema_prod.prisma": schema,
+            "front/web/prisma/schema.prisma": schema,
+            "web/models.py": (
+                "from django.db import models\n\n\n"
+                "class User(models.Model):\n    name = models.TextField()\n\n\n"
+                "class Post(models.Model):\n"
+                "    author = models.ForeignKey(User, models.CASCADE)\n"
+            ),
+        },
+    )
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    assert [app.name for app in index.apps] == [
+        "db_schema_prod", "db_schema_prod_2", "front_web_prisma_schema", "web",
+    ]
+    assert "  Post }o--|| web_User" in _build_mermaid(index)
+    assert "Ref: web.Post.author > web.User.id" in build_dbml(index)
+    assert build_dot(index).count('    "web.User" [label=') == 1
+
+
+def test_only_regular_files_are_read(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes here")
+    os.mkfifo(tmp_path / "schema.prisma")
+    assert scan_prisma_models(tmp_path) == ([], 0)
+    assert not has_prisma_schema(tmp_path)
+
+
+def test_self_relation_is_inbound_too(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "schema.prisma": (
+                "model Employee {\n id Int @id\n bossId Int?\n"
+                ' boss Employee? @relation("Boss", fields: [bossId], references: [id])\n'
+                ' team Employee[] @relation("Boss")\n}\n'
+            )
+        },
+    )
+    clear_cache()
+    out = json.loads(TOOLS["find_relations"]["handler"](
+        {"workspace_root": str(tmp_path), "model": "Employee"}
+    ))
+    assert [(r["from"], r["field"]) for r in out["inbound"]] == [("prisma.Employee", "bossId")]
 
 
 def test_django_never_points_at_a_prisma_model(tmp_path: Path) -> None:
@@ -501,11 +643,14 @@ def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     assert "_model Post_" in described
     assert "Prisma, table `Post`" in described
     assert "| `author` | **User** | one | - |" in described
+    assert "| `authorId` | Int | `` |" in described
+    assert "| `authorId` | ForeignKey | **User** |" in described
 
     assert main(["hover", "Post", "--path", str(tmp_path)]) == 0
     hover = capsys.readouterr().out
     assert "models.Model" not in hover
     assert "`author` → **User** _(one)_" in hover
+    assert "- `authorId` — Int" in hover
 
 
 def test_mcp_accepts_a_prisma_only_workspace(tmp_path: Path) -> None:

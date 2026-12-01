@@ -28,8 +28,9 @@ refs always point at a declared column.
 Models of the other ORMs (SQLAlchemy, Prisma) are drawn with every column of
 their table, including those from mixins and abstract bases: there is no
 implicit primary key to fall back on, and a mixin's ``id`` is often the
-only one. A model whose key could not be found still gets an
-``id (Integer)`` row so its refs resolve.
+only one. A SQLAlchemy model whose key could not be found still gets an
+``id (Integer)`` row so its refs resolve. Prisma refs end at the columns the
+schema names, so a Prisma model never gets a made-up row.
 """
 
 from __future__ import annotations
@@ -62,6 +63,8 @@ class _Edge:
     target_pk: str  # column name refs point at (explicit PK or "id")
     on_delete: str | None
     through: str | None
+    columns: tuple[str, ...] = ()  # the whole key, when the parser records it
+    references: tuple[str, ...] = ()  # the columns it points at, same order
 
 
 def _short_source(app_path: str, app_name: str, model: ParsedModel) -> str:
@@ -97,14 +100,20 @@ def _schema_label(index: WorkspaceIndex) -> str:
     return " + ".join(label for orm, label in ORM_LABELS.items() if orm in orms) or "Django"
 
 
-def _is_primary_key(f: ParsedField) -> bool:
-    return f.primary_key or bool(_PK_RE.search(f.args or ""))
+def _is_primary_key(model: ParsedModel, f: ParsedField) -> bool:
+    if model.orm == "prisma":
+        return f.primary_key
+    return bool(_PK_RE.search(f.args or ""))
+
+
+def _needs_implicit_pk(model: ParsedModel) -> bool:
+    return model.orm != "prisma" and not _primary_key_columns(model)
 
 
 def _pk_field(model: ParsedModel) -> ParsedField | None:
     """Field that refs to ``model`` point at, else ``None`` (implicit id)."""
     for f in _columns(model):
-        if _is_primary_key(f):
+        if _is_primary_key(model, f):
             return f
     if model.orm == "prisma":
         # Prisma adds no ``id``. A model without ``@id`` has a unique key
@@ -131,7 +140,7 @@ def _primary_key_columns(model: ParsedModel) -> list[ParsedField]:
     """Columns drawn as the primary key: Django's one PK field, or every
     primary key column of another ORM's table (composite keys included)."""
     if model.orm != "django":
-        return [f for f in _columns(model) if _is_column(model, f) and _is_primary_key(f)]
+        return [f for f in _columns(model) if _is_column(model, f) and _is_primary_key(model, f)]
     pk = _pk_field(model)
     return [pk] if pk is not None else []
 
@@ -180,15 +189,22 @@ def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
                         f.related_model, tail, app.name, target_apps
                     )
                     target = f"{target_app}.{tail}"
+                field, target_pk = f.name, pk_by_qualified.get(target, "id")
+                if f.key_columns and f.references:
+                    # A row of its own is named after the relation, not a column.
+                    at = f.key_columns.index(f.name) if f.name in f.key_columns else 0
+                    field, target_pk = f.key_columns[at], f.references[at]
                 edges.append(
                     _Edge(
                         src=f"{app.name}.{model.name}",
-                        field=f.name,
+                        field=field,
                         kind=f.relation_kind or "ForeignKey",
                         target=target,
-                        target_pk=pk_by_qualified.get(target, "id"),
+                        target_pk=target_pk,
                         on_delete=f.on_delete,
                         through=f.through_model,
+                        columns=f.key_columns,
+                        references=f.references,
                     )
                 )
     return edges
@@ -256,9 +272,10 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if e.on_delete and e.on_delete.upper() in _DBML_ON_DELETE:
             settings.append(f"delete: {_DBML_ON_DELETE[e.on_delete.upper()]}")
         suffix = f" [{', '.join(settings)}]" if settings else ""
-        lines.append(
-            f"Ref: {e.src}.{e.field} {arrow} {e.target}.{e.target_pk}{suffix}"
-        )
+        source, target = e.field, e.target_pk
+        if len(e.columns) > 1:
+            source, target = f"({', '.join(e.columns)})", f"({', '.join(e.references)})"
+        lines.append(f"Ref: {e.src}.{source} {arrow} {e.target}.{target}{suffix}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -385,7 +402,7 @@ def build_plantuml(index: WorkspaceIndex) -> str:
             qualified = f"{app.name}.{model.name}"
             pk_columns = _primary_key_columns(model)
             lines.append(f'entity "{qualified}" as {_puml_alias(qualified)} {{')
-            if not pk_columns:
+            if _needs_implicit_pk(model):
                 lines.append(f"  * id : {_implicit_pk_type(model)}")
             for pk in pk_columns:
                 fk = " <<FK>>" if pk.is_relation and _is_column(model, pk) else ""
@@ -443,7 +460,7 @@ def _dot_table(model: ParsedModel) -> str:
             f"<B>{html.escape(model.name)}</B></TD></TR>"
         ),
     ]
-    if not pk_columns:
+    if _needs_implicit_pk(model):
         rows.append(
             f"<TR><TD ALIGN=\"LEFT\"><B>id</B></TD><TD>{_implicit_pk_type(model)} · PK</TD></TR>"
         )

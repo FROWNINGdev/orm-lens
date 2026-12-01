@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 
-from .models import ORM_LABELS, ParsedModel, WorkspaceIndex
+from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex
 
 
 def format_index(index: WorkspaceIndex, fmt: str = "json") -> str:
@@ -49,6 +49,12 @@ def _relationship_line(r) -> str:
     return f"`{r.name}` → **{r.target or '?'}** _({shape}{loader}{extra})_"
 
 
+def _is_listed_field(model: ParsedModel, f: ParsedField) -> bool:
+    """Non-relations, and Prisma key columns: those are relations too, but
+    the relation lines do not show their type."""
+    return not f.is_relation or (model.orm == "prisma" and f.type != "relationship")
+
+
 def _declaration(model: ParsedModel) -> str:
     if model.orm == "prisma":
         return f"model {model.name}"
@@ -66,7 +72,7 @@ def format_hover(model: ParsedModel) -> str:
     if model.orm != "django" and model.table_name:
         lines.append(f"table `{model.table_name}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         lines.append("")
@@ -115,7 +121,7 @@ def _model_markdown(model: ParsedModel) -> str:
     if model.orm != "django":
         rows.append(f"{ORM_LABELS[model.orm]}, table `{model.table_name or '?'}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         rows.append("\n**Fields**\n")

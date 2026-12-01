@@ -2785,11 +2785,13 @@ def scan_workspace(
         app.models.append(model)
 
     if include_other_orms:
-        prisma_models, prisma_files = scan_prisma_models(root_path, exclude_globs)
+        # ``app.Model`` has to name one model, so a schema never shares its
+        # app name with another schema or with a Python app.
+        prisma_models, prisma_files = scan_prisma_models(
+            root_path, exclude_globs, {a.name for a in apps.values()}
+        )
         scanned_files += prisma_files
         for prisma_dir, model in prisma_models:
-            # Two schemas in one directory are two apps, and neither joins a
-            # Django app there: a bare relation name means its own schema.
             key = (prisma_dir, model.app_name)
             app = apps.get(key)
             if app is None:

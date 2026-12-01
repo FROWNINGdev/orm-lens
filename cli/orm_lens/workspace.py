@@ -342,7 +342,8 @@ def harden_path(raw: str) -> Path | WorkspaceError:
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
-                "containing manage.py, alembic.ini, pyproject.toml or prisma/."
+                "containing manage.py, alembic.ini, pyproject.toml or prisma/. "
+                "A Prisma schema is looked for at most four directories down."
             ),
             path=str(resolved),
         )
