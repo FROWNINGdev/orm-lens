@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batching the per-row operation. Related-manager querysets passed directly to
   Django's `Subquery` or `Exists` are no longer flagged. Refs #443.
 
+- **drift: operation subclasses imported from a helper module are replayed.**
+  A field added with a subclass of `migrations.AddField` defined in another
+  module, such as PostHog's `AddFieldIfMissing`, was reported as never
+  migrated, a blocking finding. The module is now found inside the project
+  and parsed without running it, with the same rules as a subclass defined in
+  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
+  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463.
+
 ## [py-1.18.7] - 2026-11-30
 
 > N+1s on inherited relations, and the child rows a delete takes along.
