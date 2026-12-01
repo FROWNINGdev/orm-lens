@@ -1205,11 +1205,25 @@ class MigrationRiskAnalyzer:
                     self.is_squashed = bool(stmt.value.elts)
                 if "initial" in targets and isinstance(stmt.value, ast.Constant):
                     self.is_initial = stmt.value.value is True
-            for stmt in assigns:
-                targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-                if "operations" not in targets:
+            # An independent assignment replaces earlier operations. A value
+            # that builds on them must retain their findings; compound values
+            # still invalidate length history in _walk_operations.
+            values: list[ast.expr] = []
+            for operation_stmt in node.body:
+                if isinstance(operation_stmt, ast.Assign):
+                    operation_targets = operation_stmt.targets
+                    value = operation_stmt.value
+                elif isinstance(operation_stmt, ast.AnnAssign) and operation_stmt.value is not None:
+                    operation_targets = [operation_stmt.target]
+                    value = operation_stmt.value
+                else:
                     continue
-                self._walk_operations(stmt.value)
+                if any(isinstance(t, ast.Name) and t.id == "operations" for t in operation_targets):
+                    if not any(isinstance(n, ast.Name) and n.id == "operations" for n in ast.walk(value)):
+                        values.clear()
+                    values.append(value)
+            for value in values:
+                self._walk_operations(value)
             break  # only first Migration class
         return self.findings
 

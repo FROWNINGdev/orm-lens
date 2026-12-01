@@ -51,6 +51,26 @@ class ReplayTest(unittest.TestCase):
     def _write(self, name: str, body: str, deps: str = "[]") -> None:
         (self.migrations / name).write_text(_migration(body, deps), encoding="utf-8")
 
+    def test_drift_replays_annotated_operations(self) -> None:
+        for annotation in ("list", "ClassVar[list]"):
+            with self.subTest(annotation=annotation):
+                migration = self.migrations / "0001_initial.py"
+                source = _migration(
+                    '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+                ).replace("operations = [", f"operations: {annotation} = [")
+                migration.write_text("from typing import ClassVar\n" + source, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+                self.assertEqual(report.drifted, [])
+
+    def test_drift_ignores_an_annotation_without_operations_value(self) -> None:
+        migration = self.migrations / "0001_initial.py"
+        source = _migration(
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration.write_text(source + "    operations: list\n", encoding="utf-8")
+        report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+        self.assertEqual(report.drifted, [])
+
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
             "0001_initial.py",
@@ -214,6 +234,82 @@ class ReplayTest(unittest.TestCase):
         )
         state, _ = replay_app(self.migrations)
         self.assertEqual(state, {"entry": {"action"}})
+
+    def test_run_sql_state_operations_keyword_are_replayed(self) -> None:
+        # `RunSQL(..., state_operations=[...])` tells Django what the raw SQL
+        # changed, exactly like the wrapper does.
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE shop_order DROP COLUMN old",\n'
+            '            state_operations=[migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code"}})
+
+    def test_run_sql_state_operations_are_read_positionally(self) -> None:
+        # RunSQL(sql, reverse_sql, state_operations): third positional argument.
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE shop_order DROP COLUMN old",\n'
+            "            migrations.RunSQL.noop,\n"
+            '            [migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code"}})
+
+    def test_run_sql_without_state_operations_does_not_change_state(self) -> None:
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_sql_only.py",
+            '        migrations.RunSQL("ALTER TABLE shop_order DROP COLUMN old"),\n'
+            '        migrations.RunSQL("SELECT 1", migrations.RunSQL.noop),\n',
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code", "old"}})
+
+    def test_run_sql_state_operations_clear_drift(self) -> None:
+        # The repro from #454: a column dropped with raw SQL plus a matching
+        # `RemoveField` state operation is not "migrated but no longer declared".
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE blog_order DROP COLUMN old",\n'
+            '            state_operations=[migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        report = detect_drift(self.root, declared={"blog": {"order": {"code"}}})
+        self.assertEqual(report.drifted, [])
 
     def test_database_operations_do_not_change_state(self) -> None:
         # `database_operations` are SQL-only; Django's state never sees them.
@@ -1309,3 +1405,26 @@ class BlockingPolicyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoricalModelTest(unittest.TestCase):
+    def _undeclared(self, name: str, fields: tuple[str, ...]) -> list[str]:
+        columns = "".join(f'("{f}", models.TextField()), ' for f in fields)
+        with tempfile.TemporaryDirectory() as td:
+            migrations = Path(td) / "shop" / "migrations"
+            migrations.mkdir(parents=True)
+            (migrations.parent / "models.py").write_text("", encoding="utf-8")
+            (migrations / "0001_initial.py").write_text(
+                _migration(f'        migrations.CreateModel(name="{name}", fields=[{columns}]),\n'),
+                encoding="utf-8",
+            )
+            report = detect_drift(td)
+        return [d.model for d in report.drifted]
+
+    def test_history_models_are_skipped_under_any_name(self) -> None:
+        fields = ("code", "history_id", "history_date", "history_type")
+        for name in ("HistoricalOrder", "OrderLog"):
+            self.assertEqual(self._undeclared(name, fields), [], name)
+
+    def test_a_model_with_only_a_history_date_is_still_reported(self) -> None:
+        self.assertEqual(self._undeclared("HistoricalOrder", ("history_date",)), ["historicalorder"])

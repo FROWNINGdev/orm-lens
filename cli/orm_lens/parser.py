@@ -57,6 +57,9 @@ TREE_FIELD_ALIASES: dict[str, str] = {
     "TreeManyToManyField": "ManyToManyField",
     # django-sortedm2m: a ManyToManyField with an ordered through table.
     "SortedManyToManyField": "ManyToManyField",
+    # django-annoying: a OneToOneField that creates the related row on first
+    # access. Baserow ships its own field of the same name.
+    "AutoOneToOneField": "OneToOneField",
 }
 
 # ``(?:\s*\[[^\]]*\])?`` — optional PEP-695 generic type parameter list
@@ -104,6 +107,9 @@ BARE_FIELD_TYPES = "|".join(
         "IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField",
         "DateRangeField", "DateTimeRangeField",
         "CICharField", "CIEmailField", "CITextField",
+        "GeometryField", "PointField", "LineStringField", "PolygonField",
+        "MultiPointField", "MultiLineStringField", "MultiPolygonField",
+        "GeometryCollectionField", "RasterField",
         "FileField", "ImageField", "FilePathField",
         "GenericIPAddressField",
         "AutoField", "BigAutoField", "SmallAutoField",
@@ -116,6 +122,7 @@ BARE_FIELD_TYPES = "|".join(
         # has to be known here.
         "I18nCharField", "I18nTextField",  # django-i18nfield
         "SortedManyToManyField",  # django-sortedm2m
+        "AutoOneToOneField",  # django-annoying
         "PhoneNumberField",  # django-phonenumber-field
         "CountryField",  # django-countries
         "VectorField", "HalfVectorField", "SparseVectorField",  # pgvector
