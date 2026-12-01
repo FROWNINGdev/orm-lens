@@ -592,6 +592,31 @@ class AlterFieldTest(unittest.TestCase):
                 self.assertEqual([f.migration for f in findings], ["0003_step"])
                 self.assertIn(change, findings[0].description)
 
+    def test_operations_concatenation_preserves_prior_narrowing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app, "0001_initial",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = []\n"
+                "    operations = [migrations.CreateModel(name='Order', fields=["
+                "('code', models.CharField(max_length=100)), ('old', models.TextField())])]\n",
+            )
+            _write(
+                app, "0002_extend",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = [('orders', '0001_initial')]\n"
+                "    operations = [migrations.AlterField('order', 'code', models.CharField(max_length=50))]\n"
+                "    operations = operations + [migrations.RemoveField('order', 'old')]\n",
+            )
+            findings = _by_rule(
+                analyze_migration_risks(tmp, current_schema=_empty_schema())
+            ).get("alter_field_char_length", [])
+            self.assertEqual([f.migration for f in findings], ["0002_extend"])
+            self.assertIn("100 → 50", findings[0].description)
+
     def test_lengths_follow_field_and_model_lifecycle(self) -> None:
         findings = self._length_history([
             ["migrations.CreateModel(name='Order', fields=[])"],

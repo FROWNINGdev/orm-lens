@@ -1205,9 +1205,11 @@ class MigrationRiskAnalyzer:
                     self.is_squashed = bool(stmt.value.elts)
                 if "initial" in targets and isinstance(stmt.value, ast.Constant):
                     self.is_initial = stmt.value.value is True
-            # Python uses the last assigned value; an annotation alone does
-            # not replace an earlier binding.
-            for operation_stmt in reversed(node.body):
+            # An independent assignment replaces earlier operations. A value
+            # that builds on them must retain their findings; compound values
+            # still invalidate length history in _walk_operations.
+            values: list[ast.expr] = []
+            for operation_stmt in node.body:
                 if isinstance(operation_stmt, ast.Assign):
                     operation_targets = operation_stmt.targets
                     value = operation_stmt.value
@@ -1217,8 +1219,11 @@ class MigrationRiskAnalyzer:
                 else:
                     continue
                 if any(isinstance(t, ast.Name) and t.id == "operations" for t in operation_targets):
-                    self._walk_operations(value)
-                    break
+                    if not any(isinstance(n, ast.Name) and n.id == "operations" for n in ast.walk(value)):
+                        values.clear()
+                    values.append(value)
+            for value in values:
+                self._walk_operations(value)
             break  # only first Migration class
         return self.findings
 
