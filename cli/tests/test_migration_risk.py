@@ -551,6 +551,72 @@ class AlterFieldTest(unittest.TestCase):
         self.assertEqual([f.migration for f in findings], ["0004_step"])
         self.assertIn("300 → 100", findings[0].description)
 
+    def test_effective_operations_binding_drives_length_history(self) -> None:
+        cases = [
+            (
+                "operations = [migrations.AlterField('order', 'code', models.CharField(max_length=50))]"
+                "\n    operations = []",
+                75, "100 → 75",
+            ),
+            (
+                "operations: list = [migrations.AlterField('order', 'code', models.CharField(max_length=300))]",
+                200, "300 → 200",
+            ),
+            (
+                "operations = [migrations.AlterField('order', 'code', models.CharField(max_length=300))]"
+                "\n    operations: list",
+                200, "300 → 200",
+            ),
+        ]
+        for middle, target, change in cases:
+            with self.subTest(binding=middle), TemporaryDirectory() as tmp:
+                app = Path(tmp) / "orders"
+                bindings = [
+                    "operations = [migrations.CreateModel(name='Order', "
+                    "fields=[('code', models.CharField(max_length=100))])]",
+                    middle,
+                    "operations = [migrations.AlterField('order', 'code', "
+                    f"models.CharField(max_length={target}))]",
+                ]
+                for index, binding in enumerate(bindings):
+                    dependencies = [] if index == 0 else [("orders", f"{index:04d}_step")]
+                    _write(
+                        app, f"{index + 1:04d}_step",
+                        "from django.db import migrations, models\n"
+                        "class Migration(migrations.Migration):\n"
+                        f"    dependencies = {dependencies!r}\n    {binding}\n",
+                    )
+                findings = _by_rule(
+                    analyze_migration_risks(tmp, current_schema=_empty_schema())
+                ).get("alter_field_char_length", [])
+                self.assertEqual([f.migration for f in findings], ["0003_step"])
+                self.assertIn(change, findings[0].description)
+
+    def test_operations_concatenation_preserves_prior_narrowing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app, "0001_initial",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = []\n"
+                "    operations = [migrations.CreateModel(name='Order', fields=["
+                "('code', models.CharField(max_length=100)), ('old', models.TextField())])]\n",
+            )
+            _write(
+                app, "0002_extend",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = [('orders', '0001_initial')]\n"
+                "    operations = [migrations.AlterField('order', 'code', models.CharField(max_length=50))]\n"
+                "    operations = operations + [migrations.RemoveField('order', 'old')]\n",
+            )
+            findings = _by_rule(
+                analyze_migration_risks(tmp, current_schema=_empty_schema())
+            ).get("alter_field_char_length", [])
+            self.assertEqual([f.migration for f in findings], ["0002_extend"])
+            self.assertIn("100 → 50", findings[0].description)
+
     def test_lengths_follow_field_and_model_lifecycle(self) -> None:
         findings = self._length_history([
             ["migrations.CreateModel(name='Order', fields=[])"],
