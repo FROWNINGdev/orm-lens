@@ -188,6 +188,9 @@ const BARE_FIELD_TYPES = [
   'PhoneNumberField', // django-phonenumber-field
   'CountryField', // django-countries
   'VectorField', 'HalfVectorField', 'SparseVectorField', // pgvector
+  'ColorField', // django-colorfield
+  'MultiSelectField', // django-multiselectfield
+  'AutoSlugField', // django-autoslug, django-extensions
 ].join('|');
 
 const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));

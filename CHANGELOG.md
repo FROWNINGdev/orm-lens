@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Parser: `ColorField`, `MultiSelectField` and `AutoSlugField` are fields.**
+  The field classes from django-colorfield, django-multiselectfield and
+  django-autoslug / django-extensions were skipped, so `drift` reported their
+  columns as extra. Both parsers now know the three names. Fixes #459.
+
 - **nplusone: actionable advice for cache-bypassing related-manager calls.**
   Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
   and reading the stored list. Other cache-bypassing calls suggest moving or

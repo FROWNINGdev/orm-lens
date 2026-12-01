@@ -49,6 +49,31 @@ class Event(models.Model):
   );
 });
 
+test('ColorField, MultiSelectField and AutoSlugField are fields (#459)', () => {
+  const [category] = parseModelsFile('/project/shop/models.py', `
+from autoslug import AutoSlugField
+from colorfield.fields import ColorField
+from django.db import models
+from multiselectfield import MultiSelectField
+
+class Category(models.Model):
+    name = models.TextField()
+    slug = AutoSlugField(populate_from='name')
+    color = ColorField(default='#ffffff')
+    days = MultiSelectField(choices=[('mon', 'Mon'), ('tue', 'Tue')], max_length=20)
+`);
+
+  assert.deepEqual(
+    category.fields.map((f) => [f.name, f.type, f.isRelation]),
+    [
+      ['name', 'TextField', false],
+      ['slug', 'AutoSlugField', false],
+      ['color', 'ColorField', false],
+      ['days', 'MultiSelectField', false],
+    ],
+  );
+});
+
 test('SortedManyToManyField is a many-to-many relation', () => {
   const models = parseModelsFile('/project/shop/models.py', `
 from django.db import models

@@ -153,6 +153,30 @@ class ThirdPartyFieldClassesTest(unittest.TestCase):
             ],
         )
 
+    def test_color_multiselect_and_autoslug_fields_are_fields(self) -> None:
+        # Issue #459.
+        src = (
+            "from autoslug import AutoSlugField\n"
+            "from colorfield.fields import ColorField\n"
+            "from django.db import models\n"
+            "from multiselectfield import MultiSelectField\n\n"
+            "class Category(models.Model):\n"
+            "    name = models.TextField()\n"
+            "    slug = AutoSlugField(populate_from='name')\n"
+            "    color = ColorField(default='#ffffff')\n"
+            "    days = MultiSelectField(choices=[('mon', 'Mon'), ('tue', 'Tue')], max_length=20)\n"
+        )
+        fields = parse_models_file("shop/models.py", src)[0].fields
+        self.assertEqual(
+            [(f.name, f.type, f.is_relation) for f in fields],
+            [
+                ("name", "TextField", False),
+                ("slug", "AutoSlugField", False),
+                ("color", "ColorField", False),
+                ("days", "MultiSelectField", False),
+            ],
+        )
+
     def test_sorted_many_to_many_is_a_many_to_many_relation(self) -> None:
         src = (
             "from django.db import models\n"

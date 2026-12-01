@@ -119,6 +119,9 @@ BARE_FIELD_TYPES = "|".join(
         "PhoneNumberField",  # django-phonenumber-field
         "CountryField",  # django-countries
         "VectorField", "HalfVectorField", "SparseVectorField",  # pgvector
+        "ColorField",  # django-colorfield
+        "MultiSelectField",  # django-multiselectfield
+        "AutoSlugField",  # django-autoslug, django-extensions
     ]
 )
 _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
