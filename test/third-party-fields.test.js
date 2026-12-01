@@ -49,6 +49,28 @@ class Event(models.Model):
   );
 });
 
+test('directly imported GeoDjango fields are detected', () => {
+  const fieldTypes = [
+    'GeometryField', 'PointField', 'LineStringField', 'PolygonField',
+    'MultiPointField', 'MultiLineStringField', 'MultiPolygonField',
+    'GeometryCollectionField', 'RasterField',
+  ];
+  const assignments = fieldTypes.map((type, i) => `    spatial_${i} = ${type}(null=True)`);
+  const [place] = parseModelsFile('/project/shop/models.py', `
+from django.db import models
+from django.contrib.gis.db.models import ${fieldTypes.join(', ')}
+
+class Place(models.Model):
+    name = models.TextField()
+${assignments.join('\n')}
+`);
+
+  assert.deepEqual(
+    place.fields.map(({ name, type }) => [name, type]),
+    [['name', 'TextField'], ...fieldTypes.map((type, i) => [`spatial_${i}`, type])],
+  );
+});
+
 test('SortedManyToManyField is a many-to-many relation', () => {
   const models = parseModelsFile('/project/shop/models.py', `
 from django.db import models

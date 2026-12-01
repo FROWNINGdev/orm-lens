@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **parser: recognize directly imported GeoDjango fields.** Spatial fields
+  such as `PointField` and `PolygonField` appear in scans and no longer cause
+  false extra-column reports in drift checks. Fixes #461.
+
 - **nplusone: actionable advice for cache-bypassing related-manager calls.**
   Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
   and reading the stored list. Other cache-bypassing calls suggest moving or

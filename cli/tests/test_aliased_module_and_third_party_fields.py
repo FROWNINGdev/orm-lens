@@ -172,5 +172,31 @@ class ThirdPartyFieldClassesTest(unittest.TestCase):
         self.assertIsNone(templates.on_delete)
 
 
+class GeoDjangoFieldClassesTest(unittest.TestCase):
+    def test_directly_imported_fields_are_detected(self) -> None:
+        field_types = (
+            "GeometryField", "PointField", "LineStringField", "PolygonField",
+            "MultiPointField", "MultiLineStringField", "MultiPolygonField",
+            "GeometryCollectionField", "RasterField",
+        )
+        assignments = "".join(
+            f"    spatial_{i} = {field_type}(null=True)\n"
+            for i, field_type in enumerate(field_types)
+        )
+        src = (
+            "from django.db import models\n"
+            f"from django.contrib.gis.db.models import {', '.join(field_types)}\n\n"
+            "class Place(models.Model):\n"
+            "    name = models.TextField()\n"
+            f"{assignments}"
+        )
+        fields = parse_models_file("shop/models.py", src)[0].fields
+        self.assertEqual(
+            [(field.name, field.type) for field in fields],
+            [("name", "TextField")]
+            + [(f"spatial_{i}", field_type) for i, field_type in enumerate(field_types)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
