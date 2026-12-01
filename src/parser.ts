@@ -188,6 +188,10 @@ const BARE_FIELD_TYPES = [
   'PhoneNumberField', // django-phonenumber-field
   'CountryField', // django-countries
   'VectorField', 'HalfVectorField', 'SparseVectorField', // pgvector
+  // GeoDjango fields imported by name. Mirrors BARE_FIELD_TYPES in cli/orm_lens/parser.py.
+  'GeometryField', 'PointField', 'LineStringField', 'PolygonField',
+  'MultiPointField', 'MultiLineStringField', 'MultiPolygonField',
+  'GeometryCollectionField', 'RasterField',
 ].join('|');
 
 const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));

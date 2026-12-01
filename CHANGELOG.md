@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reading the stored list. Other cache-bypassing calls suggest moving or
   batching the per-row operation. Related-manager querysets passed directly to
   Django's `Subquery` or `Exists` are no longer flagged. Refs #443.
+- **GeoDjango fields imported by name are parsed as columns.**
+  `location = PointField()` and the other geometry and raster fields were
+  skipped, so `drift` reported them as extra columns. Fixes #461.
 
 ## [py-1.18.7] - 2026-11-30
 
