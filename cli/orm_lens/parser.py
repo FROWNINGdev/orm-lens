@@ -38,6 +38,7 @@ from .models import (
     ParsedModel,
     WorkspaceIndex,
 )
+from .prisma_parser import scan_prisma_models
 from .sqlalchemy_parser import (
     declares_sqlalchemy,
     is_sqlalchemy_only_source,
@@ -2708,6 +2709,7 @@ def scan_workspace(
     root: str,
     exclude_globs: Sequence[str] = DEFAULT_EXCLUDES,
     include_sqlalchemy: bool = False,
+    include_other_orms: bool = False,
 ) -> WorkspaceIndex:
     """Walk ``root``, parse every ``models.py`` (or ``models/*.py``), return an index.
 
@@ -2723,6 +2725,9 @@ def scan_workspace(
     (drift, blast radius, cascade, signals, ...) must never see them. A
     ``models.py`` that is SQLAlchemy code without a Django import is never
     read as Django models, whichever way the flag is set.
+
+    ``include_other_orms`` adds the models of every other supported ORM:
+    SQLAlchemy as above, and Prisma schemas (``orm = "prisma"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2764,6 +2769,7 @@ def scan_workspace(
     # Finding SQLAlchemy models means reading every file, which a big Django
     # project should not pay for: look only when there are no Django models
     # or the project declares SQLAlchemy.
+    include_sqlalchemy = include_sqlalchemy or include_other_orms
     if include_sqlalchemy and (not found or declares_sqlalchemy(root_path)):
         sa_models, sa_files = scan_sqlalchemy_models(root_path, exclude_globs)
         found = [*found, *sa_models]
@@ -2777,6 +2783,18 @@ def scan_workspace(
             app = ParsedApp(name=app_name, path=app_dir)
             apps[app_dir] = app
         app.models.append(model)
+
+    if include_other_orms:
+        prisma_models, prisma_files = scan_prisma_models(root_path, exclude_globs)
+        scanned_files += prisma_files
+        for prisma_dir, model in prisma_models:
+            # Two schemas in one directory are two apps, and neither joins a
+            # Django app there: a bare relation name means its own schema.
+            key = (prisma_dir, model.app_name)
+            app = apps.get(key)
+            if app is None:
+                app = apps[key] = ParsedApp(name=model.app_name, path=prisma_dir)
+            app.models.append(model)
 
     sorted_apps = sorted(apps.values(), key=lambda a: a.name)
     return WorkspaceIndex(

@@ -25,7 +25,7 @@ Primary keys: Django adds an implicit ``id`` when no field declares
 used when present, otherwise an ``id (AutoField)`` row is synthesized so
 refs always point at a declared column.
 
-SQLAlchemy models (``orm = "sqlalchemy"``) are drawn with every column of
+Models of the other ORMs (SQLAlchemy, Prisma) are drawn with every column of
 their table, including those from mixins and abstract bases: there is no
 implicit primary key to fall back on, and a mixin's ``id`` is often the
 only one. A model whose key could not be found still gets an
@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .models import (
+    ORM_LABELS,
     ParsedField,
     ParsedModel,
     WorkspaceIndex,
@@ -88,62 +89,69 @@ def _columns(model: ParsedModel) -> list[ParsedField]:
 
 
 def _implicit_pk_type(model: ParsedModel) -> str:
-    return "Integer" if model.orm == "sqlalchemy" else "AutoField"
+    return "AutoField" if model.orm == "django" else "Integer"
 
 
 def _schema_label(index: WorkspaceIndex) -> str:
     orms = {m.orm for app in index.apps for m in app.models}
-    if orms == {"sqlalchemy"}:
-        return "SQLAlchemy"
-    if "sqlalchemy" in orms:
-        return "Django + SQLAlchemy"
-    return "Django"
+    return " + ".join(label for orm, label in ORM_LABELS.items() if orm in orms) or "Django"
+
+
+def _is_primary_key(f: ParsedField) -> bool:
+    return f.primary_key or bool(_PK_RE.search(f.args or ""))
 
 
 def _pk_field(model: ParsedModel) -> ParsedField | None:
-    """Field declaring ``primary_key=True``, else ``None`` (implicit id)."""
+    """Field that refs to ``model`` point at, else ``None`` (implicit id)."""
     for f in _columns(model):
-        if _PK_RE.search(f.args or ""):
+        if _is_primary_key(f):
             return f
+    if model.orm == "prisma":
+        # Prisma adds no ``id``. A model without ``@id`` has a unique key
+        # instead, so refs point at that column and no row is made up.
+        columns = [f for f in _columns(model) if _is_column(model, f)]
+        unique = (f for f in columns if re.search(r"(?<!@)@unique\b", f.args))
+        return next(unique, columns[0] if columns else None)
     return None
 
 
 def _is_column(model: ParsedModel, f: ParsedField) -> bool:
     """True when ``f`` is drawn as a typed column of the table.
 
-    A SQLAlchemy foreign key is an ordinary column with its own type; only a
-    ``relationship()`` attribute has no column. A Django relation field is
-    drawn in the relation rows instead.
+    A Django relation field is drawn in the relation rows instead. In the
+    other ORMs a foreign key is an ordinary column with its own type; only a
+    ``relationship`` row has no column.
     """
-    if model.orm == "sqlalchemy":
-        return f.type != "relationship"
-    return not f.is_relation
+    if model.orm == "django":
+        return not f.is_relation
+    return f.type != "relationship"
 
 
 def _primary_key_columns(model: ParsedModel) -> list[ParsedField]:
-    """Columns drawn as the primary key: every ``primary_key=True`` column of
-    a SQLAlchemy table (composite keys included), else Django's one PK field."""
-    if model.orm == "sqlalchemy":
-        return [
-            f
-            for f in _columns(model)
-            if _is_column(model, f) and _PK_RE.search(f.args or "")
-        ]
+    """Columns drawn as the primary key: Django's one PK field, or every
+    primary key column of another ORM's table (composite keys included)."""
+    if model.orm != "django":
+        return [f for f in _columns(model) if _is_column(model, f) and _is_primary_key(f)]
     pk = _pk_field(model)
     return [pk] if pk is not None else []
 
 
-def _apps_by_model_name(index: WorkspaceIndex) -> dict[str, list[str]]:
-    """Map bare model name → the apps that define it, in scan order."""
-    out: dict[str, list[str]] = {}
+def relation_targets(index: WorkspaceIndex) -> dict[tuple[bool, str], list[str]]:
+    """Map ``(is_prisma, model name)`` → the apps that define it, in scan order.
+
+    A Python model never points at a Prisma one or the other way round: in a
+    repository with a Django API and a Prisma front end, ``auth.User`` is not
+    the front end's ``User``.
+    """
+    out: dict[tuple[bool, str], list[str]] = {}
     for app in index.apps:
         for m in app.models:
-            out.setdefault(m.name, []).append(app.name)
+            out.setdefault((m.orm == "prisma", m.name), []).append(app.name)
     return out
 
 
 def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
-    apps_by_name = _apps_by_model_name(index)
+    targets = relation_targets(index)
     # Refs must point at a column that actually exists on the target table —
     # the explicit PK when one is declared, Django's implicit "id" otherwise.
     pk_by_qualified: dict[str, str] = {}
@@ -165,10 +173,11 @@ def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
                     target = f"{app.name}.{model.name}"
                 else:
                     tail = resolve_related_tail(f.related_model, user_name)
-                    if tail is None or tail not in apps_by_name:
+                    target_apps = targets.get((model.orm == "prisma", tail or ""))
+                    if tail is None or not target_apps:
                         continue
                     target_app = related_model_app(
-                        f.related_model, tail, app.name, apps_by_name[tail]
+                        f.related_model, tail, app.name, target_apps
                     )
                     target = f"{target_app}.{tail}"
                 edges.append(
