@@ -352,9 +352,13 @@ def _operations(tree: ast.AST) -> list[ast.Call]:
     out: list[ast.Call] = []
     module_constants = _module_level_lists(tree)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
+        if isinstance(node, ast.Assign):
+            assigned = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            assigned = [node.target]
+        else:
             continue
-        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        targets = [t.id for t in assigned if isinstance(t, ast.Name)]
         if "operations" not in targets:
             continue
         if not isinstance(node.value, (ast.List, ast.Tuple)):
