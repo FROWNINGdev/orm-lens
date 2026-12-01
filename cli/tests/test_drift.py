@@ -51,6 +51,26 @@ class ReplayTest(unittest.TestCase):
     def _write(self, name: str, body: str, deps: str = "[]") -> None:
         (self.migrations / name).write_text(_migration(body, deps), encoding="utf-8")
 
+    def test_drift_replays_annotated_operations(self) -> None:
+        for annotation in ("list", "ClassVar[list]"):
+            with self.subTest(annotation=annotation):
+                migration = self.migrations / "0001_initial.py"
+                source = _migration(
+                    '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+                ).replace("operations = [", f"operations: {annotation} = [")
+                migration.write_text("from typing import ClassVar\n" + source, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+                self.assertEqual(report.drifted, [])
+
+    def test_drift_ignores_an_annotation_without_operations_value(self) -> None:
+        migration = self.migrations / "0001_initial.py"
+        source = _migration(
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration.write_text(source + "    operations: list\n", encoding="utf-8")
+        report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+        self.assertEqual(report.drifted, [])
+
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
             "0001_initial.py",
