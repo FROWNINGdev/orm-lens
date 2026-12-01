@@ -1309,3 +1309,26 @@ class BlockingPolicyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoricalModelTest(unittest.TestCase):
+    def _undeclared(self, name: str, fields: tuple[str, ...]) -> list[str]:
+        columns = "".join(f'("{f}", models.TextField()), ' for f in fields)
+        with tempfile.TemporaryDirectory() as td:
+            migrations = Path(td) / "shop" / "migrations"
+            migrations.mkdir(parents=True)
+            (migrations.parent / "models.py").write_text("", encoding="utf-8")
+            (migrations / "0001_initial.py").write_text(
+                _migration(f'        migrations.CreateModel(name="{name}", fields=[{columns}]),\n'),
+                encoding="utf-8",
+            )
+            report = detect_drift(td)
+        return [d.model for d in report.drifted]
+
+    def test_history_models_are_skipped_under_any_name(self) -> None:
+        fields = ("code", "history_id", "history_date", "history_type")
+        for name in ("HistoricalOrder", "OrderLog"):
+            self.assertEqual(self._undeclared(name, fields), [], name)
+
+    def test_a_model_with_only_a_history_date_is_still_reported(self) -> None:
+        self.assertEqual(self._undeclared("HistoricalOrder", ("history_date",)), ["historicalorder"])

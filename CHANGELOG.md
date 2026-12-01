@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **drift: django-simple-history models are no longer reported as stale tables.**
+  An undeclared model with `history_id`, `history_date` and `history_type` is skipped,
+  whatever its name (#456).
 - **nplusone: actionable advice for cache-bypassing related-manager calls.**
   Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
   and reading the stored list. Other cache-bypassing calls suggest moving or

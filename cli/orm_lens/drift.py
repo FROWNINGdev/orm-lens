@@ -68,6 +68,9 @@ _POSITIONAL = OPERATION_ARGS
 # them is not drift.
 _IMPLICIT_FIELDS = frozenset({"id"})
 
+#: On every model django-simple-history generates for ``HistoricalRecords()``.
+_HISTORY_FIELDS = frozenset({"history_id", "history_date", "history_type"})
+
 
 @dataclass
 class ModelDrift:
@@ -524,6 +527,8 @@ def detect_drift(
         for model, migrated_fields in migrated.items():
             declared_fields = declared_app.get(model)
             if declared_fields is None:
+                if migrated_fields >= _HISTORY_FIELDS:
+                    continue  # generated at runtime, so never in models.py
                 report.drifted.append(
                     ModelDrift(app=app_label, model=model, only_in_migrations=True)
                 )
