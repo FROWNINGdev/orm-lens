@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batching the per-row operation. Related-manager querysets passed directly to
   Django's `Subquery` or `Exists` are no longer flagged. Refs #443.
 
+- `drift` now recognizes fields inherited by custom `AbstractAPIKey` models. Fixes #460.
+
 ## [py-1.18.7] - 2026-11-30
 
 > N+1s on inherited relations, and the child rows a delete takes along.

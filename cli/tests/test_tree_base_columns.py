@@ -1,4 +1,4 @@
-"""Tests for third-party base columns (treebeard, tree-queries and django-softdelete)."""
+"""Tests for columns inherited from third-party Django model bases."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from orm_lens.drift import detect_drift
+from orm_lens.models import ParsedModel
 from orm_lens.parser import scan_workspace
 
 HEADER = "from django.db import migrations, models\n\n\n"
@@ -127,6 +128,81 @@ class TreeBaseColumnsTest(unittest.TestCase):
             sorted(f.name for f in note.all_fields()),
             ["deleted_at", "restored_at", "text", "transaction_id"],
         )
+
+    def _assert_abstract_api_key_fields(self, model: ParsedModel) -> None:
+        self.assertCountEqual(
+            [(field.name, field.type) for field in model.inherited_fields],
+            [
+                ("id", "CharField"),
+                ("prefix", "CharField"),
+                ("hashed_key", "CharField"),
+                ("created", "DateTimeField"),
+                ("name", "CharField"),
+                ("revoked", "BooleanField"),
+                ("expiry_date", "DateTimeField"),
+            ],
+        )
+        for field in model.inherited_fields:
+            self.assertEqual(field.inherited_from, "AbstractAPIKey")
+
+    def test_abstract_api_key_contributes_fields_without_drift(self) -> None:
+        files = {
+            "shop/models.py": (
+                "from django.db import models\n"
+                "from rest_framework_api_key.models import AbstractAPIKey\n\n\n"
+                "class TeamKey(AbstractAPIKey):\n"
+                "    team = models.TextField()\n"
+            ),
+            "shop/migrations/0001_initial.py": _migration(
+                '        migrations.CreateModel(name="TeamKey", fields=[\n'
+                '            ("id", models.CharField(max_length=150, primary_key=True)),\n'
+                '            ("prefix", models.CharField(max_length=8, unique=True)),\n'
+                '            ("hashed_key", models.CharField(max_length=150)),\n'
+                '            ("created", models.DateTimeField(auto_now_add=True)),\n'
+                '            ("name", models.CharField(max_length=50)),\n'
+                '            ("revoked", models.BooleanField(default=False)),\n'
+                '            ("expiry_date", models.DateTimeField(null=True)),\n'
+                '            ("team", models.TextField()),\n'
+                "        ]),\n"
+            ),
+        }
+        self.assertEqual(self._run_drift(files), [])
+        index = scan_workspace(str(self.root))
+        team_key = next(m for app in index.apps for m in app.models if m.name == "TeamKey")
+        self.assertEqual([field.name for field in team_key.fields], ["team"])
+        self._assert_abstract_api_key_fields(team_key)
+
+    def test_abstract_api_key_import_alias(self) -> None:
+        _write_files(
+            self.root,
+            {
+                "shop/models.py": (
+                    "from django.db import models\n"
+                    "from rest_framework_api_key.models import AbstractAPIKey as BaseKey\n\n"
+                    "class TeamKey(BaseKey):\n"
+                    "    team = models.TextField()\n"
+                ),
+            },
+        )
+        index = scan_workspace(str(self.root))
+        team_key = next(m for app in index.apps for m in app.models if m.name == "TeamKey")
+        self._assert_abstract_api_key_fields(team_key)
+
+    def test_abstract_api_key_from_other_package(self) -> None:
+        _write_files(
+            self.root,
+            {
+                "shop/models.py": (
+                    "from django.db import models\n"
+                    "from other_package.models import AbstractAPIKey\n\n"
+                    "class TeamKey(AbstractAPIKey, models.Model):\n"
+                    "    team = models.TextField()\n"
+                ),
+            },
+        )
+        index = scan_workspace(str(self.root))
+        team_key = next(m for app in index.apps for m in app.models if m.name == "TeamKey")
+        self.assertEqual([field.name for field in team_key.all_fields()], ["team"])
 
     def test_local_tree_node_does_not_get_parent_field(self) -> None:
         _write_files(
