@@ -697,12 +697,13 @@ def _looks_like_model(
     ``class TimeStampMixin(models.Model)`` is still seeded through its
     ``models.Model`` base.
     """
-    # An excluded base wins regardless of order. A serializer helper can list
-    # a Mixin first, which used to return True before this check ran.
-    if any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes):
-        return False
+    # An excluded name only beats the Mixin / Abstract* guesses; it must not
+    # beat a real model base such as ``models.Model``.
+    excluded = any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes)
     for b in base_classes:
         tail = b.split(".")[-1]
+        if NON_MODEL_TAIL.match(tail):
+            return False
         if re.search(r"models\.Model$", b):
             return True
         if re.match(
@@ -720,11 +721,11 @@ def _looks_like_model(
             # subclasses into models (#249 follow-up).
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            return not excluded
         if re.search(r"Mixin$", tail):
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            return not excluded
     return False
 
 
@@ -1953,10 +1954,6 @@ def _resolve_and_filter(
         changed = False
         for m in all_defs:
             if m.name in is_model_name:
-                continue
-            # The seed check rejects excluded bases; propagation must do the
-            # same, or a Mixin base can add a serializer back through here.
-            if any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in m.base_classes):
                 continue
             for target in resolved_bases[id(m)]:
                 if target in is_model_name:

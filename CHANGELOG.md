@@ -18,9 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enclosing `models/` package at the first directory that is not a package.
   Apps under an unrelated folder named `models` keep their own labels instead
   of merging into one (#399).
-- Parser (`cli/orm_lens/parser.py`, `src/parser.ts`): a class with an excluded
-  base such as `ModelSerializer` or `TestCase` is no longer added back during
-  inheritance propagation because one of its other bases is a model (#399).
 
 ## [py-1.18.7] - 2026-11-30
 

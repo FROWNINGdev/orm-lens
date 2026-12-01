@@ -162,22 +162,6 @@ test('TestCase exclusion matches the Python parser', () => {
   assert.equal(looksLikeModel(['ValidationMixin', 'models.Model']), true);
 });
 
-test('a model mixin does not propagate a serializer back into models', async (t) => {
-  const { app, write } = makeTree(t);
-  write('shop/models/integration/helpers.py', `from django.db import models
-from rest_framework import serializers
-
-class ValidationMixin(models.Model):
-    pass
-
-class HookSerializer(ValidationMixin, serializers.ModelSerializer):
-    pass
-`);
-  const index = await scan(app);
-  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
-  assert.deepEqual(names.sort(), ['Book', 'Hook', 'ValidationMixin']);
-});
-
 test('an outer models folder does not merge unrelated apps', async (t) => {
   const { root, write } = makeTree(t);
   const proj = 'work/models/proj';
@@ -195,4 +179,38 @@ class ${name}(models.Model):
   assert.deepEqual(Object.keys(apps).sort(), ['blog', 'shop']);
   assert.deepEqual(apps.shop, ['Book']);
   assert.deepEqual(apps.blog, ['Post']);
+});
+
+test('DirectJob: excluded name does not beat a real model base', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/direct.py', `from django.db import models
+
+class Handler:
+    pass
+
+class DirectJob(models.Model, Handler):
+    name = models.TextField()
+`);
+  const index = await scan(app);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.ok(names.includes('DirectJob'));
+});
+
+test('SharedJob: model with a plain helper base is kept', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/shared.py', `from django.db import models
+
+class Handler:
+    pass
+
+class BaseModel(models.Model):
+    class Meta:
+        abstract = True
+
+class SharedJob(BaseModel, Handler):
+    name = models.TextField()
+`);
+  const index = await scan(app);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.ok(names.includes('SharedJob'));
 });

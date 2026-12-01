@@ -86,21 +86,19 @@ const NON_MODEL_TAIL =
   /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
-  // An excluded base wins regardless of order: a serializer helper can list
-  // a Mixin first, which used to return true before the exclusion was seen.
-  for (const b of baseClasses) {
-    if (NON_MODEL_TAIL.test(b.split('.').pop() ?? '')) return false;
-  }
+  // An excluded name only beats the Mixin / Abstract* guesses; it must not
+  // beat a real model base such as models.Model.
+  const excluded = baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''));
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
+    if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
       return true;
     }
+    if (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail)) return !excluded;
   }
   return false;
 }
@@ -763,9 +761,6 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     changed = false;
     for (const m of allDefs) {
       if (isModelName.has(m.name)) continue;
-      // The seed check rejects excluded bases; propagation must do the same,
-      // or a Mixin base can add a serializer back through this loop.
-      if (m.baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''))) continue;
       for (const b of m.baseClasses) {
         if (isModelName.has(b.split('.').pop() ?? '')) {
           isModelName.add(m.name);
