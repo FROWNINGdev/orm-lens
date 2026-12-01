@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
+  the matching MCP tools now read `.prisma` files, including schemas split
+  over several files, without Node, the Prisma CLI or a database. Foreign
+  keys show what happens on delete, using Prisma's default when `onDelete`
+  isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
+  and the JSON for Django and SQLAlchemy models is unchanged. See
+  [Prisma schemas](docs/rules/prisma.md).
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
