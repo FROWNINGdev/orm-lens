@@ -439,7 +439,7 @@ orm-lens stats-sql                    # read-only SQL for --stats
 
 > **Alembic (preview):** `migration-risk` also checks Alembic revisions — NOT NULL without `server_default`, indexes without `CONCURRENTLY`, multiple heads and [nine more rules](docs/rules/alembic.md) — so SQLAlchemy projects without Django (FastAPI, Flask) get the same static migration review.
 
-> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from the tool's own files. Checked on 2289 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
+> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from the tool's own files. Checked on 2539 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
 
 > **Django 6.1:** `on_delete=models.DB_CASCADE` deletes child rows in the database, so their `post_delete` handlers never run. Since **py-1.13.8**, `cascade` names the handlers each `DB_CASCADE` relation skips — [why that matters and what to do](docs/articles/django-6-1-db-cascade-signals.md).
 

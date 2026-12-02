@@ -24,7 +24,7 @@ Prisma records the database in `migration_lock.toml` and Drizzle in its journal.
 
 ## Populated tables
 
-Checked against 2289 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
+Checked against 2539 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
 
 - The first migration of a history runs on an empty database.
 - A table created earlier in the same migration is empty, and so is a table that takes its name (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`).

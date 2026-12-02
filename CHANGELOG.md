@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default on a populated table is critical, locking indexes, constraints,
   type changes, drops and renames are warnings. The dialect comes from
   `migration_lock.toml`, the Drizzle journal or the directory name, and
-  MySQL and SQLite skip the rules that do not apply to them. Checked on 2289
+  MySQL and SQLite skip the rules that do not apply to them. Checked on 2539
   migrations of Cal.com, Documenso, Umami, Langfuse, Trigger.dev, lobe-chat
   and openstatus; Django and Alembic findings on the 29 regression projects
   are unchanged. See `docs/rules/sql-migrations.md`.
