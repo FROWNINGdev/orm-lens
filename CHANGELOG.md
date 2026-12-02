@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **parser: keep models with same-named test fixtures.** Model recognition now
+  tracks class definitions rather than class names, so a test class cannot
+  accidentally make an unrelated production class appear to be a model.
+  Abstract model chains ending in unresolved external bases remain supported.
+  Fixes #379.
+
+
 ### Added
 
 - **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and

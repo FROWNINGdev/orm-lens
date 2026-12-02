@@ -46,6 +46,40 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             self.assertEqual(len(books), 1)
             self.assertEqual([f.name for f in books[0].fields], ["title"])
 
+    def test_real_model_with_unresolved_abstract_base_is_not_lost_to_test_name(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root / "config" / "__init__.py", "")
+            _write(
+                root / "config" / "abstract.py",
+                "class ConfigMixin:\n"
+                "    pass\n\n"
+                "class AbstractConfig(ConfigMixin, ExternalAbstractBase):\n"
+                "    class Meta:\n"
+                "        abstract = True\n",
+            )
+            _write(
+                root / "config" / "models.py",
+                "from django.db import models\n"
+                "from .abstract import AbstractConfig\n\n"
+                "class Config(AbstractConfig):\n"
+                "    name = models.CharField(max_length=100)\n",
+            )
+            _write(root / "config" / "tests" / "__init__.py", "")
+            _write(
+                root / "config" / "tests" / "models" / "test_config.py",
+                "from django.db import models\n\n"
+                "class Config(models.Model):\n"
+                "    test_only = models.BooleanField()\n",
+            )
+
+            index = scan_workspace(str(root))
+            configs = [m for app in index.apps for m in app.models if m.name == "Config"]
+
+            self.assertEqual(len(configs), 1)
+            self.assertEqual(configs[0].file_path, str(root / "config" / "models.py"))
+            self.assertEqual([f.name for f in configs[0].fields], ["name"])
+
     def test_api_testcase_named_like_model_is_not_a_model(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

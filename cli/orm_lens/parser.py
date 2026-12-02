@@ -1972,6 +1972,58 @@ def _attach_inherited_index_options(
                     model.inherited_index_options.setdefault(option, ancestor.meta[option])
 
 
+def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
+    """Whether a scanned model source lives under a conventional test directory."""
+    path = Path(model.file_path)
+    if resolver is not None:
+        try:
+            path = path.resolve().relative_to(resolver.root)
+        except ValueError:
+            pass
+    file_name = path.name.lower()
+    return (
+        file_name.startswith("test_")
+        or file_name.endswith("_test.py")
+        or any(
+            part.lower() in {"test", "tests", "testing"}
+            or part.lower().startswith("test_")
+            for part in path.parts[:-1]
+        )
+    )
+
+
+def _has_unresolved_external_abstract_ancestry(
+    model: ParsedModel,
+    resolver: _WorkspaceResolver,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+    abstract_ancestor: bool = False,
+) -> bool:
+    """Recognize models whose abstract base chain ends outside the workspace."""
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    if key in seen:
+        return False
+    seen = seen | {key}
+    abstract_ancestor = (
+        abstract_ancestor or _is_abstract(model) or model.name.startswith("Abstract")
+    )
+    for base in model.base_classes:
+        if base == "object":
+            continue
+        known, parent = resolver.lookup(path, base)
+        if parent is not None:
+            if _has_unresolved_external_abstract_ancestry(
+                parent, resolver, seen, abstract_ancestor
+            ):
+                return True
+            continue
+        if known:
+            continue
+        if abstract_ancestor or base.split(".")[-1].startswith("Abstract"):
+            return True
+    return False
+
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -2018,9 +2070,13 @@ def _resolve_and_filter(
                 and (target_def is None or target_def.name in known_def_names)
             )
 
-    is_model_name = {
-        m.name
-        for m in all_defs
+    # Exclude test fixtures before resolving inheritance. A fixture with the
+    # same name as a production model must not seed or inherit model identity.
+    candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
+
+    is_model_ids = {
+        id(m)
+        for m in candidates
         if _looks_like_model(
             m.base_classes,
             functools.partial(is_workspace_defined, m),
@@ -2028,33 +2084,52 @@ def _resolve_and_filter(
             if resolver is not None
             else None,
         )
+        or (
+            resolver is not None
+            and (
+                Path(m.file_path).name in MODEL_SOURCE_FILES
+                or Path(m.file_path).parent.name == "models"
+            )
+            and _has_unresolved_external_abstract_ancestry(m, resolver)
+        )
     }
-    resolved_bases = {
-        id(m): [_resolved_base_name(m, b, resolver) for b in m.base_classes]
-        for m in all_defs
-    }
+
+    by_name: dict[str, list[ParsedModel]] = {}
+    for definition in candidates:
+        by_name.setdefault(definition.name, []).append(definition)
+
+    def resolved_parents(model: ParsedModel) -> list[ParsedModel]:
+        parents = []
+        for base in model.base_classes:
+            parent = (
+                resolver.resolve(Path(model.file_path), base)
+                if resolver is not None
+                else _pick_base(by_name.get(base.split(".")[-1], []), model)
+            )
+            if parent is not None:
+                parents.append(parent)
+        return parents
+
     changed = True
     while changed:
         changed = False
-        for m in all_defs:
-            if m.name in is_model_name:
+        for model in candidates:
+            if id(model) in is_model_ids:
                 continue
-            for target in resolved_bases[id(m)]:
-                if target in is_model_name:
-                    is_model_name.add(m.name)
-                    changed = True
-                    break
+            if any(id(parent) in is_model_ids for parent in resolved_parents(model)):
+                is_model_ids.add(id(model))
+                changed = True
 
     result: list[ParsedModel] = []
-    for m in all_defs:
-        if m.name not in is_model_name:
+    for model in all_defs:
+        if id(model) not in is_model_ids:
             continue
-        abstract_val = m.meta.get("abstract", "").strip()
+        abstract_val = model.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
             continue
-        result.append(m)
-    return result
+        result.append(model)
 
+    return result
 
 _FROM_IMPORT_RE = re.compile(
     r"^[ \t]*from[ \t]+(\.+[\w.]*|[\w.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n]*))",

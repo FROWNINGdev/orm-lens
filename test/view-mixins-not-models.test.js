@@ -50,3 +50,25 @@ class Order(AuditContextMixin):
 `;
   assert.deepEqual(modelNames(source), ['Order']);
 });
+
+test('a same-named test model does not replace a production model with an external abstract base', () => {
+  const production = collectDefs('shop/models.py', `
+from django.db import models
+
+class AbstractConfig(ExternalAbstractBase):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  const fixture = collectDefs('shop/tests/test_config.py', `
+from django.db import models
+
+class Config(models.Model):
+    test_only = models.BooleanField()
+`);
+  const models = resolveAndFilter([...production, ...fixture]);
+  assert.deepEqual(models.map((m) => m.name), ['Config']);
+  assert.deepEqual(models[0].fields.map((f) => f.name), ['name']);
+});

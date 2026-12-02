@@ -812,26 +812,94 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
  */
 export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   attachInheritedFields(allDefs);
-  const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses)).map((m) => m.name)
-  );
+
+  const isTestModule = (model: ParsedModel): boolean => {
+    const parts = model.filePath.replace(/\\/g, '/').toLowerCase().split('/');
+    const file = parts[parts.length - 1] ?? '';
+    return (
+      parts.slice(0, -1).some((part) =>
+        part === 'test' || part === 'tests' || part === 'testing'
+      ) ||
+      /^test_.*\.py$/.test(file) ||
+      /_test\.py$/.test(file)
+    );
+  };
+
+  const candidates = allDefs.filter((m) => !isTestModule(m));
+  const byName = new Map<string, ParsedModel[]>();
+  for (const model of candidates) {
+    const matches = byName.get(model.name) ?? [];
+    matches.push(model);
+    byName.set(model.name, matches);
+  }
+
+  const resolveParent = (model: ParsedModel, base: string): ParsedModel | undefined => {
+    const tail = base.split('.').pop() ?? '';
+    const matches = byName.get(tail) ?? [];
+    // The parser has no import graph in this layer. Prefer a definition in the
+    // same Django app; only use a global match when it is unambiguous.
+    const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
+    return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const hasUnresolvedAbstractAncestry = (
+    model: ParsedModel,
+    seen: Set<ParsedModel> = new Set(),
+    hasAbstractAncestor = false
+  ): boolean => {
+    if (seen.has(model)) return false;
+    seen.add(model);
+    const abstract =
+      hasAbstractAncestor ||
+      isAbstract(model) ||
+      model.name.startsWith('Abstract');
+    for (const base of model.baseClasses) {
+      const tail = base.split('.').pop() ?? '';
+      if (tail === 'object') continue;
+      const parent = resolveParent(model, base);
+      if (parent) {
+        if (hasUnresolvedAbstractAncestry(parent, seen, abstract)) return true;
+      } else if (abstract || tail.startsWith('Abstract')) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isModel = new Set<ParsedModel>();
+  for (const model of candidates) {
+    const normalizedPath = model.filePath.replace(/\\/g, '/');
+    const pathParts = normalizedPath.split('/');
+    const fileName = pathParts[pathParts.length - 1] ?? '';
+    const modelSource =
+      fileName === 'models.py' ||
+      fileName === 'abstract_models.py' ||
+      (pathParts[pathParts.length - 2] === 'models' && fileName.endsWith('.py'));
+    if (
+      looksLikeModel(model.baseClasses) ||
+      (modelSource && hasUnresolvedAbstractAncestry(model))
+    ) {
+      isModel.add(model);
+    }
+  }
+
   let changed = true;
   while (changed) {
     changed = false;
-    for (const m of allDefs) {
-      if (isModelName.has(m.name)) continue;
-      for (const b of m.baseClasses) {
-        if (isModelName.has(b.split('.').pop() ?? '')) {
-          isModelName.add(m.name);
-          changed = true;
-          break;
-        }
+    for (const model of candidates) {
+      if (isModel.has(model)) continue;
+      if (model.baseClasses.some((base) => {
+        const parent = resolveParent(model, base);
+        return parent !== undefined && isModel.has(parent);
+      })) {
+        isModel.add(model);
+        changed = true;
       }
     }
   }
-  return allDefs.filter((m) => isModelName.has(m.name) && !isAbstract(m));
-}
 
+  return allDefs.filter((m) => isModel.has(m) && !isAbstract(m));
+}
 /**
  * Parse a single models.py-style file. Returns 0..N Django model classes.
  *
