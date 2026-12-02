@@ -602,6 +602,34 @@ def test_django_never_points_at_a_prisma_model(tmp_path: Path) -> None:
     assert out == {"outbound": [], "inbound": [], "relationships": []}
 
 
+def test_prisma_app_name_does_not_hide_a_django_label_alias(tmp_path: Path) -> None:
+    # wagtail's images/ app has the label wagtailimages; a Prisma schema in a
+    # directory of that name must not make the label look like a real app.
+    _write(
+        tmp_path,
+        {
+            "images/models.py": (
+                "from django.db import models\n\n"
+                "class Image(models.Model):\n"
+                "    title = models.CharField(max_length=10)\n"
+            ),
+            "pages/models.py": (
+                "from django.db import models\n\n"
+                "class Page(models.Model):\n"
+                "    image = models.ForeignKey('wagtailimages.Image', models.CASCADE)\n"
+            ),
+            "wagtailimages/prisma/schema.prisma": DATASOURCE + "model Foo {\n id Int @id\n}\n",
+        },
+    )
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    assert sorted(app.name for app in index.apps) == ["images", "pages", "wagtailimages"]
+    clear_cache()
+    out = json.loads(TOOLS["find_relations"]["handler"](
+        {"workspace_root": str(tmp_path), "model": "images.Image"}
+    ))
+    assert [(r["from"], r["field"]) for r in out["inbound"]] == [("pages.Page", "image")]
+
+
 def test_django_analyses_do_not_see_prisma(tmp_path: Path) -> None:
     _write(tmp_path, {"schema.prisma": BLOG})
     assert scan_workspace(str(tmp_path)).apps == []

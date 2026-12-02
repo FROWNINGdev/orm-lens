@@ -400,8 +400,16 @@ def workspace_app_names(index: WorkspaceIndex) -> set[str]:
     ``wagtailimages``). Comparing the label against these names says whether
     it names a workspace app at all, which is what
     :func:`relation_points_at` needs to decide whether the label can filter.
+
+    Prisma schemas are left out: a Python relation never names one, so a
+    schema in a directory called ``wagtailimages`` must not make that label
+    look like an app of its own.
     """
-    return {app.name for app in index.apps}
+    return {
+        app.name
+        for app in index.apps
+        if not app.models or any(getattr(m, "orm", "django") != "prisma" for m in app.models)
+    }
 
 
 def relation_points_at(
