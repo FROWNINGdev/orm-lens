@@ -42,7 +42,7 @@ from .ci_formats import (
 from .diff import diff_schemas, format_diff
 from .drift import LEGEND_LINES as DRIFT_LEGEND_LINES
 from .drift import detect_drift, format_drift
-from .er_formats import ER_BUILDERS
+from .er_formats import ER_BUILDERS, relation_targets
 from .er_formats import _columns as _er_columns
 from .er_formats import _is_column as _er_is_column
 from .formatters import format_hover, format_index, format_model
@@ -99,7 +99,9 @@ def _resolve_excludes(cli_excludes: Sequence[str] | None) -> Sequence[str]:
 
 
 def _load_index(
-    args: argparse.Namespace, include_sqlalchemy: bool = False
+    args: argparse.Namespace,
+    include_sqlalchemy: bool = False,
+    include_other_orms: bool = False,
 ) -> WorkspaceIndex:
     """Validate ``--path`` exists before scanning. Silent-empty result on a
     typo'd path is a common confusion — surface it as an error.
@@ -110,9 +112,9 @@ def _load_index(
     stderr in that case, unless ``--quiet`` was passed. Exit code is
     untouched — an empty result is valid, not an error.
 
-    ``include_sqlalchemy`` is for the commands that work on any ORM's models
-    (scan, describe, hover, list, er, nplusone); the Django analyses leave it
-    off.
+    ``include_other_orms`` is for the commands that work on any ORM's models
+    (scan, describe, hover, list, er), ``include_sqlalchemy`` for nplusone.
+    The Django analyses leave both off.
     """
     import os
     if not os.path.isdir(args.path):
@@ -126,7 +128,12 @@ def _load_index(
     verbose = getattr(args, "verbose", False)
 
     start = time.perf_counter() if verbose else 0.0
-    index = scan_workspace(args.path, excludes, include_sqlalchemy=include_sqlalchemy)
+    index = scan_workspace(
+        args.path,
+        excludes,
+        include_sqlalchemy=include_sqlalchemy,
+        include_other_orms=include_other_orms,
+    )
     if verbose:
         elapsed_ms = (time.perf_counter() - start) * 1000
         # Read the count that scan_workspace already computed rather than
@@ -145,11 +152,17 @@ def _load_index(
                 "      --exclude to whitelist non-standard layouts.",
                 file=sys.stderr,
             )
-            if include_sqlalchemy:
+            if include_sqlalchemy or include_other_orms:
                 print(
                     "      SQLAlchemy models are read from any .py file that maps a\n"
                     "      class (DeclarativeBase, declarative_base(), db.Model or\n"
                     "      SQLModel with table=True); none were found either.",
+                    file=sys.stderr,
+                )
+            if include_other_orms:
+                print(
+                    "      Prisma models are read from .prisma files; none were\n"
+                    "      found either.",
                     file=sys.stderr,
                 )
     return index
@@ -162,13 +175,13 @@ def _find_model(index: WorkspaceIndex, ref: str) -> ParsedModel | None:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     print(format_index(idx, args.format))
     return 0
 
 
 def _cmd_describe(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     model = _find_model(idx, args.model)
     if model is None:
         print(f"error: model {args.model!r} not found", file=sys.stderr)
@@ -178,7 +191,7 @@ def _cmd_describe(args: argparse.Namespace) -> int:
 
 
 def _cmd_hover(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     model = _find_model(idx, args.model)
     if model is None:
         print(f"error: model {args.model!r} not found", file=sys.stderr)
@@ -188,7 +201,7 @@ def _cmd_hover(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     fmt = args.format.lower()
     if fmt == "json":
         payload = [{"app": app.name, "model": m.name} for app in idx.apps for m in app.models]
@@ -203,7 +216,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_er(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     diagram = (
         _build_mermaid(idx)
         if args.format == "mermaid"
@@ -698,6 +711,7 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
     for app in index.apps:
         for m in app.models:
             apps_by_name.setdefault(m.name, []).append(app.name)
+    targets = relation_targets(index)
     user_model = find_user_model(index)
     user_model_name = user_model.name if user_model else None
 
@@ -716,9 +730,9 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
         for model in app.models:
             lines.append(f"  {entity(app.name, model.name)} {{")
             for f in _er_columns(model):
-                # A SQLAlchemy foreign key is a typed column of the table
+                # Outside Django a foreign key is a typed column of the table
                 # (often part of its primary key); only Django relation
-                # fields and relationship() attributes are edges alone.
+                # fields and ``relationship`` rows are edges alone.
                 if not _er_is_column(model, f):
                     continue
                 type_safe = "".join(ch for ch in f.type if ch.isalnum())
@@ -738,12 +752,11 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
                     target = entity(app.name, model.name)
                 else:
                     tail = resolve_related_tail(f.related_model, user_model_name)
-                    if tail is None or tail not in apps_by_name:
+                    target_apps = targets.get((model.orm == "prisma", tail or ""))
+                    if tail is None or not target_apps:
                         continue
                     target = entity(
-                        related_model_app(
-                            f.related_model, tail, app.name, apps_by_name[tail]
-                        ),
+                        related_model_app(f.related_model, tail, app.name, target_apps),
                         tail,
                     )
                 if f.relation_kind == "ManyToManyField":
@@ -783,7 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     p.set_defaults(func=_cmd_hello)
 
-    scan = sub.add_parser("scan", help="Scan a workspace for Django and SQLAlchemy models")
+    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy and Prisma models")
     _add_scan_flags(scan)
     scan.add_argument(
         "--format", "-f", choices=("json", "markdown", "table"), default="json"

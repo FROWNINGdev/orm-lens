@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
+  the matching MCP tools now read `.prisma` files, including schemas split
+  over several files, without Node, the Prisma CLI or a database. Foreign
+  keys show what happens on delete, using Prisma's default when `onDelete`
+  isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
+  and the JSON for Django and SQLAlchemy models is unchanged. See
+  [Prisma schemas](docs/rules/prisma.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

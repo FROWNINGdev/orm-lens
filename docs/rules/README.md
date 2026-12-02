@@ -64,3 +64,4 @@ These run from the Python CLI, not the editor. Both exit non-zero on findings (s
 - **[SQL migration rules](sql-migrations.md)** (preview) — the same review for migrations kept as plain SQL: Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate.
 - **[Static N+1 detector](nplusone.md)** — flags FK / O2O / M2M / reverse-manager access inside for-loops when the source queryset has no matching `select_related` / `prefetch_related`. Run with `orm-lens nplusone`.
 - **[SQLAlchemy models](sqlalchemy.md)** (preview) — `scan`, `er` and `nplusone` also read SQLAlchemy 2.0 / 1.x, Flask-SQLAlchemy and SQLModel models; `nplusone` flags lazy `relationship()` reads in loops without `selectinload` / `joinedload`.
+- **[Prisma schemas](prisma.md)** (preview) — `scan`, `list`, `describe`, `hover` and `er` also read `.prisma` files.
