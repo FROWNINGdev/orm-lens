@@ -28,6 +28,9 @@ writes, both the 0.x `meta/` layout and 1.x migration folders — see
 Rails (preview): the same commands read `db/schema.rb`, with no Ruby — see
 [Rails schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/rails.md).
 
+EF Core (preview): the same commands read `*ModelSnapshot.cs`, with no .NET —
+see [EF Core schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/efcore.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).

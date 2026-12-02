@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .drizzle_parser import has_drizzle_snapshot
+from .efcore_snapshot_parser import has_efcore_snapshot
 from .models import WorkspaceIndex
 from .parser import DEFAULT_EXCLUDES, scan_workspace
 from .prisma_parser import has_prisma_schema
@@ -340,6 +341,7 @@ def harden_path(raw: str) -> Path | WorkspaceError:
         or has_sql_migrations(resolved)
         or has_drizzle_snapshot(resolved)
         or has_rails_schema(resolved)
+        or has_efcore_snapshot(resolved)
     ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
@@ -347,14 +349,16 @@ def harden_path(raw: str) -> Path | WorkspaceError:
                 f"No Django project markers (manage.py, django dep in "
                 f"pyproject.toml, or models.py), SQLAlchemy markers "
                 f"(alembic.ini, sqlalchemy/sqlmodel dep), Prisma schema "
-                f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb) or SQL "
-                f"migrations (Prisma, Drizzle, Flyway, ...) found under {resolved}."
+                f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb), EF Core "
+                f"model snapshot (*ModelSnapshot.cs) or SQL migrations (Prisma, "
+                f"Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
                 "containing manage.py, alembic.ini, pyproject.toml, prisma/, "
-                "drizzle/, db/schema.rb or the migrations. Prisma, Drizzle and Rails "
-                "schemas and SQL migrations are looked for at most four directories down."
+                "drizzle/, db/schema.rb, Migrations/ or the migrations. Prisma, "
+                "Drizzle and Rails schemas and SQL migrations are looked for at most "
+                "four directories down, EF Core snapshots at most five."
             ),
             path=str(resolved),
         )

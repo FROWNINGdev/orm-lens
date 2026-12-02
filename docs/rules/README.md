@@ -67,3 +67,4 @@ These run from the Python CLI, not the editor. Both exit non-zero on findings (s
 - **[Prisma schemas](prisma.md)** (preview) — `scan`, `list`, `describe`, `hover` and `er` also read `.prisma` files.
 - **[Drizzle schemas](drizzle.md)** (preview) — the same commands read the snapshots `drizzle-kit generate` writes.
 - **[Rails schemas](rails.md)** (preview) — the same commands read `db/schema.rb`.
+- **[EF Core schemas](efcore.md)** (preview) — the same commands read `*ModelSnapshot.cs`.

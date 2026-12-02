@@ -408,16 +408,16 @@ Tuned against Superset, Airflow, Prefect, Polar, Dispatch, Mealie, CTFd, Redash 
 
 <br/>
 
-## 🧪 Prisma, Drizzle and Rails schemas (preview)
+## 🧪 Prisma, Drizzle, Rails and EF Core schemas (preview)
 
-The CLI and the MCP server also read Prisma schemas, including ones split over several files, the snapshots `drizzle-kit generate` writes, and Rails `db/schema.rb`. They don't need Node, Ruby, the Prisma CLI, drizzle-kit or a database.
+The CLI and the MCP server also read Prisma schemas, including ones split over several files, the snapshots `drizzle-kit generate` writes, Rails `db/schema.rb` and EF Core `*ModelSnapshot.cs`. They don't need Node, Ruby, .NET, the Prisma CLI, drizzle-kit or a database.
 
 ```bash
-uvx orm-lens scan -f table     # every model in your .prisma files, Drizzle snapshots and db/schema.rb
+uvx orm-lens scan -f table     # every model in your schema files and snapshots
 uvx orm-lens er -f mermaid     # ER diagram, with what each relation does on delete
 ```
 
-Checked on Cal.com, Documenso, Formbricks, Dub, Langfuse, Umami, Hoppscotch and Trigger.dev: all 547 models and 862 foreign keys were found. Drizzle was checked on 13 projects, among them lobe-chat, openstatus, karakeep, Cap and midday: all 663 tables and 1385 foreign keys. Rails was checked on Mastodon, Forem, Chatwoot, Maybe, Lobsters and four more: all 777 tables and 671 foreign keys. Details: [Prisma schemas](docs/rules/prisma.md) · [Drizzle schemas](docs/rules/drizzle.md) · [Rails schemas](docs/rules/rails.md).
+Checked on Cal.com, Documenso, Formbricks, Dub, Langfuse, Umami, Hoppscotch and Trigger.dev: all 547 models and 862 foreign keys were found. Drizzle was checked on 13 projects, among them lobe-chat, openstatus, karakeep, Cap and midday: all 663 tables and 1385 foreign keys. Rails was checked on Mastodon, Forem, Chatwoot, Maybe, Lobsters and four more: all 777 tables and 671 foreign keys. EF Core was checked on Jellyfin, Kavita, BTCPay Server, eShop, Bitwarden, SimplCommerce and EventHub: all 491 tables and 621 foreign keys. Details: [Prisma](docs/rules/prisma.md) · [Drizzle](docs/rules/drizzle.md) · [Rails](docs/rules/rails.md) · [EF Core](docs/rules/efcore.md).
 
 <br/>
 

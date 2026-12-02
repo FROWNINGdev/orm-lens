@@ -33,6 +33,7 @@ from pathlib import Path
 
 from ._paths import BROAD_SKIP_DIRS, _app_dir_for, _package_dir
 from .drizzle_parser import scan_drizzle_models
+from .efcore_snapshot_parser import scan_efcore_models
 from .models import (
     ParsedApp,
     ParsedField,
@@ -2731,7 +2732,7 @@ def scan_workspace(
     ``include_other_orms`` adds the models of every other supported ORM:
     SQLAlchemy as above, Prisma schemas (``orm = "prisma"``), the tables of
     drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
-    files (``orm = "rails"``).
+    files (``orm = "rails"``) and of EF Core model snapshots (``orm = "efcore"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2791,7 +2792,7 @@ def scan_workspace(
     if include_other_orms:
         # ``app.Model`` has to name one model, so a schema never shares its
         # app name with another schema or with a Python app.
-        for scan in (scan_prisma_models, scan_drizzle_models, scan_rails_models):
+        for scan in (scan_prisma_models, scan_drizzle_models, scan_rails_models, scan_efcore_models):
             schema_models, schema_files = scan(
                 root_path, exclude_globs, {a.name for a in apps.values()}
             )
