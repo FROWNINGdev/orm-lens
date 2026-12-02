@@ -367,6 +367,19 @@ def test_nested_flyway_folders_are_one_history(tmp_path: Path) -> None:
     assert (f.rule, f.migration) == (NN, "V2__required")
 
 
+def test_delete_with_where_does_not_empty_the_table(tmp_path: Path) -> None:
+    body = (
+        "CREATE TABLE audit (id int);\n"
+        "INSERT INTO audit VALUES (1);\n"
+        "DELETE FROM audit WHERE id = 2;\n"
+        "ALTER TABLE audit ADD COLUMN code text NOT NULL;\n"
+        'DELETE FROM "User" WHERE "id" = \'gone\';\n'
+        'ALTER TABLE "User" ADD COLUMN "org" TEXT NOT NULL;\n'
+    )
+    rules = _rules(_prisma(tmp_path, body))
+    assert [(f.model, f.severity) for f in rules[NN]] == [("audit", "critical"), ("User", "critical")]
+
+
 def test_rows_inserted_into_a_new_table_count(tmp_path: Path) -> None:
     body = (
         "CREATE TABLE audit (id int);\n"
@@ -417,3 +430,20 @@ def test_mcp_accepts_a_sql_only_workspace(tmp_path: Path) -> None:
     assert not has_sql_migrations(tmp_path / "supabase" / "migrations" / "..", max_depth=0)
     out = json.loads(TOOLS["migration_risk"]["handler"]({"workspace_root": str(tmp_path)}))
     assert [(f["app"], f["rule"]) for f in out["findings"]] == [("supabase", NN)]
+
+
+def test_mcp_accepts_goose_and_dbmate_outside_a_migrations_directory(tmp_path: Path) -> None:
+    from orm_lens.sql_migration_risk import has_sql_migrations
+
+    for tool, up in (("goose", "-- +goose Up"), ("dbmate", "-- migrate:up")):
+        root = tmp_path / tool
+        changes = root / "db" / "changes"
+        changes.mkdir(parents=True)
+        (changes / "001_init.sql").write_text(f"{up}\nCREATE TABLE a (id int);\n", encoding="utf-8")
+        (changes / "002_add.sql").write_text(f"{up}\nALTER TABLE a ADD COLUMN b int NOT NULL;\n", encoding="utf-8")
+        assert has_sql_migrations(root), tool
+        assert [(f.app, f.rule) for f in analyze_sql_migration_risks(str(root))] == [(tool, NN)]
+    plain = tmp_path / "plain" / "db"
+    plain.mkdir(parents=True)
+    (plain / "001_seed.sql").write_text("INSERT INTO a VALUES (1);\n", encoding="utf-8")
+    assert not has_sql_migrations(tmp_path / "plain")

@@ -15,8 +15,8 @@ PostgreSQL is assumed otherwise.
 
 Precision rules, as for Alembic: a table created earlier in the same
 migration is empty, the first migration of a history runs on an empty
-database, and a ``DELETE`` or ``TRUNCATE`` of the table earlier in the same
-migration may have emptied it (a warning, not a certain critical). Prisma's
+database, and a ``DELETE`` without ``WHERE`` or a ``TRUNCATE`` of the table
+earlier in the same migration may have emptied it (a warning, not a certain critical). Prisma's
 SQLite "redefine" (create ``new_t``, copy, drop ``t``, rename ``new_t`` to
 ``t``) is a rebuild, not a dropped table.
 """
@@ -272,10 +272,30 @@ def _iter_histories(root: Path) -> list[_History]:
     return _merge_flyway(histories)
 
 
+def _has_goose_or_dbmate_file(directory: Path, sql_files: list[str], limit: int = 20) -> bool:
+    """Whether a numbered ``.sql`` file in ``directory`` is a goose or dbmate
+    migration. Both tools number their files; at most ``limit`` of them are
+    opened, and only the start of each is read."""
+    for name in sorted(f for f in sql_files if _LEADING_NUMBER_RE.match(f))[:limit]:
+        path = directory / name
+        try:
+            # Reading a named pipe would block.
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8-sig", errors="replace") as handle:
+                head = handle.read(65536)
+        except OSError:
+            continue
+        if _GOOSE_UP_RE.search(head) or _DBMATE_UP_RE.search(head):
+            return True
+    return False
+
+
 def has_sql_migrations(root: Path, max_depth: int = 4) -> bool:
-    """Whether ``root`` looks like it keeps SQL migrations, from file names
-    alone and at most ``max_depth`` directories down, so the MCP server can
-    accept a Node, Go or Supabase project without walking a home directory."""
+    """Whether ``root`` looks like it keeps SQL migrations, at most
+    ``max_depth`` directories down, so the MCP server can accept a Node, Go
+    or Supabase project without walking a home directory. File names decide,
+    except for goose and dbmate, whose files are told by their markers."""
     root = Path(root)
     base = len(root.parts)
     for dirpath, dirnames, filenames in os.walk(root):
@@ -291,6 +311,7 @@ def has_sql_migrations(root: Path, max_depth: int = 4) -> bool:
         if sql and (
             name in ("migration", "migrations")
             or any(_FLYWAY_RE.match(f) or f.lower().endswith(".up.sql") for f in sql)
+            or _has_goose_or_dbmate_file(directory, sql)
         ):
             return True
     return False
@@ -570,7 +591,10 @@ def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
         return
     m = _DELETE_RE.match(sql)
     if m:
-        ops.append(_Op("empty", line, _table(m.group(1))))
+        # Only a DELETE without WHERE empties the table. One with a WHERE may
+        # leave rows behind, so the table keeps what it had.
+        if not re.search(r"\bWHERE\b", sql[m.end():], re.I):
+            ops.append(_Op("empty", line, _table(m.group(1))))
         return
     m = _INSERT_RE.match(sql) or _COPY_FROM_RE.match(sql)
     if m:
