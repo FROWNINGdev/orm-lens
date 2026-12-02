@@ -76,6 +76,8 @@ class _History:
     dialect: str
     online_index: bool
     migrations: list[_Migration] = field(default_factory=list)
+    #: The tool or a directory name gave the dialect; else the SQL did.
+    named: bool = False
 
 
 def _read(path: Path) -> str | None:
@@ -121,8 +123,8 @@ _DIALECT_HINTS = {
 def _dialect_from_sql(migrations: list[_Migration]) -> str:
     """The dialect the SQL itself shows, for a history no tool file or
     directory name places: the one with the most of its own constructs,
-    PostgreSQL when none shows."""
-    text = "\n".join(m.text for m in migrations)
+    PostgreSQL when none shows. Comments and the text of strings don't count."""
+    text = "\n".join(s.masked for m in migrations for s in _split(m.text))
     counts = {dialect: len(hint.findall(text)) for dialect, hint in _DIALECT_HINTS.items()}
     best = max(counts.values())
     if best == 0 or counts[POSTGRESQL] == best:
@@ -155,10 +157,9 @@ def _prisma_history(
         return None
     if not provider and directory.name != "migrations":
         return None
-    dialect = (
-        _DIALECTS.get(provider) or _dialect_from_path(directory, root) or _dialect_from_sql(migrations)
-    )
-    return _History("prisma", dialect, provider in _ONLINE_INDEX_PROVIDERS, migrations)
+    named = _DIALECTS.get(provider) or _dialect_from_path(directory, root)
+    dialect = named or _dialect_from_sql(migrations)
+    return _History("prisma", dialect, provider in _ONLINE_INDEX_PROVIDERS, migrations, named is not None)
 
 
 def _drizzle_history(meta_dir: Path, root: Path) -> _History | None:
@@ -183,8 +184,8 @@ def _drizzle_history(meta_dir: Path, root: Path) -> _History | None:
     if not migrations:
         return None
     raw_dialect = str(journal.get("dialect") or "").lower()
-    dialect = _DIALECTS.get(raw_dialect) or _dialect_from_path(folder, root) or _dialect_from_sql(migrations)
-    return _History("drizzle", dialect, False, migrations)
+    named = _DIALECTS.get(raw_dialect) or _dialect_from_path(folder, root)
+    return _History("drizzle", named or _dialect_from_sql(migrations), False, migrations, named is not None)
 
 
 def _section(text: str, up: re.Pattern[str], down: re.Pattern[str]) -> str:
@@ -218,13 +219,20 @@ def _merge_flyway(histories: list[_History]) -> list[_History]:
             continue
         directory = history.migrations[0].path.parent
         parent = next((h for d, h in roots if d in directory.parents), None)
+        # A folder named for another database is a history of its own.
+        if parent is not None and history.named and parent.named and history.dialect != parent.dialect:
+            parent = None
         if parent is not None:
             parent.migrations.extend(history.migrations)
+            if history.named and not parent.named:
+                parent.dialect, parent.named = history.dialect, True
         else:
             roots.append((directory, history))
             out.append(history)
     for _, history in roots:
         history.migrations.sort(key=lambda m: _flyway_key(m.path.name))
+        if not history.named:
+            history.dialect = _dialect_from_sql(history.migrations)
     return out
 
 
@@ -235,6 +243,7 @@ def _file_histories(directory: Path, filenames: list[str], root: Path) -> list[_
     for history in histories:
         if history.tool != "supabase":
             history.dialect = named or _dialect_from_sql(history.migrations)
+            history.named = named is not None
     return histories
 
 
@@ -526,7 +535,8 @@ def _split_top_level(clause: str) -> list[str]:
     return parts
 
 
-_AS_QUERY_RE = re.compile(r"\bAS\s*\(?\s*(?:SELECT|WITH|TABLE|VALUES)\b", re.I)
+_AS_QUERY_RE = re.compile(r"\bAS\s*\(?\s*(?:SELECT|WITH|TABLE|VALUES|EXECUTE)\b", re.I)
+_NO_DATA_RE = re.compile(r"\bWITH\s+NO\s+DATA\s*$", re.I)
 _SELECT_INTO_RE = re.compile(
     rf"^SELECT\b.*?\bINTO\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?(?:TABLE\s+)?"
     rf"(?!OUTFILE\b|DUMPFILE\b)({_NAME})\s+FROM\b",
@@ -627,8 +637,9 @@ def _collect(newlines: list[int], stmt: _Statement, ops: list[_Op], backslash_es
     if m:
         table = _table(m.group(2))
         ops.append(_Op("create_table", line, table, detail="if_not_exists" if m.group(1) else ""))
-        # CREATE TABLE ... AS SELECT copies rows into the new table.
-        if _AS_QUERY_RE.search(sql, m.end()):
+        # CREATE TABLE ... AS SELECT copies rows into the new table, unless
+        # WITH NO DATA asks for the structure only.
+        if _AS_QUERY_RE.search(sql, m.end()) and not _NO_DATA_RE.search(sql):
             ops.append(_Op("fill", line, table))
         return
     m = _SELECT_INTO_RE.match(sql)
@@ -918,8 +929,8 @@ def _analyze_migration(
                 history, migration, op, "RENAME TABLE", "sql_rename_table_breaks_running_code",
                 f"Renames '{t}' to '{op.new_name}'; code still running from the previous release "
                 f"keeps querying '{t}'.",
-                "Create the new table, backfill it, write to both tables, switch reads, "
-                "then drop the old one.",
+                "Create the new table, write to both tables, backfill it without overwriting "
+                "newer rows, switch reads, then drop the old one.",
                 old_name=t,
             ))
         elif op.kind == "add_unique":
@@ -929,8 +940,13 @@ def _analyze_migration(
                 history, migration, op, "ADD CONSTRAINT", "sql_add_unique_constraint_locks_and_may_fail",
                 f"Adds a {op.detail} constraint on '{t}': the index is built while writes are blocked, "
                 f"and existing duplicates make it fail.",
-                "Set NOT NULL on the key columns first if it is a primary key, then CREATE UNIQUE "
-                "INDEX CONCURRENTLY and ADD CONSTRAINT ... USING INDEX.",
+                (
+                    "USING INDEX does not work for an exclusion constraint: its index is built under "
+                    "the lock, so add it while the table is small or writes can wait."
+                    if op.detail == "exclude"
+                    else "Set NOT NULL on the key columns first if it is a primary key, then CREATE "
+                    "UNIQUE INDEX CONCURRENTLY and ADD CONSTRAINT ... USING INDEX."
+                ),
             ))
         elif op.kind == "add_foreign_key":
             if dialect == SQLITE:

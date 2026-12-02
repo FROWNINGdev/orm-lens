@@ -502,3 +502,34 @@ def test_tables_created_from_a_query_have_rows(tmp_path: Path) -> None:
     )
     found = _rules(_prisma(tmp_path, body))[NN]
     assert [(f.model, f.severity) for f in found] == [("backup", "critical"), ("archive", "critical")]
+
+
+def test_create_table_as_execute_has_rows_and_with_no_data_has_none(tmp_path: Path) -> None:
+    body = (
+        'PREPARE snapshot AS SELECT * FROM "User";\n'
+        "CREATE TABLE backup AS EXECUTE snapshot;\n"
+        "ALTER TABLE backup ADD COLUMN a text NOT NULL;\n"
+        'CREATE TABLE shell AS SELECT * FROM "User" WITH NO DATA;\n'
+        "ALTER TABLE shell ADD COLUMN b text NOT NULL;\n"
+    )
+    assert [f.model for f in _rules(_prisma(tmp_path, body))[NN]] == ["backup"]
+
+
+def test_strings_and_comments_do_not_name_the_dialect(tmp_path: Path) -> None:
+    _flyway(
+        tmp_path / "db" / "migration",
+        "-- not MySQL: ENGINE=InnoDB AUTO_INCREMENT\n"
+        "CREATE TABLE users (id int, note text DEFAULT 'UNSIGNED `x` ENGINE=a');",
+        "ALTER TABLE users ADD COLUMN email text NOT NULL;",
+    )
+    assert [f.rule for f in analyze_sql_migration_risks(str(tmp_path))] == [NN]
+
+
+def test_a_nested_vendor_folder_names_the_merged_history(tmp_path: Path) -> None:
+    location = tmp_path / "db" / "migration"
+    _flyway(location, "CREATE TABLE t (id int, c text);")
+    (location / "mysql").mkdir()
+    (location / "mysql" / "V2__drop.sql").write_text(
+        "INSERT INTO t VALUES (1, 'it\\'s; here');\nALTER TABLE t DROP COLUMN c;", encoding="utf-8"
+    )
+    assert [f.rule for f in analyze_sql_migration_risks(str(tmp_path))] == ["sql_drop_column_breaks_running_code"]

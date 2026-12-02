@@ -18,7 +18,7 @@ The MCP server accepts a workspace with SQL migrations and no Django or SQLAlche
 
 ## Dialect
 
-Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb`, `sqlite` or `postgres` below the scanned root decides, as in Mattermost's `db/migrations/mysql/`; the directories a project is checked out under don't count. Otherwise the SQL decides: backquoted names, `ENGINE=`, `AUTO_INCREMENT` or `MODIFY COLUMN` mean MySQL, `AUTOINCREMENT` or `PRAGMA` mean SQLite, and the dialect with the most of its own constructs wins. PostgreSQL is assumed when nothing tells.
+Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb`, `sqlite` or `postgres` below the scanned root decides, as in Mattermost's `db/migrations/mysql/`; the directories a project is checked out under don't count. Otherwise the SQL decides, outside comments and strings: backquoted names, `ENGINE=`, `AUTO_INCREMENT` or `MODIFY COLUMN` mean MySQL, `AUTOINCREMENT` or `PRAGMA` mean SQLite, and the dialect with the most of its own constructs wins. A Flyway folder named for a database inside a location (`db/migration/mysql`) gives its dialect to the history it joins, or stays a history of its own when that one has another. PostgreSQL is assumed when nothing tells.
 
 - **PostgreSQL** (also CockroachDB and SQL Server): every rule. CockroachDB builds indexes online, so the index rule is skipped there. The mitigations below are written for PostgreSQL: `CONCURRENTLY` and `NOT VALID` do not exist in SQL Server, where the counterparts are `CREATE INDEX ... WITH (ONLINE = ON)` (Enterprise edition and Azure SQL) and `ALTER TABLE ... WITH NOCHECK ADD CONSTRAINT`, checked later with `WITH CHECK CHECK CONSTRAINT`.
 - **MySQL and MariaDB:** a new NOT NULL column without a default gets the type's implicit default on existing rows, and InnoDB builds indexes online, so those two rules are skipped. `MODIFY` and `CHANGE` copy the table and are reported as type changes.
@@ -29,7 +29,7 @@ Prisma records the database in `migration_lock.toml` and Drizzle in its journal.
 Checked against 2539 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
 
 - The first migration of a history is assumed to run on an empty database, so it gets no findings. A history that starts on a database that already has rows is not covered for that first migration.
-- A table created earlier in the same migration is new, and so is a table that takes its name by renaming such a table (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`). Renaming an existing table does not make it new: the lock rules still apply to it. Nobody uses a new table yet, so the lock rules skip it. If rows are put into it (`INSERT`, `COPY ... FROM`, `CREATE TABLE ... AS SELECT`, `SELECT ... INTO`) before a NOT NULL column is added, that column is still critical.
+- A table created earlier in the same migration is new, and so is a table that takes its name by renaming such a table (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`). Renaming an existing table does not make it new: the lock rules still apply to it. Nobody uses a new table yet, so the lock rules skip it. If rows are put into it (`INSERT`, `COPY ... FROM`, `CREATE TABLE ... AS SELECT` or `AS EXECUTE` without `WITH NO DATA`, `SELECT ... INTO`) before a NOT NULL column is added, that column is still critical.
 - `CREATE TABLE IF NOT EXISTS` of a table an earlier migration of the history created, and none dropped since, does nothing, so the table is not new. After a drop it creates the table again, empty. Drizzle writes every new table this way.
 - Tables in different schemas stay apart (`scratch.users` is not `users`); `public`, `dbo` and `main` are the default schema, so `"public"."User"` is `"User"`.
 - A table that is dropped or set aside (`ALTER TABLE t RENAME TO t_old`) and created again in the same migration is rebuilt, not dropped.
@@ -89,7 +89,7 @@ Code still running from the previous release keeps using the old name until ever
 
 Code still running from the previous release keeps querying the old name.
 
-**Mitigation:** Create the new table, backfill it, write to both tables, switch reads, then drop the old one.
+**Mitigation:** Create the new table, write to both tables, backfill it without overwriting newer rows, switch reads, then drop the old one.
 
 ## sql_drop_column_breaks_running_code
 

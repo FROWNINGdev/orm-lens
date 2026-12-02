@@ -68,7 +68,7 @@ Code still running from the previous release keeps using the old name until ever
 
 The previous release keeps querying the old table name.
 
-**Mitigation:** Create the new table, backfill it, write to both tables, switch reads, then drop the old one.
+**Mitigation:** Create the new table, write to both tables, backfill it without overwriting newer rows, switch reads, then drop the old one.
 
 ## alembic_drop_column_breaks_running_code
 
