@@ -1,0 +1,741 @@
+"""Static migration-risk checks for plain-SQL migrations, whatever wrote them.
+
+Prisma, Drizzle, Supabase, Flyway, golang-migrate (and the tools that share
+its ``*.up.sql`` naming), goose and dbmate all keep migrations as SQL files.
+One reader covers them: files are read as text, never run, no database is
+touched, and every finding is a :class:`~.migrations_parser.MigrationRisk`,
+so the text, JSON, SARIF, GitHub and GitLab formats work unchanged.
+
+The rules are the Alembic rules (:mod:`.alembic_risk`) spelled in SQL, with
+the same severities: only an operation that fails for certain on a table with
+rows is critical, everything else is a warning. Where engines differ the
+dialect decides: the migration tool records it (``migration_lock.toml``, the
+Drizzle journal) or the directory names it (``migrations/mysql``), and
+PostgreSQL is assumed otherwise.
+
+Precision rules, as for Alembic: a table created earlier in the same
+migration is empty, the first migration of a history runs on an empty
+database, and a ``DELETE`` or ``TRUNCATE`` of the table earlier in the same
+migration may have emptied it (a warning, not a certain critical). Prisma's
+SQLite "redefine" (create ``new_t``, copy, drop ``t``, rename ``new_t`` to
+``t``) is a rebuild, not a dropped table.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .migrations_parser import MigrationRisk
+
+_SKIP_DIRS = frozenset(
+    {
+        "node_modules", "venv", ".venv", "env", ".git", "__pycache__", "site-packages",
+        "dist", "build", "vendor", "target", "coverage",
+    }
+)
+
+POSTGRESQL, MYSQL, SQLITE = "postgresql", "mysql", "sqlite"
+
+# Dialect spellings used by Prisma providers and Drizzle journals.
+_DIALECTS = {
+    "postgresql": POSTGRESQL, "postgres": POSTGRESQL, "pg": POSTGRESQL,
+    "cockroachdb": POSTGRESQL, "sqlserver": POSTGRESQL,
+    "mysql": MYSQL, "mariadb": MYSQL, "singlestore": MYSQL, "planetscale": MYSQL,
+    "sqlite": SQLITE, "turso": SQLITE, "libsql": SQLITE, "d1": SQLITE,
+}
+# CockroachDB builds indexes online, like MySQL's InnoDB.
+_ONLINE_INDEX_PROVIDERS = frozenset({"cockroachdb"})
+
+_FLYWAY_RE = re.compile(r"^V(\d+(?:[._]\d+)*)__.+\.sql$", re.I)
+_GOOSE_UP_RE = re.compile(r"^\s*--\s*\+goose\s+up\b", re.I | re.M)
+_GOOSE_DOWN_RE = re.compile(r"^\s*--\s*\+goose\s+down\b", re.I | re.M)
+_DBMATE_UP_RE = re.compile(r"^\s*--\s*migrate:up\b", re.I | re.M)
+_DBMATE_DOWN_RE = re.compile(r"^\s*--\s*migrate:down\b", re.I | re.M)
+_LEADING_NUMBER_RE = re.compile(r"^(\d+)")
+
+
+# -- discovery ---------------------------------------------------------------
+
+
+@dataclass
+class _Migration:
+    name: str
+    path: Path
+    text: str
+
+
+@dataclass
+class _History:
+    tool: str
+    dialect: str
+    online_index: bool
+    migrations: list[_Migration] = field(default_factory=list)
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+
+def _dialect_from_path(directory: Path) -> str:
+    parts = {p.lower() for p in directory.parts}
+    if parts & {"mysql", "mariadb"}:
+        return MYSQL
+    if parts & {"sqlite", "sqlite3"}:
+        return SQLITE
+    return POSTGRESQL
+
+
+def _version_key(name: str) -> tuple:
+    """Natural order for ``1_x.up.sql`` < ``10_x.up.sql`` and timestamps."""
+    m = _LEADING_NUMBER_RE.match(name)
+    return (int(m.group(1)) if m else float("inf"), name)
+
+
+def _prisma_history(directory: Path, filenames: list[str], dirnames: list[str]) -> _History | None:
+    provider = ""
+    if "migration_lock.toml" in filenames:
+        lock = _read(directory / "migration_lock.toml") or ""
+        m = re.search(r'^\s*provider\s*=\s*"([^"]+)"', lock, re.M)
+        provider = m.group(1).strip().lower() if m else ""
+    migrations = []
+    for sub in sorted(dirnames):
+        sql = directory / sub / "migration.sql"
+        if sql.is_file():
+            text = _read(sql)
+            if text is not None:
+                migrations.append(_Migration(sub, sql, text))
+    if not migrations:
+        return None
+    if not provider and directory.name != "migrations":
+        return None
+    dialect = _DIALECTS.get(provider) or _dialect_from_path(directory)
+    return _History("prisma", dialect, provider in _ONLINE_INDEX_PROVIDERS, migrations)
+
+
+def _drizzle_history(meta_dir: Path) -> _History | None:
+    raw = _read(meta_dir / "_journal.json")
+    if raw is None:
+        return None
+    try:
+        journal = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
+        return None
+    folder = meta_dir.parent
+    entries = [e for e in journal["entries"] if isinstance(e, dict) and isinstance(e.get("tag"), str)]
+    entries.sort(key=lambda e: e["idx"] if isinstance(e.get("idx"), int) else 0)
+    migrations = []
+    for entry in entries:
+        sql = folder / f"{entry['tag']}.sql"
+        text = _read(sql) if sql.is_file() else None
+        if text is not None:
+            migrations.append(_Migration(entry["tag"], sql, text))
+    if not migrations:
+        return None
+    raw_dialect = str(journal.get("dialect") or "").lower()
+    dialect = _DIALECTS.get(raw_dialect) or _dialect_from_path(folder)
+    return _History("drizzle", dialect, False, migrations)
+
+
+def _section(text: str, up: re.Pattern[str], down: re.Pattern[str]) -> str:
+    """The up part of a goose or dbmate file; lines before it are blanked so
+    line numbers still match the file."""
+    start = up.search(text)
+    if start is None:
+        return text
+    end = down.search(text, start.end())
+    head = re.sub(r"[^\n]", " ", text[: start.start()])
+    body = text[start.start(): end.start() if end else len(text)]
+    return head + body
+
+
+def _file_histories(directory: Path, filenames: list[str]) -> list[_History]:
+    """Flyway, ``*.up.sql``, Supabase, goose and dbmate files in one directory."""
+    sql_files = sorted(f for f in filenames if f.lower().endswith(".sql"))
+    if not sql_files:
+        return []
+    dialect = _dialect_from_path(directory)
+    parts = [p.lower() for p in directory.parts]
+    if len(parts) >= 2 and parts[-1] == "migrations" and parts[-2] == "supabase":
+        history = _History("supabase", POSTGRESQL, False)
+        for name in sql_files:
+            text = _read(directory / name)
+            if text is not None:
+                history.migrations.append(_Migration(Path(name).stem, directory / name, text))
+        return [history] if history.migrations else []
+
+    flyway = [f for f in sql_files if _FLYWAY_RE.match(f)]
+    if flyway:
+        def flyway_key(name: str) -> tuple:
+            m = _FLYWAY_RE.match(name)
+            assert m is not None
+            return tuple(int(p) for p in re.split(r"[._]", m.group(1)))
+        history = _History("flyway", dialect, False)
+        for name in sorted(flyway, key=flyway_key):
+            text = _read(directory / name)
+            if text is not None:
+                history.migrations.append(_Migration(Path(name).stem, directory / name, text))
+        return [history] if history.migrations else []
+
+    ups = [f for f in sql_files if f.lower().endswith(".up.sql")]
+    if ups:
+        history = _History("golang-migrate", dialect, False)
+        for name in sorted(ups, key=_version_key):
+            text = _read(directory / name)
+            if text is not None:
+                history.migrations.append(_Migration(name[: -len(".up.sql")], directory / name, text))
+        return [history] if history.migrations else []
+
+    goose = _History("goose", dialect, False)
+    dbmate = _History("dbmate", dialect, False)
+    for name in sorted(sql_files, key=_version_key):
+        text = _read(directory / name)
+        if text is None:
+            continue
+        if _GOOSE_UP_RE.search(text):
+            goose.migrations.append(
+                _Migration(Path(name).stem, directory / name, _section(text, _GOOSE_UP_RE, _GOOSE_DOWN_RE))
+            )
+        elif _DBMATE_UP_RE.search(text):
+            dbmate.migrations.append(
+                _Migration(Path(name).stem, directory / name, _section(text, _DBMATE_UP_RE, _DBMATE_DOWN_RE))
+            )
+    return [h for h in (goose, dbmate) if h.migrations]
+
+
+def _iter_histories(root: Path) -> list[_History]:
+    root_resolved = root.resolve()
+    histories: list[_History] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS)
+        directory = Path(dirpath)
+        try:
+            directory.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            dirnames[:] = []
+            continue
+        if directory.name == "meta" and "_journal.json" in filenames:
+            drizzle = _drizzle_history(directory)
+            if drizzle is not None:
+                histories.append(drizzle)
+            continue
+        if "migration_lock.toml" in filenames or (
+            directory.name == "migrations"
+            and any((directory / d / "migration.sql").is_file() for d in dirnames)
+        ):
+            prisma = _prisma_history(directory, filenames, dirnames)
+            if prisma is not None:
+                histories.append(prisma)
+                # Its migration folders are read already.
+                dirnames[:] = [d for d in dirnames if not (directory / d / "migration.sql").is_file()]
+                continue
+        if (directory / "meta" / "_journal.json").is_file():
+            # Drizzle's SQL files are read through the journal, in its order.
+            continue
+        histories.extend(_file_histories(directory, filenames))
+    return histories
+
+
+# -- SQL text ----------------------------------------------------------------
+
+
+@dataclass
+class _Statement:
+    offset: int
+    masked: str
+    """Comments blanked, string and dollar-quoted contents blanked, so a
+    keyword inside a default or a function body never matches."""
+    raw: str
+
+
+_DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*)?\$")
+
+
+def _blank(segment: str) -> str:
+    return re.sub(r"[^\n]", " ", segment)
+
+
+def _split(text: str, base: int = 0) -> list[_Statement]:
+    """Top-level statements, split on ``;`` outside strings and comments."""
+    out: list[_Statement] = []
+    masked: list[str] = []
+    start = 0
+    i, n = 0, len(text)
+
+    def flush(end: int) -> None:
+        stmt = "".join(masked)
+        if stmt.strip():
+            lead = len(stmt) - len(stmt.lstrip())
+            out.append(_Statement(base + start + lead, stmt, text[start + lead:end]))
+
+    while i < n:
+        c = text[i]
+        if c == "-" and text.startswith("--", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            masked.append(_blank(text[i:j]))
+            i = j
+        elif c == "/" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            masked.append(_blank(text[i:j]))
+            i = j
+        elif c == "'":
+            escapes = i > 0 and text[i - 1] in "eE"
+            j = i + 1
+            while j < n:
+                if text[j] == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                if text[j] == "\\" and escapes:
+                    j += 2
+                    continue
+                j += 1
+            j = min(j + 1, n)
+            masked.append("'" + _blank(text[i + 1:j - 1]) + "'")
+            i = j
+        elif c in "\"`":
+            j = text.find(c, i + 1)
+            j = n if j < 0 else j + 1
+            masked.append(text[i:j])
+            i = j
+        elif c == "$":
+            m = _DOLLAR_TAG_RE.match(text, i)
+            if m is not None and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")):
+                tag = m.group(0)
+                close = text.find(tag, m.end())
+                if close < 0:
+                    masked.append(tag + _blank(text[m.end():]))
+                    i = n
+                else:
+                    masked.append(tag + _blank(text[m.end():close]) + tag)
+                    i = close + len(tag)
+            else:
+                masked.append(c)
+                i += 1
+        elif c == ";":
+            flush(i)
+            masked = []
+            i += 1
+            start = i
+        else:
+            masked.append(c)
+            i += 1
+    flush(n)
+    return out
+
+
+_IDENT = r'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)'
+_NAME = rf"{_IDENT}(?:\s*\.\s*{_IDENT})*"
+
+
+def _unquote(name: str) -> str:
+    """Last part of a qualified name; unquoted names fold to lower case."""
+    parts = re.findall(_IDENT, name)
+    last = parts[-1] if parts else name
+    if last[0] in "\"`[":
+        return last[1:-1].replace('""', '"')
+    return last.lower()
+
+
+def _collapse(sql: str) -> str:
+    return re.sub(r"\s+", " ", sql).strip()
+
+
+def _split_top_level(clause: str) -> list[str]:
+    """``ALTER TABLE`` actions: split on commas outside parentheses."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in clause:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
+
+
+_CREATE_TABLE_RE = re.compile(
+    rf"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?"
+    rf"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_NAME})",
+    re.I,
+)
+_CREATE_INDEX_RE = re.compile(
+    rf"^CREATE\s+(UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+)?INDEX\s+(CONCURRENTLY\s+)?"
+    rf"(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b)({_NAME})\s+)?ON\s+(?:ONLY\s+)?({_NAME})",
+    re.I,
+)
+_DROP_TABLE_RE = re.compile(rf"^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({_NAME}(?:\s*,\s*{_NAME})*)", re.I)
+_ALTER_TABLE_RE = re.compile(rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({_NAME})\s+(.+)$", re.I | re.S)
+_RENAME_TABLE_RE = re.compile(rf"^RENAME\s+TABLE\s+({_NAME})\s+TO\s+({_NAME})", re.I)
+_DELETE_RE = re.compile(rf"^DELETE\s+FROM\s+(?:ONLY\s+)?({_NAME})", re.I)
+_TRUNCATE_RE = re.compile(rf"^TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?({_NAME}(?:\s*,\s*{_NAME})*)", re.I)
+_DO_RE = re.compile(r"^DO\b", re.I)
+
+_CONSTRAINT_WORDS = r"(?:CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|INDEX|KEY|EXCLUDE|FULLTEXT|SPATIAL)\b"
+_ADD_COLUMN_RE = re.compile(
+    rf"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!{_CONSTRAINT_WORDS})({_NAME})\s*(.*)$", re.I | re.S
+)
+_ADD_CONSTRAINT_RE = re.compile(
+    rf"^ADD\s+(?:CONSTRAINT\s+(?:IF\s+NOT\s+EXISTS\s+)?{_NAME}\s+)?"
+    r"(UNIQUE|PRIMARY\s+KEY|FOREIGN\s+KEY|CHECK|EXCLUDE|INDEX|KEY)\b(.*)$",
+    re.I | re.S,
+)
+_ALTER_COLUMN_RE = re.compile(rf"^ALTER\s+(?:COLUMN\s+)?({_NAME})\s+(.*)$", re.I | re.S)
+_MODIFY_RE = re.compile(rf"^MODIFY\s+(?:COLUMN\s+)?({_NAME})", re.I)
+_CHANGE_RE = re.compile(rf"^CHANGE\s+(?:COLUMN\s+)?({_NAME})\s+({_NAME})", re.I)
+_RENAME_TO_RE = re.compile(rf"^RENAME\s+TO\s+({_NAME})", re.I)
+_RENAME_OTHER_RE = re.compile(r"^RENAME\s+(?:CONSTRAINT|INDEX|KEY)\b", re.I)
+_RENAME_COLUMN_RE = re.compile(rf"^RENAME\s+(?:COLUMN\s+)?({_NAME})\s+TO\s+({_NAME})", re.I)
+_DROP_COLUMN_RE = re.compile(
+    rf"^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT)\b)({_NAME})",
+    re.I,
+)
+
+_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", re.I)
+_DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.I)
+_FILLED_BY_DB_RE = re.compile(
+    r"\bGENERATED\b|\bAS\s*\(|\bIDENTITY\b|\bAUTO_INCREMENT\b|\bAUTOINCREMENT\b", re.I
+)
+_SERIAL_RE = re.compile(r"^(?:SMALL|BIG)?SERIAL\d?\b", re.I)
+
+
+# -- analysis ----------------------------------------------------------------
+
+
+@dataclass
+class _Op:
+    kind: str
+    line: int
+    table: str | None
+    column: str | None = None
+    new_name: str | None = None
+    detail: str = ""
+
+
+def _line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _ops(text: str) -> list[_Op]:
+    """Every schema operation in one migration, in file order."""
+    ops: list[_Op] = []
+    for stmt in _split(text):
+        _collect(text, stmt, ops)
+    return ops
+
+
+def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
+    sql = _collapse(stmt.masked)
+    line = _line_of(text, stmt.offset)
+    if _DO_RE.match(sql):
+        # Drizzle wraps foreign keys in DO $$ BEGIN ... EXCEPTION ... END $$.
+        m = _DOLLAR_TAG_RE.search(stmt.raw)
+        if m is None:
+            return
+        body_start = m.end()
+        body_end = stmt.raw.find(m.group(0), body_start)
+        if body_end < 0:
+            return
+        body = stmt.raw[body_start:body_end]
+        inner = re.sub(r"^\s*BEGIN\b", lambda b: " " * len(b.group(0)), body, flags=re.I)
+        cut = re.search(r"\bEXCEPTION\b|\bEND\s*;?\s*$", inner, re.I)
+        if cut is not None:
+            inner = inner[: cut.start()]
+        for sub in _split(inner, stmt.offset + body_start):
+            _collect(text, sub, ops)
+        return
+    m = _CREATE_TABLE_RE.match(sql)
+    if m:
+        ops.append(_Op("create_table", line, _unquote(m.group(1))))
+        return
+    m = _CREATE_INDEX_RE.match(sql)
+    if m:
+        ops.append(
+            _Op(
+                "create_index", line, _unquote(m.group(4)),
+                new_name=_unquote(m.group(3)) if m.group(3) else None,
+                detail=("unique " if m.group(1) else "") + ("concurrently" if m.group(2) else ""),
+            )
+        )
+        return
+    m = _DROP_TABLE_RE.match(sql)
+    if m:
+        for name in re.findall(_NAME, m.group(1)):
+            ops.append(_Op("drop_table", line, _unquote(name)))
+        return
+    m = _RENAME_TABLE_RE.match(sql)
+    if m:
+        ops.append(_Op("rename_table", line, _unquote(m.group(1)), new_name=_unquote(m.group(2))))
+        return
+    m = _DELETE_RE.match(sql)
+    if m:
+        ops.append(_Op("empty", line, _unquote(m.group(1))))
+        return
+    m = _TRUNCATE_RE.match(sql)
+    if m:
+        for name in re.findall(_NAME, m.group(1)):
+            ops.append(_Op("empty", line, _unquote(name)))
+        return
+    m = _ALTER_TABLE_RE.match(sql)
+    if m:
+        table = _unquote(m.group(1))
+        for action in _split_top_level(m.group(2)):
+            _alter_action(table, action, line, ops)
+
+
+def _alter_action(table: str, action: str, line: int, ops: list[_Op]) -> None:
+    m = _ADD_CONSTRAINT_RE.match(action)
+    if m:
+        kind = re.sub(r"\s+", " ", m.group(1).upper())
+        rest = m.group(2)
+        if kind in ("INDEX", "KEY"):
+            ops.append(_Op("create_index", line, table))
+        elif kind in ("UNIQUE", "PRIMARY KEY", "EXCLUDE"):
+            if not re.search(r"\bUSING\s+INDEX\b", rest, re.I):
+                ops.append(_Op("add_unique", line, table, detail=kind.lower()))
+        elif not re.search(r"\bNOT\s+VALID\b", rest, re.I):
+            ops.append(_Op("add_foreign_key" if kind == "FOREIGN KEY" else "add_check", line, table))
+        return
+    m = _ADD_COLUMN_RE.match(action)
+    if m:
+        column, definition = _unquote(m.group(1)), m.group(2)
+        if (
+            _NOT_NULL_RE.search(definition)
+            and not _DEFAULT_RE.search(definition)
+            and not _FILLED_BY_DB_RE.search(definition)
+            and not _SERIAL_RE.match(definition.strip())
+        ):
+            ops.append(_Op("add_not_null", line, table, column))
+        return
+    m = _ALTER_COLUMN_RE.match(action)
+    if m:
+        column, rest = _unquote(m.group(1)), m.group(2)
+        if re.match(r"SET\s+NOT\s+NULL\b", rest, re.I):
+            ops.append(_Op("set_not_null", line, table, column))
+        elif re.match(r"(?:SET\s+DATA\s+)?TYPE\b", rest, re.I):
+            ops.append(_Op("alter_type", line, table, column))
+        return
+    m = _CHANGE_RE.match(action)
+    if m:
+        old, new = _unquote(m.group(1)), _unquote(m.group(2))
+        if old != new:
+            ops.append(_Op("rename_column", line, table, old, new_name=new))
+        ops.append(_Op("alter_type", line, table, new))
+        return
+    m = _MODIFY_RE.match(action)
+    if m:
+        ops.append(_Op("alter_type", line, table, _unquote(m.group(1))))
+        return
+    if _RENAME_OTHER_RE.match(action):
+        return
+    m = _RENAME_TO_RE.match(action)
+    if m:
+        ops.append(_Op("rename_table", line, table, new_name=_unquote(m.group(1))))
+        return
+    m = _RENAME_COLUMN_RE.match(action)
+    if m:
+        ops.append(_Op("rename_column", line, table, _unquote(m.group(1)), new_name=_unquote(m.group(2))))
+        return
+    m = _DROP_COLUMN_RE.match(action)
+    if m:
+        ops.append(_Op("drop_column", line, table, _unquote(m.group(1))))
+
+
+def _risk(
+    history: _History, migration: _Migration, op: _Op, operation: str, rule: str,
+    description: str, mitigation: str, severity: str = "warning", confidence: str = "medium",
+    field_name: str | None = None, old_name: str | None = None,
+) -> MigrationRisk:
+    return MigrationRisk(
+        file_path=str(migration.path),
+        line_number=op.line,
+        app=history.tool,
+        migration=migration.name,
+        operation=operation,
+        model=op.table,
+        field=field_name if field_name is not None else op.column,
+        rule=rule,
+        description=description,
+        mitigation=mitigation,
+        confidence=confidence,  # type: ignore[arg-type]
+        severity=severity,  # type: ignore[arg-type]
+        old_name=old_name,
+    )
+
+
+def _analyze_migration(history: _History, migration: _Migration, is_base: bool) -> list[MigrationRisk]:
+    if is_base:
+        return []
+    ops = _ops(migration.text)
+    dialect = history.dialect
+    created: set[str] = set()
+    emptied: set[str] = set()
+    # Old copies of tables being rebuilt: t renamed to t_old, a new t created.
+    set_aside: dict[str, str] = {}
+    findings: list[MigrationRisk] = []
+
+    for index, op in enumerate(ops):
+        t = op.table
+        if op.kind == "create_table":
+            if t:
+                created.add(t)
+            continue
+        if op.kind == "empty":
+            if t:
+                emptied.add(t)
+            continue
+        if t and t in created:
+            if op.kind == "rename_table" and op.new_name:
+                # Prisma's redefine: new_t, filled from t, takes t's name.
+                created.add(op.new_name)
+            continue
+        if op.kind == "add_not_null":
+            if dialect != POSTGRESQL:
+                # MySQL fills existing rows with the type's implicit default;
+                # SQLite refuses the statement on any table, so it never ships.
+                continue
+            description = (
+                f"Adds NOT NULL column '{op.column}' to '{t}' without a default; "
+                f"existing rows get NULL and the ALTER fails."
+            )
+            severity, confidence = "critical", "high"
+            if t in emptied:
+                description += " The table is emptied earlier in this migration; if it stays empty, this is safe."
+                severity, confidence = "warning", "medium"
+            findings.append(_risk(
+                history, migration, op, "ADD COLUMN", "sql_add_column_not_null_no_default", description,
+                "Add the column nullable, backfill it, then set NOT NULL in a later migration. "
+                "Or give it a DEFAULT.",
+                severity, confidence,
+            ))
+        elif op.kind == "create_index":
+            if dialect != POSTGRESQL or history.online_index or "concurrently" in op.detail:
+                continue
+            kind = "unique index" if "unique" in op.detail else "index"
+            if op.new_name:
+                what = f"{kind} '{op.new_name}'"
+            else:
+                what = f"an {kind}" if kind == "index" else f"a {kind}"
+            findings.append(_risk(
+                history, migration, op, "CREATE INDEX", "sql_create_index_locks_table",
+                f"Builds {what} on '{t}' without CONCURRENTLY; PostgreSQL blocks writes to the "
+                f"table for the whole build.",
+                "Use CREATE INDEX CONCURRENTLY, in a migration of its own: it cannot run inside a "
+                "transaction.",
+            ))
+        elif op.kind == "set_not_null":
+            if dialect != POSTGRESQL:
+                continue
+            findings.append(_risk(
+                history, migration, op, "ALTER COLUMN", "sql_set_not_null_scans_table",
+                f"Sets '{t}.{op.column}' NOT NULL: PostgreSQL scans the whole table under an "
+                f"exclusive lock, and the ALTER fails if any row is still NULL.",
+                "Backfill first. On large tables add CHECK (col IS NOT NULL) NOT VALID, VALIDATE it, "
+                "then set NOT NULL.",
+            ))
+        elif op.kind == "alter_type":
+            if dialect == SQLITE:
+                continue
+            findings.append(_risk(
+                history, migration, op, "ALTER COLUMN", "sql_alter_column_type_rewrites",
+                f"Changes the type of '{t}.{op.column}'; most type changes rewrite the table under "
+                f"an exclusive lock.",
+                "Add a column of the new type, backfill, switch reads, then drop the old column.",
+            ))
+        elif op.kind == "rename_column":
+            findings.append(_risk(
+                history, migration, op, "RENAME COLUMN", "sql_rename_column_breaks_running_code",
+                f"Renames '{t}.{op.column}' to '{op.new_name}'; code still running from the previous "
+                f"release keeps using the old name until it is replaced.",
+                "Add the new column, write to both, backfill, switch reads, then drop the old one.",
+                field_name=op.new_name, old_name=op.column,
+            ))
+        elif op.kind == "drop_column":
+            findings.append(_risk(
+                history, migration, op, "DROP COLUMN", "sql_drop_column_breaks_running_code",
+                f"Drops '{t}.{op.column}'; the previous release still selects it until every instance "
+                f"is replaced.",
+                "Remove the column from the code and deploy first; drop it in a later release.",
+            ))
+        elif op.kind == "drop_table":
+            later = ops[index + 1:]
+            if any(
+                (o.kind == "rename_table" and o.new_name == t) or (o.kind == "create_table" and o.table == t)
+                for o in later
+            ):
+                continue  # rebuilt under the same name
+            if t in set_aside:
+                continue  # the old copy of a table recreated in this migration
+            findings.append(_risk(
+                history, migration, op, "DROP TABLE", "sql_drop_table_breaks_running_code",
+                f"Drops table '{t}'; the previous release still queries it, so every remaining "
+                f"instance fails until it is replaced.",
+                "Remove the table from the code and deploy first; drop it in a later release.",
+            ))
+        elif op.kind == "rename_table":
+            if t and any(o.kind == "create_table" and o.table == t for o in ops[index + 1:]):
+                # Set aside to be rebuilt: a new table takes the old name.
+                if op.new_name:
+                    set_aside[op.new_name] = t
+                continue
+            findings.append(_risk(
+                history, migration, op, "RENAME TABLE", "sql_rename_table_breaks_running_code",
+                f"Renames '{t}' to '{op.new_name}'; code still running from the previous release "
+                f"keeps querying '{t}'.",
+                "Create the new table or a view under the new name, migrate readers, then drop the old one.",
+                old_name=t,
+            ))
+        elif op.kind == "add_unique":
+            if dialect == SQLITE:
+                continue
+            findings.append(_risk(
+                history, migration, op, "ADD CONSTRAINT", "sql_add_unique_constraint_locks_and_may_fail",
+                f"Adds a {op.detail} constraint on '{t}': the index is built while writes are blocked, "
+                f"and existing duplicates make it fail.",
+                "CREATE UNIQUE INDEX CONCURRENTLY first, then ADD CONSTRAINT ... USING INDEX.",
+            ))
+        elif op.kind == "add_foreign_key":
+            if dialect == SQLITE:
+                continue
+            findings.append(_risk(
+                history, migration, op, "ADD CONSTRAINT", "sql_add_foreign_key_validates_rows",
+                f"Adds a foreign key on '{t}': every existing row is checked while both tables are "
+                f"locked against writes.",
+                "Add it NOT VALID, then VALIDATE CONSTRAINT in a separate migration.",
+            ))
+        elif op.kind == "add_check":
+            if dialect == SQLITE:
+                continue
+            findings.append(_risk(
+                history, migration, op, "ADD CONSTRAINT", "sql_add_check_constraint_validates_rows",
+                f"Adds a check constraint on '{t}': every existing row is checked under an exclusive lock.",
+                "Add it NOT VALID, then VALIDATE CONSTRAINT in a separate migration.",
+            ))
+    return findings
+
+
+def analyze_sql_migration_risks(project_root: str) -> list[MigrationRisk]:
+    """Walk every SQL migration history under ``project_root``."""
+    findings: list[MigrationRisk] = []
+    for history in _iter_histories(Path(project_root)):
+        for position, migration in enumerate(history.migrations):
+            findings.extend(_analyze_migration(history, migration, is_base=position == 0))
+    return findings

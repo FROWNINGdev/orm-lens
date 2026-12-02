@@ -141,6 +141,11 @@ defaults:
       title: "Alembic migration risk checks (preview)"
       description: "Static risk checks for Alembic revisions: NOT NULL columns, table-locking indexes, drops and renames that break a populated database."
   - scope:
+      path: "docs/rules/sql-migrations.md"
+    values:
+      title: "SQL migration risk checks for Prisma, Drizzle, Flyway and more (preview)"
+      description: "Static risk checks for plain-SQL migrations (Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose, dbmate): NOT NULL columns, table-locking indexes, drops and renames."
+  - scope:
       path: "docs/rules/drift.md"
     values:
       title: "Django schema drift check: models vs migrations"

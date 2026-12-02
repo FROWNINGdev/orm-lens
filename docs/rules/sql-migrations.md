@@ -1,0 +1,128 @@
+# SQL migration risk rules (preview)
+
+`orm-lens migration-risk --path .` also reads migrations kept as plain SQL, so Node, Go, Java and Supabase projects get the same review as Django and Alembic ones. Like the other rules it is static: the files are read as text, never run, and no database is touched. Usage, output formats and CI semantics are those of the [Django migration rules](migrations.md): exit code `1` on `critical` findings, `--severity critical|warning|info|all` (default `critical`), `--format text|json|sarif|github|gitlab`. Findings carry the tool in `app`, the migration in `migration`, the table in `model` and the column in `field`.
+
+| Tool | What is read | Order |
+|---|---|---|
+| Prisma | `migrations/*/migration.sql` next to `migration_lock.toml` | folder name |
+| Drizzle | the `.sql` files listed in `meta/_journal.json` | journal `idx` |
+| Supabase | `supabase/migrations/*.sql` | file name |
+| Flyway | `V<version>__<name>.sql` (repeatable `R__` files are skipped) | version |
+| golang-migrate, and tools with the same naming (sqlx, morph) | `*.up.sql` (`*.down.sql` is skipped) | leading number |
+| goose | `.sql` files with `-- +goose Up`, up to `-- +goose Down` | leading number |
+| dbmate | `.sql` files with `-- migrate:up`, up to `-- migrate:down` | leading number |
+
+Other `.sql` files, such as `schema.sql` or seed data, are not migrations and are not read. Neither are `node_modules`, `vendor`, `dist`, `build`, `target` and hidden directories.
+
+## Dialect
+
+Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb` or `sqlite` decides, as in Mattermost's `db/migrations/mysql/`, and PostgreSQL is assumed otherwise.
+
+- **PostgreSQL** (also CockroachDB and SQL Server): every rule. CockroachDB builds indexes online, so the index rule is skipped there.
+- **MySQL and MariaDB:** a new NOT NULL column without a default gets the type's implicit default on existing rows, and InnoDB builds indexes online, so those two rules are skipped. `MODIFY` and `CHANGE` copy the table and are reported as type changes.
+- **SQLite:** only the drop and rename rules apply. SQLite has no locks to speak of, and it refuses a NOT NULL column without a default on any table, so such a migration never ships.
+
+## Populated tables
+
+Checked against 2289 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
+
+- The first migration of a history runs on an empty database.
+- A table created earlier in the same migration is empty, and so is a table that takes its name (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`).
+- A table that is dropped or set aside (`ALTER TABLE t RENAME TO t_old`) and created again in the same migration is rebuilt, not dropped.
+- A `DELETE FROM` or `TRUNCATE` of the table earlier in the same migration may have emptied it. A NOT NULL column added after one is a warning, not a certain critical.
+- Statements are split outside strings, comments and `$$` bodies, so SQL inside a function, a `COMMENT ON` or a default value is never mistaken for a migration step. Drizzle's `DO $$ BEGIN ... EXCEPTION ... END $$` around foreign keys is read through.
+
+## sql_add_column_not_null_no_default
+
+**Operation:** `ADD COLUMN` · **Severity:** critical · **Confidence:** high · *populated tables, PostgreSQL*
+
+Adds a NOT NULL column (or a primary key) with no `DEFAULT`. Existing rows get NULL, so the `ALTER TABLE` fails. Identity, generated and `serial` columns are filled by the database and are exempt.
+
+```sql
+-- Prisma generates this, with a warning that it fails on a table that has rows
+ALTER TABLE "Booking" ADD COLUMN "uid" TEXT NOT NULL;
+```
+
+Prisma itself warns about this case in the migration it generates. When the authors edit the migration to add the column nullable, backfill it and then set NOT NULL, or to give it a default, this rule stays silent and the `SET NOT NULL` step is reported instead. It also catches a case Prisma words differently: a column dropped and added again as NOT NULL because its type changed.
+
+**Mitigation:** Add the column nullable, backfill it, then set NOT NULL in a later migration. Or give it a `DEFAULT`.
+
+## sql_create_index_locks_table
+
+**Operation:** `CREATE INDEX` · **Severity:** warning · **Confidence:** medium · *populated tables, PostgreSQL*
+
+`CREATE INDEX` without `CONCURRENTLY` blocks writes to the table for the whole build.
+
+**Mitigation:** `CREATE INDEX CONCURRENTLY`, in a migration of its own: it cannot run inside a transaction.
+
+## sql_set_not_null_scans_table
+
+**Operation:** `ALTER COLUMN ... SET NOT NULL` · **Severity:** warning · **Confidence:** medium · *populated tables, PostgreSQL*
+
+PostgreSQL scans the whole table under an exclusive lock to verify there are no NULLs, and the `ALTER` fails if any row still has one.
+
+**Mitigation:** Backfill first. On large tables add `CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE` it, then set NOT NULL.
+
+## sql_alter_column_type_rewrites
+
+**Operation:** `ALTER COLUMN ... TYPE`, `MODIFY`, `CHANGE` · **Severity:** warning · **Confidence:** medium · *populated tables, not SQLite*
+
+Most type changes rewrite the table under an exclusive lock. Some don't (a longer `varchar`, `varchar` to `text`), but the migration alone doesn't say what the old type was.
+
+**Mitigation:** Add a column of the new type, backfill, switch reads, then drop the old column.
+
+## sql_rename_column_breaks_running_code
+
+**Operation:** `RENAME COLUMN`, or `CHANGE old new` · **Severity:** warning · **Confidence:** medium · *populated tables*
+
+Code still running from the previous release keeps using the old name until every instance is replaced. The finding's `field` is the new name, and the description names the old one.
+
+**Mitigation:** Add the new column, write to both, backfill, switch reads, then drop the old one.
+
+## sql_rename_table_breaks_running_code
+
+**Operation:** `ALTER TABLE ... RENAME TO`, `RENAME TABLE` · **Severity:** warning · **Confidence:** medium · *populated tables*
+
+Code still running from the previous release keeps querying the old name.
+
+**Mitigation:** Create the new table or a view under the new name, migrate readers, then drop the old one.
+
+## sql_drop_column_breaks_running_code
+
+**Operation:** `DROP COLUMN` · **Severity:** warning · **Confidence:** medium · *populated tables*
+
+The previous release still selects the column until every instance is replaced.
+
+**Mitigation:** Remove the column from the code and deploy first; drop it in a later release.
+
+## sql_drop_table_breaks_running_code
+
+**Operation:** `DROP TABLE` · **Severity:** warning · **Confidence:** medium · *populated tables*
+
+The previous release still queries the table, so every remaining instance fails until it is replaced.
+
+**Mitigation:** Remove the table from the code and deploy first; drop it in a later release.
+
+## sql_add_unique_constraint_locks_and_may_fail
+
+**Operation:** `ADD CONSTRAINT ... UNIQUE / PRIMARY KEY / EXCLUDE` · **Severity:** warning · **Confidence:** medium · *populated tables, not SQLite*
+
+The index is built while writes are blocked, and existing duplicates make it fail. `ADD CONSTRAINT ... USING INDEX` reuses an index that is already built and is not reported.
+
+**Mitigation:** `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ADD CONSTRAINT ... USING INDEX`.
+
+## sql_add_foreign_key_validates_rows
+
+**Operation:** `ADD CONSTRAINT ... FOREIGN KEY` · **Severity:** warning · **Confidence:** medium · *populated tables, not SQLite*
+
+Every existing row is checked while both tables are locked against writes. A constraint added `NOT VALID` is not reported.
+
+**Mitigation:** Add it `NOT VALID`, then `VALIDATE CONSTRAINT` in a separate migration.
+
+## sql_add_check_constraint_validates_rows
+
+**Operation:** `ADD CONSTRAINT ... CHECK` · **Severity:** warning · **Confidence:** medium · *populated tables, not SQLite*
+
+Every existing row is checked under an exclusive lock. A constraint added `NOT VALID` is not reported.
+
+**Mitigation:** Add it `NOT VALID`, then `VALIDATE CONSTRAINT` in a separate migration.

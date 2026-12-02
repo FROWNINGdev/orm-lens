@@ -49,7 +49,7 @@ Your entire model graph — live in your editor sidebar, gating your CI, and ans
 ```bash
 uvx orm-lens scan -f table   # every app and model at a glance
 uvx orm-lens nplusone        # N+1 loops, with the select_related / selectinload to add
-uvx orm-lens migration-risk  # Django migrations and Alembic revisions that lock tables or fail
+uvx orm-lens migration-risk  # Django, Alembic and SQL migrations that lock tables or fail
 ```
 
 Cold clone, broken venv, no settings module — you still see every app and model of the project, then the N+1 loops and risky migrations in it, right in your terminal. (`uvx` is from [uv](https://docs.astral.sh/uv/); `pipx run` works the same way.)
@@ -439,6 +439,8 @@ orm-lens stats-sql                    # read-only SQL for --stats
 
 > **Alembic (preview):** `migration-risk` also checks Alembic revisions — NOT NULL without `server_default`, indexes without `CONCURRENTLY`, multiple heads and [nine more rules](docs/rules/alembic.md) — so SQLAlchemy projects without Django (FastAPI, Flask) get the same static migration review.
 
+> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from the tool's own files. Checked on 2289 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
+
 > **Django 6.1:** `on_delete=models.DB_CASCADE` deletes child rows in the database, so their `post_delete` handlers never run. Since **py-1.13.8**, `cascade` names the handlers each `DB_CASCADE` relation skips — [why that matters and what to do](docs/articles/django-6-1-db-cascade-signals.md).
 
 Every command except `stats-sql` and `mcp` accepts `--path <dir>` and `--exclude <glob>`; `orm-lens <cmd> --help` lists a command's flags. `nplusone` / `migration-risk` / `diff` exit code `1` on findings — drop them into CI to block PRs on regressions.
@@ -458,7 +460,7 @@ Register it once with your agent and it exposes fourteen read-only tools:
 | `describe_migration_dependency` | Per-app migration DAG: roots, leaves, cross-app deps |
 | `suggest_indexes` | `Meta.indexes` proposals from observed QuerySet usage |
 | `signal_graph` | Sender→signal→handler graph from `@receiver` decorators and `signal.connect()` calls |
-| `migration_risk` | Dangerous schema changes in Django migrations & Alembic revisions (table locks, dropped columns) |
+| `migration_risk` | Dangerous schema changes in Django, Alembic and SQL migrations (table locks, dropped columns) |
 | `blast_radius` | What a destructive migration hits: its risks, the code still reading it, the cascade fallout |
 | `drift` | `makemigrations --check` without booting Django — migrations diffed against `models.py` |
 | `impact` | Every reference to a field or model name, grouped by Django layer |

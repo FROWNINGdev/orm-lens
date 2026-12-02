@@ -337,7 +337,7 @@ def _tool_nplusone_scan(args: dict[str, Any]) -> str:
 
 
 def _tool_migration_risk(args: dict[str, Any]) -> str:
-    """Analyze Django migrations and Alembic revisions for operations dangerous in production.
+    """Analyze Django, Alembic and plain-SQL migrations for operations dangerous in production.
 
     Static analysis across both migration systems: detects operations that lock
     tables, drop data or break zero-downtime deploys.
@@ -347,6 +347,7 @@ def _tool_migration_risk(args: dict[str, Any]) -> str:
         return _error_json(ws)
     from .alembic_risk import analyze_alembic_risks
     from .migrations_parser import analyze_migration_risks
+    from .sql_migration_risk import analyze_sql_migration_risks
 
     severity = str(args.get("severity") or "critical")
     rank = {"critical": 0, "warning": 1, "info": 2}
@@ -358,7 +359,11 @@ def _tool_migration_risk(args: dict[str, Any]) -> str:
             },
             indent=2,
         )
-    findings = analyze_migration_risks(str(ws)) + analyze_alembic_risks(str(ws))
+    findings = (
+        analyze_migration_risks(str(ws))
+        + analyze_alembic_risks(str(ws))
+        + analyze_sql_migration_risks(str(ws))
+    )
     findings.sort(key=lambda r: (rank.get(r.severity, 99), r.file_path, r.line_number))
     if severity != "all":
         threshold = rank[severity]
@@ -533,7 +538,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "migration_risk": {
         "handler": _tool_migration_risk,
         "description": (
-            "Analyze Django migrations and Alembic revisions for operations "
+            "Analyze Django migrations, Alembic revisions and SQL migrations "
+            "(Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose, dbmate) for operations "
             "dangerous in production (table locks, dropped columns/tables, "
             "missing defaults on NOT NULL columns). Returns findings in the "
             "same shape as 'migration-risk --format json'. Optional 'severity' "

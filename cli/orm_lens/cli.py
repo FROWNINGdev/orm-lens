@@ -60,6 +60,7 @@ from .models import (
 from .parser import DEFAULT_EXCLUDES, _iter_python_files, scan_workspace
 from .query_analyzer import suggest_indexes
 from .signals_parser import signal_graph, skipped_delete_receivers
+from .sql_migration_risk import analyze_sql_migration_risks
 from .sqlalchemy_nplusone import scan_all_nplusone
 from .stats import STATS_QUERY, ProductionStats, StatsError
 
@@ -310,8 +311,12 @@ def _only_paths(paths: Sequence[str], root: str) -> set[str] | None:
 
 
 def _cmd_migration_risk(args: argparse.Namespace) -> int:
-    """Analyze Django migrations and Alembic revisions for operations dangerous in production."""
-    findings = analyze_migration_risks(args.path) + analyze_alembic_risks(args.path)
+    """Analyze Django, Alembic and plain-SQL migrations for operations dangerous in production."""
+    findings = (
+        analyze_migration_risks(args.path)
+        + analyze_alembic_risks(args.path)
+        + analyze_sql_migration_risks(args.path)
+    )
     # Every migration is analyzed (leaf conflicts and earlier RunPython need
     # the whole history); only the report is narrowed to the given files.
     only = _only_paths([*args.only, *args.files], args.path)
@@ -891,8 +896,10 @@ def build_parser() -> argparse.ArgumentParser:
     mrisk = sub.add_parser(
         "migration-risk",
         help=(
-            "Flag risky migration operations in Django migrations and Alembic "
-            "revisions (NOT NULL without default, missing CONCURRENTLY, etc.)"
+            "Flag risky migration operations in Django migrations, Alembic "
+            "revisions and SQL migrations (Prisma, Drizzle, Supabase, Flyway, "
+            "golang-migrate, goose, dbmate): NOT NULL without default, missing "
+            "CONCURRENTLY, etc."
         ),
     )
     _add_scan_flags(mrisk)

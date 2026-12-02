@@ -17,6 +17,10 @@ Flask-SQLAlchemy and SQLModel models, and `migration-risk` reads Alembic
 revisions — see [SQLAlchemy models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sqlalchemy.md)
 and [Alembic rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/alembic.md).
 
+SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
+Flyway, golang-migrate, goose and dbmate migrations — see
+[SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).
+
 Listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.FROWNINGdev/orm-lens`.
 
 Ships with a zero-dependency parser, a JSON/Markdown/table CLI, and an optional
