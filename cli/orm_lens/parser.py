@@ -2140,6 +2140,21 @@ def _module_files(module: str, from_file: str, root: Path) -> list[Path]:
     return out
 
 
+def _candidate_files(base: Path, parts: list[str]) -> list[Path]:
+    target = base.joinpath(*parts)
+    return [target.with_name(target.name + ".py"), target / "__init__.py"]
+
+
+def _source_root(path: Path, root: Path) -> Path | None:
+    """First parent folder of ``path`` without an ``__init__.py``, below ``root``."""
+    for parent in path.parents:
+        if parent == root or root not in parent.parents:
+            return None
+        if not (parent / "__init__.py").is_file():
+            return parent
+    return None
+
+
 @dataclass(frozen=True)
 class _ModuleEntry:
     """Parsed module contents used to resolve base names."""
@@ -2178,6 +2193,32 @@ class _WorkspaceResolver:
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
         self._keep: dict[Path, set[str]] = {}
+        self.source_roots: list[Path] = []
+        self._module_files_cache: dict[tuple[str, Path], list[Path]] = {}
+
+    def module_files(self, module: str, from_file: str) -> list[Path]:
+        """:func:`_module_files`, plus a fallback for monorepo source folders.
+
+        ``enterprise/backend/src`` importing ``core.models`` from
+        ``backend/src`` finds nothing above the importing file. Only when no
+        candidate exists are the other source folders tried, and only if
+        exactly one of them has the module: two projects can both have a
+        ``core.models``, and guessing between them would be wrong.
+        """
+        found = _module_files(module, from_file, self.root)
+        if module.startswith(".") or not self.source_roots:
+            return found
+        key = (module, Path(from_file).parent)
+        if key not in self._module_files_cache:
+            fallback: list[Path] = []
+            if not any(c.is_file() for c in found):
+                parts = module.split(".")
+                candidates = (_candidate_files(src, parts) for src in self.source_roots)
+                matches = [c for c in candidates if any(f.is_file() for f in c)]
+                if len(matches) == 1:
+                    fallback = matches[0]
+            self._module_files_cache[key] = fallback
+        return [*found, *self._module_files_cache[key]]
 
     def keep_classes(self, path: Path, names: set[str]) -> None:
         """Read ``path`` again without dropping ``names`` (see ``_collect_defs``)."""
@@ -2292,14 +2333,14 @@ class _WorkspaceResolver:
                 module = head[0]
             else:
                 nested = ".".join((head[1], *qual[1:], name))
-                for candidate in _module_files(head[0], str(path), self.root):
+                for candidate in self.module_files(head[0], str(path)):
                     found = self._lookup(candidate, nested, hops + 1)
                     if found[0]:
                         return found
                 module = _join_module(head[0], head[1])
             for part in qual[1:]:
                 module = _join_module(module, part)
-        for candidate in _module_files(module, str(path), self.root):
+        for candidate in self.module_files(module, str(path)):
             found = self._lookup(candidate, name, hops + 1)
             if found[0]:
                 return found
@@ -2371,7 +2412,7 @@ class _WorkspaceResolver:
         if target_name in _THIRD_PARTY_MODEL_ROOTS.get(module, ()):
             return module, target_name
 
-        for candidate in _module_files(module, str(path), self.root):
+        for candidate in self.module_files(module, str(path)):
             root = self._model_root(candidate, target_name, hops + 1)
             if root is not None:
                 return root
@@ -2530,7 +2571,7 @@ def _pull_star_imported_defs(
     known_defs = {(resolver._resolved(Path(m.file_path)), m.name) for m in known}
     pulled: list[ParsedModel] = []
     for from_file, module in star_imports:
-        for candidate in _module_files(module, from_file, resolver.root):
+        for candidate in resolver.module_files(module, from_file):
             entry = resolver.load(candidate)
             if entry is None:
                 continue
@@ -2734,8 +2775,12 @@ def scan_workspace(
     star_imports: list[tuple[str, str]] = []
     with_dropped: dict[Path, tuple[str, dict[str, list[str]]]] = {}
     scanned_files = 0
+    source_roots: set[Path] = set()
     for py in _iter_python_files(root_path, exclude_globs):
         scanned_files += 1
+        src = _source_root(py, root_path)
+        if src is not None:
+            source_roots.add(src)
         try:
             content = py.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -2755,6 +2800,7 @@ def scan_workspace(
             with_dropped[py] = (content, dropped)
         star_imports.extend(_star_imports(str(py), content))
     resolver = _WorkspaceResolver(root_path, exclude_globs)
+    resolver.source_roots = sorted(source_roots)
     _restore_model_children(all_defs, with_dropped, resolver)
     all_defs.extend(_pull_star_imported_defs(star_imports, all_defs, resolver))
     resolver.index_models(all_defs)

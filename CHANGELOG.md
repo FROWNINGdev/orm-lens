@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the JSON for Django and SQLAlchemy models is unchanged. See
   [Prisma schemas](docs/rules/prisma.md).
 
+### Fixed
+
+- **parser: find a base class in a neighbouring source folder.** In a monorepo
+  with several source folders on the Python path, an absolute import that finds
+  nothing above the importing file is now tried in the other source folders,
+  but only when exactly one of them has the module. Fixes #462.
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
