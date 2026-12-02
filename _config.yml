@@ -175,6 +175,11 @@ defaults:
     values:
       title: "Drizzle schema ER diagrams and tables (preview)"
       description: "List Drizzle tables and draw ER diagrams from drizzle-kit snapshots, with what each foreign key does on delete. No Node, drizzle-kit or database needed."
+  - scope:
+      path: "docs/rules/rails.md"
+    values:
+      title: "Rails schema.rb ER diagrams and tables (preview)"
+      description: "List the tables of a Rails db/schema.rb and draw ER diagrams with what each foreign key does on delete. No Ruby, Rails or database needed."
 
 # jekyll-sitemap publishes /sitemap.xml, the file search consoles take to
 # discover and recrawl the site. jekyll-seo-tag is named explicitly rather than

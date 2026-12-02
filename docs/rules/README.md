@@ -66,3 +66,4 @@ These run from the Python CLI, not the editor. Both exit non-zero on findings (s
 - **[SQLAlchemy models](sqlalchemy.md)** (preview) — `scan`, `er` and `nplusone` also read SQLAlchemy 2.0 / 1.x, Flask-SQLAlchemy and SQLModel models; `nplusone` flags lazy `relationship()` reads in loops without `selectinload` / `joinedload`.
 - **[Prisma schemas](prisma.md)** (preview) — `scan`, `list`, `describe`, `hover` and `er` also read `.prisma` files.
 - **[Drizzle schemas](drizzle.md)** (preview) — the same commands read the snapshots `drizzle-kit generate` writes.
+- **[Rails schemas](rails.md)** (preview) — the same commands read `db/schema.rb`.

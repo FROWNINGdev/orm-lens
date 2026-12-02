@@ -474,8 +474,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_list_apps,
         "description": (
             "List every Django app, every package holding SQLAlchemy models "
-            "and every Prisma schema and Drizzle output directory (read from "
-            "its latest snapshot) in the workspace with model counts." + _WORKSPACE_HINT
+            "and every Prisma schema, Drizzle output directory (read from its "
+            "latest snapshot) and Rails schema in the workspace with model "
+            "counts." + _WORKSPACE_HINT
         ),
     },
     "list_models": {
@@ -488,11 +489,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_describe_model,
         "description": (
             "Full JSON detail for one model: fields, relations, Meta, base "
-            "classes, file path. SQLAlchemy, Prisma and Drizzle models also carry orm, "
+            "classes, file path. SQLAlchemy, Prisma, Drizzle and Rails models also carry orm, "
             "tableName and relationships (SQLAlchemy ones with their lazy "
-            "loader); Prisma and Drizzle fields also carry nullable and primaryKey "
-            "where they apply (a key's own row has neither) and, for a foreign key, "
-            "keyColumns and references." + _WORKSPACE_HINT
+            "loader); Prisma, Drizzle and Rails fields also carry nullable and "
+            "primaryKey where they apply (a key's own row has neither) and, for a "
+            "foreign key, keyColumns and references." + _WORKSPACE_HINT
         ),
     },
     "find_relations": {

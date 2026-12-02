@@ -40,6 +40,7 @@ from .models import (
     WorkspaceIndex,
 )
 from .prisma_parser import scan_prisma_models
+from .rails_schema_parser import scan_rails_models
 from .sqlalchemy_parser import (
     declares_sqlalchemy,
     is_sqlalchemy_only_source,
@@ -2728,8 +2729,9 @@ def scan_workspace(
     read as Django models, whichever way the flag is set.
 
     ``include_other_orms`` adds the models of every other supported ORM:
-    SQLAlchemy as above, Prisma schemas (``orm = "prisma"``) and the tables
-    of drizzle-kit snapshots (``orm = "drizzle"``).
+    SQLAlchemy as above, Prisma schemas (``orm = "prisma"``), the tables of
+    drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
+    files (``orm = "rails"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2789,7 +2791,7 @@ def scan_workspace(
     if include_other_orms:
         # ``app.Model`` has to name one model, so a schema never shares its
         # app name with another schema or with a Python app.
-        for scan in (scan_prisma_models, scan_drizzle_models):
+        for scan in (scan_prisma_models, scan_drizzle_models, scan_rails_models):
             schema_models, schema_files = scan(
                 root_path, exclude_globs, {a.name for a in apps.values()}
             )

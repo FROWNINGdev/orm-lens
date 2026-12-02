@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace that only has a Drizzle snapshot, and `migration-risk` reads
   the SQL migrations of drizzle-kit 1.x folders too. See
   [Drizzle schemas](docs/rules/drizzle.md).
+- **Rails schemas (preview).** The same commands and MCP tools read
+  `db/schema.rb` and the per-database `db/*_schema.rb` of Rails 8, with no
+  Ruby or database: tables, primary keys from `id:` / `primary_key:`,
+  columns, unique indexes, and `add_foreign_key` with its `on_delete`. When
+  `column:` is left out, the singular of the target table is worked out and
+  checked against the table's columns. Checked on 9 projects (777 tables,
+  671 foreign keys). See [Rails schemas](docs/rules/rails.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

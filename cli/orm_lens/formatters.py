@@ -69,6 +69,8 @@ def _declaration(model: ParsedModel) -> str:
         if schema and function == "pgTable":
             return f'pgSchema("{schema}").table("{table}")'
         return f'{function}("{table}")'
+    if model.orm == "rails":
+        return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
 
 

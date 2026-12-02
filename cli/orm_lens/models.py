@@ -22,16 +22,17 @@ ORM_LABELS = {
     "sqlalchemy": "SQLAlchemy",
     "prisma": "Prisma",
     "drizzle": "Drizzle",
+    "rails": "Rails",
 }
 
 #: ORMs whose models are read from a schema file rather than from Python
 #: code. A Python relation never points at one of their models, every schema
 #: is an app of its own, and a foreign key is a column with its own type.
-SCHEMA_ORMS = frozenset({"prisma", "drizzle"})
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails"})
 
 
 def schema_model_names(index: Any) -> dict[str, set[str]]:
-    """Names of the schema-file models (Prisma, Drizzle) of each app. A key
+    """Names of the schema-file models (Prisma, Drizzle, Rails) of each app. A key
     in a schema file always points inside that same schema."""
     out: dict[str, set[str]] = {}
     for app in index.apps:
@@ -192,7 +193,7 @@ class ParsedModel:
     the naming rule of the declarative base, or the parent's table under
     single-table inheritance, and ``None`` when the source does not determine
     it. Prisma: ``@@map``, or the model name. Drizzle: the table's name, after
-    its schema when that is not the default one."""
+    its schema when that is not the default one. Rails: the table's name."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""

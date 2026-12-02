@@ -25,6 +25,9 @@ Drizzle (preview): the same commands read the snapshots `drizzle-kit generate`
 writes, both the 0.x `meta/` layout and 1.x migration folders — see
 [Drizzle schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/drizzle.md).
 
+Rails (preview): the same commands read `db/schema.rb`, with no Ruby — see
+[Rails schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/rails.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).
