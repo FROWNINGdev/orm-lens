@@ -331,3 +331,89 @@ def test_sarif_links_alembic_rules_to_the_alembic_page() -> None:
     )
     (rule,) = migration_risks_sarif([risk], root=".")["runs"][0]["tool"]["driver"]["rules"]
     assert rule["helpUri"].endswith("docs/rules/alembic.md#alembic_multiple_heads")
+
+
+# -- review follow-ups -------------------------------------------------------
+
+
+def test_if_not_exists_on_an_existing_table_creates_nothing(tmp_path: Path) -> None:
+    body = (
+        'CREATE TABLE IF NOT EXISTS "User" ("id" TEXT NOT NULL);\n'
+        'ALTER TABLE "User" ADD COLUMN "email" TEXT NOT NULL;\n'
+    )
+    assert [f.severity for f in _rules(_prisma(tmp_path, body))[NN]] == ["critical"]
+
+
+def test_schema_qualified_tables_stay_apart(tmp_path: Path) -> None:
+    body = (
+        "CREATE TABLE scratch.users (id int);\n"
+        "ALTER TABLE public.users ADD COLUMN email text NOT NULL;\n"
+        'CREATE TABLE "public"."Team" ("id" TEXT NOT NULL);\n'
+        'CREATE INDEX "Team_id_idx" ON "Team"("id");\n'
+    )
+    rules = _rules(_prisma(tmp_path, body))
+    assert [f.model for f in rules[NN]] == ["users"]
+    assert "sql_create_index_locks_table" not in rules
+
+
+def test_nested_flyway_folders_are_one_history(tmp_path: Path) -> None:
+    location = tmp_path / "src" / "main" / "resources" / "db" / "migration"
+    (location / "releases").mkdir(parents=True)
+    (location / "V1__init.sql").write_text("CREATE TABLE users (id bigint);", encoding="utf-8")
+    (location / "releases" / "V2__required.sql").write_text(
+        "ALTER TABLE users ADD COLUMN email text NOT NULL;", encoding="utf-8"
+    )
+    (f,) = analyze_sql_migration_risks(str(tmp_path))
+    assert (f.rule, f.migration) == (NN, "V2__required")
+
+
+def test_rows_inserted_into_a_new_table_count(tmp_path: Path) -> None:
+    body = (
+        "CREATE TABLE audit (id int);\n"
+        "INSERT INTO audit VALUES (1);\n"
+        "ALTER TABLE audit ADD COLUMN code text NOT NULL;\n"
+        "CREATE INDEX audit_code_idx ON audit (code);\n"
+        'DELETE FROM "User";\n'
+        "INSERT INTO \"User\" (id) VALUES ('x');\n"
+        'ALTER TABLE "User" ADD COLUMN "org" TEXT NOT NULL;\n'
+    )
+    rules = _rules(_prisma(tmp_path, body))
+    assert [(f.model, f.severity) for f in rules[NN]] == [("audit", "critical"), ("User", "critical")]
+    assert "sql_create_index_locks_table" not in rules  # nobody uses the new table yet
+
+
+def test_default_null_fills_nothing(tmp_path: Path) -> None:
+    body = 'ALTER TABLE "User" ADD COLUMN "email" TEXT NOT NULL DEFAULT NULL;\n'
+    assert [f.field for f in _rules(_prisma(tmp_path, body))[NN]] == ["email"]
+
+
+def test_a_rename_moves_the_new_table_state(tmp_path: Path) -> None:
+    body = (
+        "CREATE TABLE staging (id int);\n"
+        "ALTER TABLE staging RENAME TO fresh;\n"
+        'ALTER TABLE "User" RENAME TO staging;\n'
+        "ALTER TABLE staging ADD COLUMN code text NOT NULL;\n"
+        "ALTER TABLE fresh ADD COLUMN code text NOT NULL;\n"
+    )
+    assert [f.model for f in _rules(_prisma(tmp_path, body))[NN]] == ["staging"]
+
+
+def test_commas_in_quoted_identifiers(tmp_path: Path) -> None:
+    body = 'ALTER TABLE "User" ADD COLUMN "last,name" TEXT NOT NULL, ADD COLUMN "a(b" TEXT;\n'
+    assert [f.field for f in _rules(_prisma(tmp_path, body))[NN]] == ["last,name"]
+
+
+def test_mcp_accepts_a_sql_only_workspace(tmp_path: Path) -> None:
+    from orm_lens.mcp_server import TOOLS
+    from orm_lens.sql_migration_risk import has_sql_migrations
+
+    folder = tmp_path / "supabase" / "migrations"
+    folder.mkdir(parents=True)
+    (folder / "20240101000000_init.sql").write_text("create table profiles (id uuid);", encoding="utf-8")
+    (folder / "20240201000000_req.sql").write_text(
+        "alter table profiles add column handle text not null;", encoding="utf-8"
+    )
+    assert has_sql_migrations(tmp_path)
+    assert not has_sql_migrations(tmp_path / "supabase" / "migrations" / "..", max_depth=0)
+    out = json.loads(TOOLS["migration_risk"]["handler"]({"workspace_root": str(tmp_path)}))
+    assert [(f["app"], f["rule"]) for f in out["findings"]] == [("supabase", NN)]

@@ -157,6 +157,38 @@ def _section(text: str, up: re.Pattern[str], down: re.Pattern[str]) -> str:
     return head + body
 
 
+def _flyway_key(name: str) -> tuple:
+    m = _FLYWAY_RE.match(name)
+    return tuple(int(p) for p in re.split(r"[._]", m.group(1))) if m else ()
+
+
+def _flyway_location(directory: Path) -> Path:
+    """Flyway scans a location recursively: ``db/migration/releases/V2__x.sql``
+    belongs to the same history as ``db/migration/V1__init.sql``."""
+    for candidate in (directory, *directory.parents):
+        if candidate.name.lower() in ("migration", "migrations"):
+            return candidate
+    return directory
+
+
+def _merge_flyway(histories: list[_History]) -> list[_History]:
+    merged: dict[Path, _History] = {}
+    out: list[_History] = []
+    for history in histories:
+        if history.tool != "flyway":
+            out.append(history)
+            continue
+        location = _flyway_location(history.migrations[0].path.parent)
+        if location in merged:
+            merged[location].migrations.extend(history.migrations)
+        else:
+            merged[location] = history
+            out.append(history)
+    for history in merged.values():
+        history.migrations.sort(key=lambda m: _flyway_key(m.path.name))
+    return out
+
+
 def _file_histories(directory: Path, filenames: list[str]) -> list[_History]:
     """Flyway, ``*.up.sql``, Supabase, goose and dbmate files in one directory."""
     sql_files = sorted(f for f in filenames if f.lower().endswith(".sql"))
@@ -174,12 +206,8 @@ def _file_histories(directory: Path, filenames: list[str]) -> list[_History]:
 
     flyway = [f for f in sql_files if _FLYWAY_RE.match(f)]
     if flyway:
-        def flyway_key(name: str) -> tuple:
-            m = _FLYWAY_RE.match(name)
-            assert m is not None
-            return tuple(int(p) for p in re.split(r"[._]", m.group(1)))
         history = _History("flyway", dialect, False)
-        for name in sorted(flyway, key=flyway_key):
+        for name in sorted(flyway, key=_flyway_key):
             text = _read(directory / name)
             if text is not None:
                 history.migrations.append(_Migration(Path(name).stem, directory / name, text))
@@ -241,7 +269,31 @@ def _iter_histories(root: Path) -> list[_History]:
             # Drizzle's SQL files are read through the journal, in its order.
             continue
         histories.extend(_file_histories(directory, filenames))
-    return histories
+    return _merge_flyway(histories)
+
+
+def has_sql_migrations(root: Path, max_depth: int = 4) -> bool:
+    """Whether ``root`` looks like it keeps SQL migrations, from file names
+    alone and at most ``max_depth`` directories down, so the MCP server can
+    accept a Node, Go or Supabase project without walking a home directory."""
+    root = Path(root)
+    base = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        directory = Path(dirpath)
+        depth = len(directory.parts) - base
+        dirnames[:] = [] if depth >= max_depth else [
+            d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS
+        ]
+        name = directory.name.lower()
+        if "migration_lock.toml" in filenames or (name == "meta" and "_journal.json" in filenames):
+            return True
+        sql = [f for f in filenames if f.lower().endswith(".sql")]
+        if sql and (
+            name in ("migration", "migrations")
+            or any(_FLYWAY_RE.match(f) or f.lower().endswith(".up.sql") for f in sql)
+        ):
+            return True
+    return False
 
 
 # -- SQL text ----------------------------------------------------------------
@@ -339,13 +391,30 @@ _IDENT = r'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)'
 _NAME = rf"{_IDENT}(?:\s*\.\s*{_IDENT})*"
 
 
+def _ident(part: str) -> str:
+    if part[0] in "\"`[":
+        return part[1:-1].replace('""', '"')
+    return part.lower()
+
+
 def _unquote(name: str) -> str:
     """Last part of a qualified name; unquoted names fold to lower case."""
     parts = re.findall(_IDENT, name)
-    last = parts[-1] if parts else name
-    if last[0] in "\"`[":
-        return last[1:-1].replace('""', '"')
-    return last.lower()
+    return _ident(parts[-1]) if parts else name
+
+
+# The schema an unqualified name lands in, so "public"."User" and "User" are
+# one table while scratch.users and users are two.
+_DEFAULT_SCHEMAS = frozenset({"public", "dbo", "main"})
+
+
+def _table(name: str) -> str:
+    parts = [_ident(p) for p in re.findall(_IDENT, name)]
+    if not parts:
+        return name
+    if len(parts) >= 2 and parts[-2].lower() not in _DEFAULT_SCHEMAS:
+        return f"{parts[-2]}.{parts[-1]}"
+    return parts[-1]
 
 
 def _collapse(sql: str) -> str:
@@ -353,12 +422,23 @@ def _collapse(sql: str) -> str:
 
 
 def _split_top_level(clause: str) -> list[str]:
-    """``ALTER TABLE`` actions: split on commas outside parentheses."""
+    """``ALTER TABLE`` actions: split on commas outside parentheses and
+    quoted identifiers (strings are already blanked)."""
     parts: list[str] = []
     cur: list[str] = []
     depth = 0
+    quote = ""
     for ch in clause:
-        if ch == "(":
+        if quote:
+            if ch == quote:
+                quote = ""  # a doubled "" closes and reopens: same result
+            cur.append(ch)
+            continue
+        if ch in "\"`":
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
             depth += 1
         elif ch == ")":
             depth = max(depth - 1, 0)
@@ -374,9 +454,11 @@ def _split_top_level(clause: str) -> list[str]:
 
 _CREATE_TABLE_RE = re.compile(
     rf"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?"
-    rf"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_NAME})",
+    rf"TABLE\s+(IF\s+NOT\s+EXISTS\s+)?({_NAME})",
     re.I,
 )
+_INSERT_RE = re.compile(rf"^(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?INTO\s+({_NAME})", re.I)
+_COPY_FROM_RE = re.compile(rf"^COPY\s+({_NAME})(?:\s*\([^)]*\))?\s+FROM\b", re.I)
 _CREATE_INDEX_RE = re.compile(
     rf"^CREATE\s+(UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+)?INDEX\s+(CONCURRENTLY\s+)?"
     rf"(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b)({_NAME})\s+)?ON\s+(?:ONLY\s+)?({_NAME})",
@@ -410,7 +492,8 @@ _DROP_COLUMN_RE = re.compile(
 )
 
 _NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", re.I)
-_DEFAULT_RE = re.compile(r"\bDEFAULT\b", re.I)
+# DEFAULT NULL fills nothing: a NOT NULL column with it still fails.
+_DEFAULT_RE = re.compile(r"\bDEFAULT\s+(?!NULL\b)", re.I)
 _FILLED_BY_DB_RE = re.compile(
     r"\bGENERATED\b|\bAS\s*\(|\bIDENTITY\b|\bAUTO_INCREMENT\b|\bAUTOINCREMENT\b", re.I
 )
@@ -464,13 +547,13 @@ def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
         return
     m = _CREATE_TABLE_RE.match(sql)
     if m:
-        ops.append(_Op("create_table", line, _unquote(m.group(1))))
+        ops.append(_Op("create_table", line, _table(m.group(2)), detail="if_not_exists" if m.group(1) else ""))
         return
     m = _CREATE_INDEX_RE.match(sql)
     if m:
         ops.append(
             _Op(
-                "create_index", line, _unquote(m.group(4)),
+                "create_index", line, _table(m.group(4)),
                 new_name=_unquote(m.group(3)) if m.group(3) else None,
                 detail=("unique " if m.group(1) else "") + ("concurrently" if m.group(2) else ""),
             )
@@ -479,24 +562,28 @@ def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
     m = _DROP_TABLE_RE.match(sql)
     if m:
         for name in re.findall(_NAME, m.group(1)):
-            ops.append(_Op("drop_table", line, _unquote(name)))
+            ops.append(_Op("drop_table", line, _table(name)))
         return
     m = _RENAME_TABLE_RE.match(sql)
     if m:
-        ops.append(_Op("rename_table", line, _unquote(m.group(1)), new_name=_unquote(m.group(2))))
+        ops.append(_Op("rename_table", line, _table(m.group(1)), new_name=_table(m.group(2))))
         return
     m = _DELETE_RE.match(sql)
     if m:
-        ops.append(_Op("empty", line, _unquote(m.group(1))))
+        ops.append(_Op("empty", line, _table(m.group(1))))
+        return
+    m = _INSERT_RE.match(sql) or _COPY_FROM_RE.match(sql)
+    if m:
+        ops.append(_Op("fill", line, _table(m.group(1))))
         return
     m = _TRUNCATE_RE.match(sql)
     if m:
         for name in re.findall(_NAME, m.group(1)):
-            ops.append(_Op("empty", line, _unquote(name)))
+            ops.append(_Op("empty", line, _table(name)))
         return
     m = _ALTER_TABLE_RE.match(sql)
     if m:
-        table = _unquote(m.group(1))
+        table = _table(m.group(1))
         for action in _split_top_level(m.group(2)):
             _alter_action(table, action, line, ops)
 
@@ -548,7 +635,10 @@ def _alter_action(table: str, action: str, line: int, ops: list[_Op]) -> None:
         return
     m = _RENAME_TO_RE.match(action)
     if m:
-        ops.append(_Op("rename_table", line, table, new_name=_unquote(m.group(1))))
+        # RENAME TO keeps the schema: a bare new name stays next to the old one.
+        new = _unquote(m.group(1))
+        schema = table.rsplit(".", 1)[0] if "." in table else ""
+        ops.append(_Op("rename_table", line, table, new_name=f"{schema}.{new}" if schema else new))
         return
     m = _RENAME_COLUMN_RE.match(action)
     if m:
@@ -581,12 +671,16 @@ def _risk(
     )
 
 
-def _analyze_migration(history: _History, migration: _Migration, is_base: bool) -> list[MigrationRisk]:
-    if is_base:
-        return []
+def _analyze_migration(
+    history: _History, migration: _Migration, is_base: bool, known: set[str] | None = None,
+) -> list[MigrationRisk]:
+    """Findings for one migration. ``known`` holds the tables earlier
+    migrations of the history created, and is brought up to date."""
+    known = set() if known is None else known
     ops = _ops(migration.text)
     dialect = history.dialect
-    created: set[str] = set()
+    created: set[str] = set()  # new in this migration, so nobody uses it yet
+    filled: set[str] = set()  # new, but rows were inserted
     emptied: set[str] = set()
     # Old copies of tables being rebuilt: t renamed to t_old, a new t created.
     set_aside: dict[str, str] = {}
@@ -595,18 +689,43 @@ def _analyze_migration(history: _History, migration: _Migration, is_base: bool) 
     for index, op in enumerate(ops):
         t = op.table
         if op.kind == "create_table":
-            if t:
+            # CREATE TABLE IF NOT EXISTS of a table an earlier migration
+            # created does nothing; Drizzle writes every new table that way.
+            if t and not (op.detail == "if_not_exists" and t in known):
                 created.add(t)
+                filled.discard(t)
+            if t:
+                known.add(t)
             continue
         if op.kind == "empty":
             if t:
                 emptied.add(t)
+                filled.discard(t)
+            continue
+        if op.kind == "fill":
+            if t:
+                filled.add(t)
+                emptied.discard(t)
+            continue
+        if op.kind == "drop_table" and t:
+            known.discard(t)
+        if op.kind == "rename_table" and t and op.new_name:
+            known.discard(t)
+            known.add(op.new_name)
+        if is_base:
             continue
         if t and t in created:
             if op.kind == "rename_table" and op.new_name:
-                # Prisma's redefine: new_t, filled from t, takes t's name.
+                # The new table moves to its new name (Prisma's redefine:
+                # new_t, filled from t, takes t's name).
+                created.discard(t)
                 created.add(op.new_name)
-            continue
+                if t in filled:
+                    filled.discard(t)
+                    filled.add(op.new_name)
+                continue
+            if not (op.kind == "add_not_null" and t in filled):
+                continue
         if op.kind == "add_not_null":
             if dialect != POSTGRESQL:
                 # MySQL fills existing rows with the type's implicit default;
@@ -617,7 +736,9 @@ def _analyze_migration(history: _History, migration: _Migration, is_base: bool) 
                 f"existing rows get NULL and the ALTER fails."
             )
             severity, confidence = "critical", "high"
-            if t in emptied:
+            if t in created:
+                description += " The table is new, but rows are inserted into it earlier in this migration."
+            elif t in emptied:
                 description += " The table is emptied earlier in this migration; if it stays empty, this is safe."
                 severity, confidence = "warning", "medium"
             findings.append(_risk(
@@ -691,6 +812,11 @@ def _analyze_migration(history: _History, migration: _Migration, is_base: bool) 
                 "Remove the table from the code and deploy first; drop it in a later release.",
             ))
         elif op.kind == "rename_table":
+            if op.new_name:
+                # A table that already had rows now answers to this name.
+                created.discard(op.new_name)
+                filled.discard(op.new_name)
+                emptied.discard(op.new_name)
             if t and any(o.kind == "create_table" and o.table == t for o in ops[index + 1:]):
                 # Set aside to be rebuilt: a new table takes the old name.
                 if op.new_name:
@@ -736,6 +862,7 @@ def analyze_sql_migration_risks(project_root: str) -> list[MigrationRisk]:
     """Walk every SQL migration history under ``project_root``."""
     findings: list[MigrationRisk] = []
     for history in _iter_histories(Path(project_root)):
+        known: set[str] = set()
         for position, migration in enumerate(history.migrations):
-            findings.extend(_analyze_migration(history, migration, is_base=position == 0))
+            findings.extend(_analyze_migration(history, migration, position == 0, known))
     return findings

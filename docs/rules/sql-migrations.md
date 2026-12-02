@@ -7,12 +7,14 @@
 | Prisma | `migrations/*/migration.sql` next to `migration_lock.toml` | folder name |
 | Drizzle | the `.sql` files listed in `meta/_journal.json` | journal `idx` |
 | Supabase | `supabase/migrations/*.sql` | file name |
-| Flyway | `V<version>__<name>.sql` (repeatable `R__` files are skipped) | version |
+| Flyway | `V<version>__<name>.sql` under a `migration` or `migrations` directory, subdirectories included (repeatable `R__` files are skipped) | version |
 | golang-migrate, and tools with the same naming (sqlx, morph) | `*.up.sql` (`*.down.sql` is skipped) | leading number |
 | goose | `.sql` files with `-- +goose Up`, up to `-- +goose Down` | leading number |
 | dbmate | `.sql` files with `-- migrate:up`, up to `-- migrate:down` | leading number |
 
 Other `.sql` files, such as `schema.sql` or seed data, are not migrations and are not read. Neither are `node_modules`, `vendor`, `dist`, `build`, `target` and hidden directories.
+
+The MCP server accepts a workspace with SQL migrations and no Django or SQLAlchemy project when one of these files is at most four directories down: `migration_lock.toml`, `meta/_journal.json`, a Flyway or `*.up.sql` file, or `.sql` files in a `migration` or `migrations` directory. If yours is deeper, point `workspace_root` closer to it.
 
 ## Dialect
 
@@ -20,14 +22,16 @@ Prisma records the database in `migration_lock.toml` and Drizzle in its journal.
 
 - **PostgreSQL** (also CockroachDB and SQL Server): every rule. CockroachDB builds indexes online, so the index rule is skipped there.
 - **MySQL and MariaDB:** a new NOT NULL column without a default gets the type's implicit default on existing rows, and InnoDB builds indexes online, so those two rules are skipped. `MODIFY` and `CHANGE` copy the table and are reported as type changes.
-- **SQLite:** only the drop and rename rules apply. SQLite has no locks to speak of, and it refuses a NOT NULL column without a default on any table, so such a migration never ships.
+- **SQLite:** only the drop and rename rules apply. SQLite refuses a NOT NULL column without a default on any table, so such a migration never ships. A migration still holds the database's write lock while it runs; the lock rules are written for PostgreSQL's per-table locks and are not checked on SQLite.
 
 ## Populated tables
 
 Checked against 2539 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
 
 - The first migration of a history runs on an empty database.
-- A table created earlier in the same migration is empty, and so is a table that takes its name (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`).
+- A table created earlier in the same migration is new, and so is a table that takes its name by a rename (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`). Nobody uses a new table yet, so the lock rules skip it. If rows are inserted into it (`INSERT`, `COPY ... FROM`) before a NOT NULL column is added, that column is still critical.
+- `CREATE TABLE IF NOT EXISTS` of a table an earlier migration of the history created does nothing, so the table is not new. Drizzle writes every new table this way.
+- Tables in different schemas stay apart (`scratch.users` is not `users`); `public`, `dbo` and `main` are the default schema, so `"public"."User"` is `"User"`.
 - A table that is dropped or set aside (`ALTER TABLE t RENAME TO t_old`) and created again in the same migration is rebuilt, not dropped.
 - A `DELETE FROM` or `TRUNCATE` of the table earlier in the same migration may have emptied it. A NOT NULL column added after one is a warning, not a certain critical.
 - Statements are split outside strings, comments and `$$` bodies, so SQL inside a function, a `COMMENT ON` or a default value is never mistaken for a migration step. Drizzle's `DO $$ BEGIN ... EXCEPTION ... END $$` around foreign keys is read through.

@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MySQL and SQLite skip the rules that do not apply to them. Checked on 2539
   migrations of Cal.com, Documenso, Umami, Langfuse, Trigger.dev, lobe-chat
   and openstatus; Django and Alembic findings on the 29 regression projects
-  are unchanged. See `docs/rules/sql-migrations.md`.
+  are unchanged. The MCP server also accepts a workspace that has SQL
+  migrations and no Python project. See `docs/rules/sql-migrations.md`.
 
 ### Fixed
 

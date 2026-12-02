@@ -326,17 +326,26 @@ def harden_path(raw: str) -> Path | WorkspaceError:
             ),
             path=str(resolved),
         )
-    if not _has_django_marker(resolved) and not _has_sqlalchemy_marker(resolved):
+    # Imported here: the SQL reader imports the Django analyzer, which this
+    # module must not load at import time.
+    from .sql_migration_risk import has_sql_migrations
+
+    if (
+        not _has_django_marker(resolved)
+        and not _has_sqlalchemy_marker(resolved)
+        and not has_sql_migrations(resolved)
+    ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
             message=(
                 f"No Django project markers (manage.py, django dep in "
-                f"pyproject.toml, or models.py) or SQLAlchemy markers "
-                f"(alembic.ini, sqlalchemy/sqlmodel dep) found under {resolved}."
+                f"pyproject.toml, or models.py), SQLAlchemy markers "
+                f"(alembic.ini, sqlalchemy/sqlmodel dep) or SQL migrations "
+                f"(Prisma, Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
-                "containing manage.py, alembic.ini or pyproject.toml."
+                "containing manage.py, alembic.ini, pyproject.toml or the migrations."
             ),
             path=str(resolved),
         )
