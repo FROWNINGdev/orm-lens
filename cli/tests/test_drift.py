@@ -187,17 +187,19 @@ class ReplayTest(unittest.TestCase):
     )
 
     def _drift_with_helper(
-        self, helper: str, imports: str, call: str, module: str = "helpers/ops.py"
+        self, helper: str | None, imports: str, call: str, module: str = "helpers/ops.py"
     ) -> DriftReport:
         """``post.note`` is added only by ``call``, a class from ``module``.
 
         The shape of PostHog's ``AddFieldIfMissing``: the model declares
         ``note``, and the one migration that adds it imports the operation.
+        With ``helper=None`` the test has already put the module in place.
         """
-        path = self.root / module
-        path.parent.mkdir(parents=True, exist_ok=True)
-        (path.parent / "__init__.py").touch()
-        path.write_text(HEADER + helper, encoding="utf-8")
+        if helper is not None:
+            path = self.root / module
+            path.parent.mkdir(parents=True, exist_ok=True)
+            (path.parent / "__init__.py").touch()
+            path.write_text(HEADER + helper, encoding="utf-8")
         self._write(
             "0001_initial.py",
             '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
@@ -273,6 +275,96 @@ class ReplayTest(unittest.TestCase):
                 report = self._drift_with_helper(helper, imports, call)
                 self.assertEqual(report.migrations_replayed, 2)
                 self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_imported_name_replaced_later_in_the_migration_is_ignored(self) -> None:
+        # Python calls whatever the name is bound to last, so once the
+        # imported class is replaced the call no longer adds the field.
+        imported = "from helpers.ops import AddFieldIfMissing as AddIf\n"
+        cases = [
+            (imported + "def AddIf(**kwargs):\n    return migrations.RunPython(print)", "AddIf"),
+            (imported + "AddIf = migrations.RunPython", "AddIf"),
+            (imported + "AddIf: type = migrations.RunPython", "AddIf"),
+            (imported + "AddIf += ()", "AddIf"),
+            (imported + "Other, AddIf = None, migrations.RunPython", "AddIf"),
+            (imported + "class AddIf(migrations.RunPython):\n    pass", "AddIf"),
+            (imported + "from vendor.ops import AddIf", "AddIf"),
+            ("import helpers.ops as ops\nops = None", "ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_latest_binding_of_an_imported_name_wins(self) -> None:
+        cases = [
+            # Imported again after being replaced: the import is in effect.
+            (
+                "AddIf = migrations.RunPython\n"
+                "from helpers.ops import AddFieldIfMissing as AddIf",
+                "AddIf",
+            ),
+            # Setting an attribute does not rebind the name.
+            ("import helpers.ops\nhelpers.ops.flag = True", "helpers.ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.drifted, [])
+
+    def _link(self, link: Path, target: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are not supported here: {exc}")
+
+    def test_helper_symlinked_from_outside_the_root_is_not_read(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        outside = Path(td.name) / "helpers"
+        outside.mkdir()
+        (outside / "__init__.py").touch()
+        (outside / "ops.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (outside / "more.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        # A linked file inside a real package, and a linked package.
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", outside / "ops.py")
+        self._link(self.root / "vendor", outside)
+        for imports, call in (
+            ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+            ("from vendor.more import AddFieldIfMissing", "AddFieldIfMissing"),
+        ):
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(None, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_helper_symlinked_inside_the_root_is_read_once(self) -> None:
+        shared = self.root / "shared" / "ops.py"
+        shared.parent.mkdir()
+        shared.write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", shared)
+        self._link(self.root / "helpers" / "more.py", shared)
+        report = self._drift_with_helper(
+            None, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+        )
+        self.assertEqual(report.drifted, [])
+        # A second link to the same file is not parsed again.
+        note = (self.migrations / "0002_note.py").read_text(encoding="utf-8")
+        (self.migrations / "0003_more.py").write_text(
+            note.replace("helpers.ops", "helpers.more").replace(
+                '("blog", "0001_initial")', '("blog", "0002_note")'
+            ),
+            encoding="utf-8",
+        )
+        with patch("orm_lens.drift._read_migration_tree", wraps=_read_migration_tree) as read:
+            report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+        self.assertEqual(report.drifted, [])
+        self.assertEqual([c.args[0] for c in read.call_args_list].count(shared.resolve()), 1)
 
     def test_each_helper_module_is_parsed_once_per_run(self) -> None:
         self._drift_with_helper(

@@ -190,6 +190,31 @@ def _local_structural_ops(tree: ast.Module) -> dict[str, str | None]:
     return resolved
 
 
+def _rebound_names(node: ast.stmt) -> list[str]:
+    """Names a module-level statement binds other than by import."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        targets = [node.target]
+    else:
+        return []
+    # ``a, b = ...`` and ``[a, *b] = ...`` bind every name in the target;
+    # ``x.attr = ...`` and ``x[0] = ...`` bind none.
+    names: list[str] = []
+    stack: list[ast.expr] = list(targets)
+    while stack:
+        target = stack.pop()
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            stack.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            stack.append(target.value)
+    return names
+
+
 def _import_bindings(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
     """Map each name a migration binds by import to ``(module, imported_name)``.
 
@@ -198,11 +223,15 @@ def _import_bindings(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
     ``Add -> ("helpers.ops", "AddFieldIfMissing")``, ``import helpers.ops as
     ops`` gives ``ops -> ("helpers.ops", None)``, and a bare ``import
     helpers.ops`` binds its head, ``helpers -> ("helpers", None)``. Only
-    module-level imports count; a later binding of a name replaces an earlier
-    one, as it does when Python runs the module.
+    module-level statements count, and the latest binding of a name wins, as
+    it does when Python runs the module: a later ``def``, ``class`` or
+    assignment to an imported name drops it, since a call through that name
+    no longer reaches the imported class.
     """
     out: dict[str, tuple[str, str | None]] = {}
     for node in tree.body:
+        for name in _rebound_names(node):
+            out.pop(name, None)
         if isinstance(node, ast.ImportFrom):
             module = "." * node.level + (node.module or "")
             for alias in node.names:
@@ -258,10 +287,10 @@ class _HelperModules:
     The module is found the way the parser follows imports, parsed without
     being run, and read with the same rules as a class defined in the
     migration itself, so a subclass that overrides ``state_forwards()`` or
-    ``__init__()`` is still skipped. Only files inside ``root`` are read, each
-    at most once for the lifetime of this object (one drift run). A module
-    that cannot be found or parsed leaves the operation ignored: nothing is
-    guessed from the class name.
+    ``__init__()`` is still skipped. Only files that resolve inside ``root``
+    are read, each at most once for the lifetime of this object (one drift
+    run). A module that cannot be found or parsed leaves the operation
+    ignored: nothing is guessed from the class name.
     """
 
     def __init__(self, root: Path) -> None:
@@ -270,10 +299,24 @@ class _HelperModules:
         self._found: dict[tuple[str, str, Path], str | None] = {}
 
     def _module_ops(self, path: Path) -> dict[str, str | None] | None:
-        if path not in self._ops:
-            # Most candidates do not exist; the miss is cached like a hit.
-            tree = _read_migration_tree(path)
-            self._ops[path] = None if tree is None else _local_structural_ops(tree)
+        if path in self._ops:
+            return self._ops[path]
+        if not path.is_file():
+            # Most candidates do not exist; the miss is cached like a hit,
+            # before paying for ``resolve()`` (see ``_WorkspaceResolver.load``).
+            self._ops[path] = None
+            return None
+        # A symlink can lead outside the project: read the file it resolves
+        # to, only when that is inside the root, and cache by that path so two
+        # links to one file parse it once.
+        resolved = path.resolve()
+        if resolved not in self._ops:
+            if resolved != self.root and self.root not in resolved.parents:
+                self._ops[resolved] = None
+            else:
+                tree = _read_migration_tree(resolved)
+                self._ops[resolved] = None if tree is None else _local_structural_ops(tree)
+        self._ops[path] = self._ops[resolved]
         return self._ops[path]
 
     def operation(self, module: str, name: str, from_file: Path) -> str | None:
