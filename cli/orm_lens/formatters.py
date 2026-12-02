@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 
-from .models import ParsedModel, WorkspaceIndex
+from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex
 
 
 def format_index(index: WorkspaceIndex, fmt: str = "json") -> str:
@@ -45,19 +45,34 @@ def _shown_fields(model: ParsedModel) -> list:
 def _relationship_line(r) -> str:
     shape = "many" if r.collection else "one" if r.collection is False else "?"
     extra = f", through {r.secondary}" if r.secondary else ""
-    return f"`{r.name}` → **{r.target or '?'}** _({shape}, lazy={r.lazy}{extra})_"
+    loader = f", lazy={r.lazy}" if r.lazy else ""
+    return f"`{r.name}` → **{r.target or '?'}** _({shape}{loader}{extra})_"
+
+
+def _is_listed_field(model: ParsedModel, f: ParsedField) -> bool:
+    """Non-relations, and Prisma key columns: those are relations too, but
+    the relation lines do not show their type."""
+    return not f.is_relation or (model.orm == "prisma" and f.type != "relationship")
+
+
+def _declaration(model: ParsedModel) -> str:
+    if model.orm == "prisma":
+        return f"model {model.name}"
+    return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
 
 
 def format_hover(model: ParsedModel) -> str:
     """Compact hover-card markdown — identical spirit to the VS Code hover."""
     lines: list[str] = []
-    bases = ", ".join(model.base_classes) or "models.Model"
+    bases = ", ".join(model.base_classes) or (
+        "Prisma" if model.orm == "prisma" else "models.Model"
+    )
     lines.append(f"**{model.app_name}.{model.name}**")
     lines.append(f"_{bases}_")
-    if model.orm == "sqlalchemy" and model.table_name:
+    if model.orm != "django" and model.table_name:
         lines.append(f"table `{model.table_name}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         lines.append("")
@@ -83,8 +98,9 @@ def format_hover(model: ParsedModel) -> str:
 
 def _index_markdown(index: WorkspaceIndex) -> str:
     if not index.apps:
-        return "_No Django models found._"
-    title = "Models" if index.has_orm("sqlalchemy") else "Django models"
+        return "_No models found._"
+    only_django = not any(index.has_orm(orm) for orm in ORM_LABELS if orm != "django")
+    title = "Django models" if only_django else "Models"
     out: list[str] = [f"# {title}\n"]
     for app in index.apps:
         out.append(
@@ -97,16 +113,15 @@ def _index_markdown(index: WorkspaceIndex) -> str:
 
 
 def _model_markdown(model: ParsedModel) -> str:
-    bases = ", ".join(model.base_classes) or "models.Model"
     rows = [
         f"### `{model.app_name}.{model.name}`",
-        f"_class {model.name}({bases})_",
+        f"_{_declaration(model)}_",
         f"`{model.file_path}:{model.line_number + 1}`",
     ]
-    if model.orm == "sqlalchemy":
-        rows.append(f"SQLAlchemy, table `{model.table_name or '?'}`")
+    if model.orm != "django":
+        rows.append(f"{ORM_LABELS[model.orm]}, table `{model.table_name or '?'}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         rows.append("\n**Fields**\n")
@@ -129,7 +144,7 @@ def _model_markdown(model: ParsedModel) -> str:
         rows.append("| --- | --- | --- | --- |")
         for r in model.relationships:
             shape = "many" if r.collection else "one" if r.collection is False else "?"
-            rows.append(f"| `{r.name}` | **{r.target or '?'}** | {shape} | {r.lazy} |")
+            rows.append(f"| `{r.name}` | **{r.target or '?'}** | {shape} | {r.lazy or '-'} |")
     if model.meta:
         rows.append("\n**Meta**\n")
         for k, v in model.meta.items():

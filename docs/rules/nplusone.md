@@ -7,10 +7,21 @@
 The scanner resolves the loop source two ways: inline chains (`for p in Post.objects.filter(...):`) and variables bound earlier to a queryset chain (`qs = Post.objects.all()` … `for p in qs:` — the most recent binding per name, tracked per function scope). Inside the loop body it collects accesses rooted at the loop variable:
 
 - `p.author.name` — attribute chain, suggests `ForeignKey` / `OneToOneField` traversal → needs `select_related`
-- `p.tags.all()` / `p.tags.filter(...)` / `.exclude` / `.count` / `.exists` — related-manager idiom → needs `prefetch_related`
-- `p.comment_set...` — the `_set` reverse-manager naming → needs `prefetch_related`
+- `p.tags.all()` / `.count()` / `.exists()` — related-manager reads that can use plain `prefetch_related`
+- `p.tags.filter(...)` / `.exclude(...)` — simple filtered reads can use
+  `Prefetch("tags", queryset=..., to_attr=...)` and read the stored list in the
+  loop. For a filtered `.first()`, preserve the original ordering and use
+  `None` if the list is empty. For other cache-bypassing operations such as
+  `.update()`, move or batch the per-row operation.
+- `p.comment_set...` — the `_set` suffix identifies a reverse manager. The same cache rules apply.
 
 Accesses already covered by a `select_related(...)` / `prefetch_related(...)` clause in the chain are not flagged — string arguments are matched by their first lookup segment, a bare `.select_related()` counts as covering the non-null foreign keys and one-to-one fields declared on the model (with a schema, a nullable one and the reverse side of a one-to-one are still flagged, because Django does not follow them without names), and `Prefetch("lookup", ...)` objects are understood. Each finding includes a rendered `suggested_fix`, e.g. `.select_related("author").prefetch_related("tags")`.
+
+Cache-bypassing manager calls can still be flagged when the relation is prefetched.
+
+A related-manager queryset passed directly to Django's `Subquery` or `Exists`,
+such as `Subquery(item.addresses.values("pk"))`, is compiled into the outer
+query and does not produce a finding for the manager chain.
 
 ## Across functions
 

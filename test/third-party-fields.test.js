@@ -49,6 +49,53 @@ class Event(models.Model):
   );
 });
 
+test('ColorField, MultiSelectField and AutoSlugField are fields (#459)', () => {
+  const [category] = parseModelsFile('/project/shop/models.py', `
+from autoslug import AutoSlugField
+from colorfield.fields import ColorField
+from django.db import models
+from multiselectfield import MultiSelectField
+
+class Category(models.Model):
+    name = models.TextField()
+    slug = AutoSlugField(populate_from='name')
+    color = ColorField(default='#ffffff')
+    days = MultiSelectField(choices=[('mon', 'Mon'), ('tue', 'Tue')], max_length=20)
+`);
+
+  assert.deepEqual(
+    category.fields.map((f) => [f.name, f.type, f.isRelation]),
+    [
+      ['name', 'TextField', false],
+      ['slug', 'AutoSlugField', false],
+      ['color', 'ColorField', false],
+      ['days', 'MultiSelectField', false],
+    ],
+  );
+});
+
+test('directly imported GeoDjango fields are detected', () => {
+  const fieldTypes = [
+    'GeometryField', 'PointField', 'LineStringField', 'PolygonField',
+    'MultiPointField', 'MultiLineStringField', 'MultiPolygonField',
+    'GeometryCollectionField', 'RasterField',
+  ];
+  const assignments = fieldTypes.map((type, i) => `    spatial_${i} = ${type}(null=True)`);
+  const [place] = parseModelsFile('/project/shop/models.py', `
+from django.db import models
+from django.contrib.gis.db.models import ${fieldTypes.join(', ')}
+
+class Place(models.Model):
+    name = models.TextField()
+${assignments.join('\n')}
+`);
+
+  assert.deepEqual(
+    place.fields.map(({ name, type }) => [name, type]),
+    [['name', 'TextField'], ...fieldTypes.map((type, i) => [`spatial_${i}`, type])],
+  );
+});
+
 test('SortedManyToManyField is a many-to-many relation', () => {
   const models = parseModelsFile('/project/shop/models.py', `
 from django.db import models
@@ -69,4 +116,28 @@ class Config(models.Model):
   assert.equal(templates.relatedModel, 'Template');
   assert.equal(templates.relatedName, 'configs');
   assert.ok(!templates.onDelete);
+});
+
+test('AutoOneToOneField is a one-to-one relation', () => {
+  const models = parseModelsFile('/project/shop/models.py', `
+from annoying.fields import AutoOneToOneField
+from django.db import models
+
+class Customer(models.Model):
+    name = models.TextField()
+
+class Settings(models.Model):
+    customer = AutoOneToOneField(
+        Customer, on_delete=models.CASCADE, primary_key=True, related_name='settings'
+    )
+`);
+  const settings = models.find((m) => m.name === 'Settings');
+
+  assert.deepEqual(settings.fields.map((f) => f.name), ['customer']);
+  const [customer] = settings.fields;
+  assert.equal(customer.isRelation, true);
+  assert.equal(customer.relationKind, 'OneToOneField');
+  assert.equal(customer.relatedModel, 'Customer');
+  assert.equal(customer.relatedName, 'settings');
+  assert.equal(customer.onDelete, 'CASCADE');
 });

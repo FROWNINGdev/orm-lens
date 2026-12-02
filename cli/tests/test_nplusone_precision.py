@@ -89,8 +89,8 @@ def test_projection_does_not_hide_queries_on_outer_loop_models(tmp_path: Path) -
     findings = scan_for_nplusone(str(tmp_path), SCHEMA)
     assert [(f.loop_var, f.suggested_fix) for f in findings] == [
         ("post", '.select_related("author")'),
-        ("post", '.prefetch_related("tags")'),
-        ("post", '.prefetch_related("tags")'),
+        ("post", "Move or batch the per-row operation on `tags`."),
+        ("post", "Move or batch the per-row operation on `tags`."),
     ]
 
 
@@ -281,7 +281,7 @@ def test_manager_get_with_lookups_is_still_flagged(tmp_path: Path) -> None:
         "        print(post.tags.get(pk=1))\n",
     )
     (finding,) = scan_for_nplusone(str(tmp_path), SCHEMA)
-    assert finding.suggested_fix == '.prefetch_related("tags")'
+    assert finding.suggested_fix == "Move or batch the per-row operation on `tags`."
 
 
 def test_relation_read_inside_dict_get_arguments_is_still_flagged(tmp_path: Path) -> None:
@@ -318,8 +318,8 @@ def test_schema_less_scan_never_suggests_both_clauses_for_one_field(tmp_path: Pa
         "        print(profile.user.email)\n"
         "        profile.user.delete()\n",
     )
-    for finding in scan_for_nplusone(str(tmp_path), None):
-        assert 'prefetch_related("user")' not in finding.suggested_fix
+    (finding,) = scan_for_nplusone(str(tmp_path), None)
+    assert finding.suggested_fix == '.select_related("user")'
 
 
 def test_assigning_a_relation_is_not_reading_it(tmp_path: Path) -> None:

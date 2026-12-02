@@ -134,7 +134,7 @@ def _tool_list_apps(args: dict[str, Any]) -> str:
     ws = _resolve(args)
     if isinstance(ws, WorkspaceError):
         return _error_json(ws)
-    idx = get_index(ws, include_sqlalchemy=True)
+    idx = get_index(ws, include_other_orms=True)
     return json.dumps(
         [
             {"name": a.name, "path": a.path, "models": len(a.models)}
@@ -148,7 +148,7 @@ def _tool_list_models(args: dict[str, Any]) -> str:
     ws = _resolve(args)
     if isinstance(ws, WorkspaceError):
         return _error_json(ws)
-    idx = get_index(ws, include_sqlalchemy=True)
+    idx = get_index(ws, include_other_orms=True)
     only_app = (args or {}).get("app")
     if only_app and not any(a.name == only_app for a in idx.apps):
         available = ", ".join(sorted(a.name for a in idx.apps)) or "(none)"
@@ -169,7 +169,7 @@ def _tool_describe_model(args: dict[str, Any]) -> str:
     ws = _resolve(args)
     if isinstance(ws, WorkspaceError):
         return _error_json(ws)
-    idx = get_index(ws, include_sqlalchemy=True)
+    idx = get_index(ws, include_other_orms=True)
     ref = (args or {}).get("model", "")
     m = _find(idx, ref)
     if not m:
@@ -181,13 +181,13 @@ def _tool_find_relations(args: dict[str, Any]) -> str:
     ws = _resolve(args)
     if isinstance(ws, WorkspaceError):
         return _error_json(ws)
-    idx = get_index(ws, include_sqlalchemy=True)
+    idx = get_index(ws, include_other_orms=True)
     ref = (args or {}).get("model", "")
     m = _find(idx, ref)
     if not m:
         raise ValueError(f"model {ref!r} not found")
     out: dict[str, Any] = {"outbound": [], "inbound": []}
-    if m.orm == "sqlalchemy":
+    if m.orm != "django":
         out["relationships"] = [r.to_dict() for r in m.relationships]
     for f in m.all_fields():
         if f.is_relation:
@@ -203,7 +203,14 @@ def _tool_find_relations(args: dict[str, Any]) -> str:
     known_apps = workspace_app_names(idx)
     for app in idx.apps:
         for other in app.models:
-            if other is m:
+            if (other.orm == "prisma") != (m.orm == "prisma"):
+                continue
+            # A Prisma model that points at itself is inbound as well.
+            if other is m and m.orm != "prisma":
+                continue
+            # Every Prisma schema is an app of its own and never refers to
+            # another one, even when that one has a model of the same name.
+            if m.orm == "prisma" and app.name != target_app:
                 continue
             for f in other.all_fields():
                 if not f.is_relation:
@@ -249,7 +256,7 @@ def _tool_er_diagram(args: dict[str, Any]) -> str:
     ws = _resolve(args)
     if isinstance(ws, WorkspaceError):
         return _error_json(ws)
-    idx = get_index(ws, include_sqlalchemy=True)
+    idx = get_index(ws, include_other_orms=True)
     fmt = ((args or {}).get("diagram_format") or "mermaid").lower()
     if fmt == "mermaid":
         return _build_mermaid(idx)
@@ -451,16 +458,16 @@ def _tool_impact(args: dict[str, Any]) -> str:
 
 _WORKSPACE_HINT = (
     " Optional 'workspace_root' argument overrides the ORM_LENS_ROOT "
-    "env var and current directory — pass the absolute path to your Django "
-    "project root (the directory containing manage.py)."
+    "env var and current directory — pass the absolute path to your "
+    "project root (the directory containing manage.py, alembic.ini or prisma/)."
 )
 
 TOOLS: dict[str, dict[str, Any]] = {
     "list_apps": {
         "handler": _tool_list_apps,
         "description": (
-            "List every Django app (and every package holding SQLAlchemy models) "
-            "in the workspace with model counts." + _WORKSPACE_HINT
+            "List every Django app, every package holding SQLAlchemy models "
+            "and every Prisma schema in the workspace with model counts." + _WORKSPACE_HINT
         ),
     },
     "list_models": {
@@ -473,8 +480,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_describe_model,
         "description": (
             "Full JSON detail for one model: fields, relations, Meta, base "
-            "classes, file path. SQLAlchemy models also carry orm, tableName "
-            "and relationships (with their lazy loader)." + _WORKSPACE_HINT
+            "classes, file path. SQLAlchemy and Prisma models also carry orm, "
+            "tableName and relationships (SQLAlchemy ones with their lazy "
+            "loader); Prisma fields also carry nullable, primaryKey and, for "
+            "a foreign key, keyColumns and references." + _WORKSPACE_HINT
         ),
     },
     "find_relations": {

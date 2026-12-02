@@ -1,9 +1,10 @@
-"""Data classes for parsed Django and SQLAlchemy models.
+"""Data classes for parsed models, whichever ORM declares them.
 
 Mirrors the TypeScript ``types.ts`` shape so the CLI and the VS Code
-extension emit the same camelCase JSON schema. SQLAlchemy models reuse the
-same classes with ``orm = "sqlalchemy"``; the keys only they carry are added
-to their JSON, so a Django model serializes exactly as before.
+extension emit the same camelCase JSON schema. Models of the other ORMs in
+:data:`ORM_LABELS` reuse the same classes with their own ``orm``; the keys
+only they carry are added to their JSON, so a Django model serializes
+exactly as before.
 """
 
 from __future__ import annotations
@@ -14,6 +15,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 RelationKind = Literal["ForeignKey", "ManyToManyField", "OneToOneField"]
+
+#: Every supported ORM and the name shown for it, in display order.
+ORM_LABELS = {"django": "Django", "sqlalchemy": "SQLAlchemy", "prisma": "Prisma"}
 
 
 @dataclass
@@ -34,6 +38,18 @@ class ParsedField:
     the class declares itself."""
     declaration_file: str | None = field(default=None, repr=False, compare=False)
     """Source module for resolving class references in inherited fields."""
+    nullable: bool | None = None
+    """Whether the column is optional, for the parsers that record it
+    (Prisma). ``None``, and left out of the JSON, for the others."""
+    primary_key: bool = False
+    """Part of the primary key, for the parsers that record it here (Prisma).
+    Django and SQLAlchemy keep ``primary_key=True`` in :attr:`args`."""
+    key_columns: tuple[str, ...] = ()
+    """All columns of the foreign key, in order, for the parsers that record
+    them (Prisma). Two keys on one column have a row each, so the row's name
+    is not always one of them."""
+    references: tuple[str, ...] = ()
+    """Columns of the related model that :attr:`key_columns` point at."""
 
     def to_dict(self) -> dict:
         out = {
@@ -53,12 +69,20 @@ class ParsedField:
             out["relatedName"] = self.related_name
         if self.through_model is not None:
             out["throughModel"] = self.through_model
+        if self.nullable is not None:
+            out["nullable"] = self.nullable
+        if self.primary_key:
+            out["primaryKey"] = True
+        if self.key_columns:
+            out["keyColumns"] = list(self.key_columns)
+        if self.references:
+            out["references"] = list(self.references)
         return out
 
 
 @dataclass
 class ParsedRelationship:
-    """A SQLAlchemy ``relationship()`` attribute.
+    """A SQLAlchemy ``relationship()`` attribute or a Prisma relation field.
 
     A navigation attribute, not a column: the foreign key lives on a
     :class:`ParsedField`. Kept apart from :attr:`ParsedModel.fields` so the
@@ -70,8 +94,8 @@ class ParsedRelationship:
     target: str | None
     """Class name of the related model, as written (``"Address"``)."""
     line_number: int
-    lazy: str = "select"
-    """Loader strategy: ``select`` (SQLAlchemy's default), ``selectin``,
+    lazy: str | None = "select"
+    """SQLAlchemy loader strategy (``None`` for other ORMs): ``select`` (SQLAlchemy's default), ``selectin``,
     ``joined``, ``subquery``, ``immediate``, ``raise``, ``raise_on_sql``,
     ``noload``, ``dynamic`` or ``write_only``."""
     collection: bool | None = None
@@ -91,8 +115,9 @@ class ParsedRelationship:
             "name": self.name,
             "target": self.target,
             "lineNumber": self.line_number,
-            "lazy": self.lazy,
         }
+        if self.lazy is not None:
+            out["lazy"] = self.lazy
         if self.collection is not None:
             out["collection"] = self.collection
         if self.secondary is not None:
@@ -134,13 +159,15 @@ class ParsedModel:
     :meth:`all_fields`, because they describe the table.
     """
     orm: str = "django"
-    """``"django"`` or ``"sqlalchemy"``."""
+    """A key of :data:`ORM_LABELS`."""
     table_name: str | None = None
-    """SQLAlchemy only: the mapped table, from ``__tablename__``, the naming
-    rule of the declarative base, or the parent's table under single-table
-    inheritance. ``None`` when the source does not determine it."""
+    """The mapped table; not set for Django. SQLAlchemy: ``__tablename__``,
+    the naming rule of the declarative base, or the parent's table under
+    single-table inheritance, and ``None`` when the source does not determine
+    it. Prisma: ``@@map``, or the model name."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
-    """SQLAlchemy only: ``relationship()`` attributes, own and inherited."""
+    """Attributes that lead to other models without being columns:
+    SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
     removed_fields: list[str] = field(default_factory=list)
     """Names the class body sets to ``None``, which removes a field inherited
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
@@ -231,8 +258,8 @@ class WorkspaceIndex:
         return sum(len(a.models) for a in self.apps)
 
     def only(self, orm: str) -> WorkspaceIndex:
-        """A copy holding just the models of one ORM (``"django"`` or
-        ``"sqlalchemy"``); apps left without models are dropped."""
+        """A copy holding just the models of one ORM (a key of
+        :data:`ORM_LABELS`); apps left without models are dropped."""
         apps: list[ParsedApp] = []
         for app in self.apps:
             models = [m for m in app.models if m.orm == orm]
@@ -254,18 +281,18 @@ def find_user_model(index: WorkspaceIndex) -> ParsedModel | None:
 
     Heuristic: 1) first model whose bases include ``AbstractUser`` /
     ``AbstractBaseUser`` (dotted or bare); 2) fall back to any model named
-    ``User``; 3) ``None`` if nothing matches. Used to resolve
+    ``User``; 3) ``None`` if nothing matches. A Prisma model is never the
+    Django user, even in a repository that has both. Used to resolve
     ``settings.AUTH_USER_MODEL`` references across parser/signals/query layers.
     """
-    for app in index.apps:
-        for m in app.models:
-            for b in m.base_classes:
-                if b.split(".")[-1] in _USER_BASE_MARKERS:
-                    return m
-    for app in index.apps:
-        for m in app.models:
-            if m.name == "User":
+    models = [m for app in index.apps for m in app.models if getattr(m, "orm", "django") != "prisma"]
+    for m in models:
+        for b in m.base_classes:
+            if b.split(".")[-1] in _USER_BASE_MARKERS:
                 return m
+    for m in models:
+        if m.name == "User":
+            return m
     return None
 
 
@@ -373,8 +400,16 @@ def workspace_app_names(index: WorkspaceIndex) -> set[str]:
     ``wagtailimages``). Comparing the label against these names says whether
     it names a workspace app at all, which is what
     :func:`relation_points_at` needs to decide whether the label can filter.
+
+    Prisma schemas are left out: a Python relation never names one, so a
+    schema in a directory called ``wagtailimages`` must not make that label
+    look like an app of its own.
     """
-    return {app.name for app in index.apps}
+    return {
+        app.name
+        for app in index.apps
+        if not app.models or any(getattr(m, "orm", "django") != "prisma" for m in app.models)
+    }
 
 
 def relation_points_at(

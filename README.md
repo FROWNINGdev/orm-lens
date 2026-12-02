@@ -408,6 +408,19 @@ Tuned against Superset, Airflow, Prefect, Polar, Dispatch, Mealie, CTFd, Redash 
 
 <br/>
 
+## 🧪 Prisma, for Node and TypeScript projects (preview)
+
+The CLI and the MCP server also read Prisma schemas, including ones split over several files. They don't need Node, the Prisma CLI or a database.
+
+```bash
+uvx orm-lens scan -f table     # every model in your .prisma files
+uvx orm-lens er -f mermaid     # ER diagram, with what each relation does on delete
+```
+
+Checked on Cal.com, Documenso, Formbricks, Dub, Langfuse, Umami, Hoppscotch and Trigger.dev: all 547 models and 862 foreign keys were found. Details: [Prisma schemas](docs/rules/prisma.md).
+
+<br/>
+
 ## 🤖 For terminals and AI coding agents
 
 The same parser that powers the VS Code extension ships as a standalone Python package — with an optional **MCP (Model Context Protocol) server** so any MCP-compatible AI agent can navigate your Django schema without importing Django or booting your app.
@@ -538,7 +551,7 @@ The comment goes up **before** the job fails, so a blocked PR still explains why
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.7
+    rev: py-v1.18.8
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
@@ -573,11 +586,11 @@ repos:
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.7/templates/migration-risk.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.8/templates/migration-risk.yml
     inputs:
       path: backend            # project root, relative to the repository
       # severity: warning      # report warnings too; critical findings still fail the job
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.7/templates/nplusone.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.8/templates/nplusone.yml
 ```
 
 Or write the job yourself:

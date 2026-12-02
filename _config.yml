@@ -160,6 +160,11 @@ defaults:
     values:
       title: "SQLAlchemy models: ER diagrams and N+1 (preview)"
       description: "ER diagrams, model listing and N+1 detection for SQLAlchemy 2.0, Flask-SQLAlchemy and SQLModel models, read statically. Nothing is imported."
+  - scope:
+      path: "docs/rules/prisma.md"
+    values:
+      title: "Prisma schema ER diagrams and models (preview)"
+      description: "List Prisma models and draw ER diagrams from .prisma files, including multi-file schemas. No Node, Prisma CLI or database needed."
 
 # jekyll-sitemap publishes /sitemap.xml, the file search consoles take to
 # discover and recrawl the site. jekyll-seo-tag is named explicitly rather than

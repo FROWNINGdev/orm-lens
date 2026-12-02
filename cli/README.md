@@ -17,6 +17,10 @@ Flask-SQLAlchemy and SQLModel models, and `migration-risk` reads Alembic
 revisions — see [SQLAlchemy models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sqlalchemy.md)
 and [Alembic rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/alembic.md).
 
+Prisma (preview): `scan`, `list`, `describe`, `hover` and `er` read `.prisma`
+schemas, with no Node or Prisma CLI — see
+[Prisma schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/prisma.md).
+
 Listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.FROWNINGdev/orm-lens`.
 
 Ships with a zero-dependency parser, a JSON/Markdown/table CLI, and an optional
@@ -185,7 +189,7 @@ pre-commit users get two ready-made hooks:
 ```yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.7
+    rev: py-v1.18.8
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk

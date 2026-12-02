@@ -7,12 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
+  the matching MCP tools now read `.prisma` files, including schemas split
+  over several files, without Node, the Prisma CLI or a database. Foreign
+  keys show what happens on delete, using Prisma's default when `onDelete`
+  isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
+  and the JSON for Django and SQLAlchemy models is unchanged. See
+  [Prisma schemas](docs/rules/prisma.md).
+
 ### Fixed
 
 - **parser: custom django-taggit tag and through models are recognized.**
   Models built on the `taggit.models` bases include the inherited
   `TagBase.name` and `TagBase.slug`, so `drift` no longer reports those
   columns as missing from the model. Fixes #405 (#418).
+
+## [py-1.18.8] - 2026-12-01
+
+> Fewer false drift reports, and more third-party fields recognised.
+
+### Fixed
+
+- **migration-risk: replay the effective operations assignment.** Respect the
+  final assigned list, including annotated assignments, so overwritten operations
+  do not produce findings or hide later varchar narrowing. Annotation-only
+  declarations retain the previous value; assignments that build on earlier
+  operations retain their findings. Fixes #452 (#453).
+
+- **nplusone: actionable advice for cache-bypassing related-manager calls.**
+  Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
+  and reading the stored list. Other cache-bypassing calls suggest moving or
+  batching the per-row operation. Related-manager querysets passed directly to
+  Django's `Subquery` or `Exists` are no longer flagged. Fixes #443
+  (#450).
+
+- **drift: annotated migration operation lists are replayed.** Declaring
+  `operations: list` or `operations: ClassVar[list]` with a value no longer
+  causes false missing-migration findings. Fixes #455 (#467).
+
+- **parser: recognize directly imported GeoDjango fields.** Spatial fields
+  such as `PointField` and `PolygonField` appear in scans and no longer cause
+  false extra-column reports in drift checks. Fixes #461
+  (#464).
+
+- **drift: `state_operations` passed to `RunSQL` are replayed.** `RunSQL`
+  takes `state_operations` (third positional argument) to tell Django what its
+  raw SQL changed, but only `SeparateDatabaseAndState` was read. A field
+  removed that way was still reported as "migrated but no longer declared".
+  Fixes #454 (#465).
+
+- **parser: django-annoying's `AutoOneToOneField` is read as a one-to-one
+  relation.** The field was skipped, so `drift` reported an extra column and
+  `cascade` missed the rows deleted with the target. The TypeScript and Python
+  parsers both map it to `OneToOneField`. Fixes #457
+  (#466).
+
+- **drift: django-simple-history models are no longer reported as stale tables.**
+  An undeclared model with `history_id`, `history_date` and `history_type` is skipped,
+  whatever its name. Fixes #456 (#468).
+
+- **parser: fields inherited from `AbstractAPIKey` are known.** Models that extend
+  djangorestframework-api-key's `AbstractAPIKey` no longer get false `drift`
+  reports for its columns. Fixes #460 (#469).
+
+- **parser: `ColorField`, `MultiSelectField` and `AutoSlugField` are fields.**
+  The field classes from django-colorfield, django-multiselectfield and
+  django-autoslug / django-extensions were skipped, so `drift` reported their
+  columns as extra. Both parsers now know the three names. Fixes #459
+  (#472).
+
+- **parser: Wagtail's `ParentalKey` and `ParentalManyToManyField` are relations.**
+  Both come from django-modelcluster and subclass `ForeignKey` and
+  `ManyToManyField`, but the parser skipped them, so they were missing from the
+  model data and `cascade`, and `drift` reported them as extra fields. They are
+  now reported as the Django field they subclass, in both parsers. A
+  `ParentalKey` without `on_delete` defaults to `CASCADE`, as django-modelcluster
+  does. The Wagtail golden snapshot gains the one `ParentalKey` it was missing.
+  Fixes #458 (#471).
+
+## [0.22.8] - 2026-12-01
+
+> More third-party and GeoDjango fields are recognised.
+
+### Fixed
+
+- **More field types are recognised.** Models now include GeoDjango fields
+  imported by name (#464), django-annoying's `AutoOneToOneField` (#466),
+  Wagtail's `ParentalKey` and `ParentalManyToManyField` (#471), and
+  `ColorField`, `MultiSelectField` and `AutoSlugField` (#472). Relation
+  fields show their target, and a `ParentalKey` without `on_delete` counts
+  as `CASCADE`.
 
 ## [py-1.18.7] - 2026-11-30
 

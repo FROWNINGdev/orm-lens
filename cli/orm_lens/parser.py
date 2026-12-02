@@ -38,6 +38,7 @@ from .models import (
     ParsedModel,
     WorkspaceIndex,
 )
+from .prisma_parser import scan_prisma_models
 from .sqlalchemy_parser import (
     declares_sqlalchemy,
     is_sqlalchemy_only_source,
@@ -57,6 +58,12 @@ TREE_FIELD_ALIASES: dict[str, str] = {
     "TreeManyToManyField": "ManyToManyField",
     # django-sortedm2m: a ManyToManyField with an ordered through table.
     "SortedManyToManyField": "ManyToManyField",
+    # django-modelcluster (Wagtail): subclasses of ForeignKey / ManyToManyField.
+    "ParentalKey": "ForeignKey",
+    "ParentalManyToManyField": "ManyToManyField",
+    # django-annoying: a OneToOneField that creates the related row on first
+    # access. Baserow ships its own field of the same name.
+    "AutoOneToOneField": "OneToOneField",
 }
 
 # ``(?:\s*\[[^\]]*\])?`` — optional PEP-695 generic type parameter list
@@ -104,6 +111,9 @@ BARE_FIELD_TYPES = "|".join(
         "IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField",
         "DateRangeField", "DateTimeRangeField",
         "CICharField", "CIEmailField", "CITextField",
+        "GeometryField", "PointField", "LineStringField", "PolygonField",
+        "MultiPointField", "MultiLineStringField", "MultiPolygonField",
+        "GeometryCollectionField", "RasterField",
         "FileField", "ImageField", "FilePathField",
         "GenericIPAddressField",
         "AutoField", "BigAutoField", "SmallAutoField",
@@ -116,9 +126,14 @@ BARE_FIELD_TYPES = "|".join(
         # has to be known here.
         "I18nCharField", "I18nTextField",  # django-i18nfield
         "SortedManyToManyField",  # django-sortedm2m
+        "ParentalKey", "ParentalManyToManyField",  # django-modelcluster (Wagtail)
+        "AutoOneToOneField",  # django-annoying
         "PhoneNumberField",  # django-phonenumber-field
         "CountryField",  # django-countries
         "VectorField", "HalfVectorField", "SparseVectorField",  # pgvector
+        "ColorField",  # django-colorfield
+        "MultiSelectField",  # django-multiselectfield
+        "AutoSlugField",  # django-autoslug, django-extensions
     ]
 )
 _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
@@ -517,6 +532,62 @@ def _extract_on_delete(args_block: str, positional: bool = True) -> str | None:
     if name:
         return name.rsplit(".", 1)[-1]
     return None
+
+
+def _has_on_delete_arg(args_block: str, positional: bool = True) -> bool:
+    """True when the call passes ``on_delete``, by keyword or in slot 1.
+
+    Presence is separate from readability: ``on_delete=policies["x"]`` is
+    present even though :func:`_extract_on_delete` cannot name it.
+    """
+    posargs, kwargs = _parse_call_args(args_block)
+    if posargs is None or kwargs is None:
+        if re.search(r"\bon_delete\s*=", args_block):
+            return True
+        return positional and _count_positional_args(args_block) >= 2
+    return "on_delete" in kwargs or (positional and len(posargs) >= 2)
+
+
+def _count_positional_args(args_block: str) -> int:
+    """Top-level positional arguments in raw call text (regex-path helper).
+
+    Comments are dropped; quoted text is kept so its commas and ``#`` do not
+    split or truncate an argument.
+    """
+    depth, quote = 0, ""
+    parts: list[str] = [""]
+    k = 0
+    while k < len(args_block):
+        ch = args_block[k]
+        step = 1
+        if quote:
+            if ch == "\\":
+                step = 2
+            elif args_block.startswith(quote, k):
+                step = len(quote)
+                quote = ""
+        elif ch in "'\"":
+            quote = ch * 3 if args_block.startswith(ch * 3, k) else ch
+            step = len(quote)
+        elif ch == "#":
+            eol = args_block.find("\n", k)
+            k = len(args_block) if eol == -1 else eol
+            continue
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append("")
+            k += 1
+            continue
+        parts[-1] += args_block[k : k + step]
+        k += step
+    return sum(
+        1
+        for part in parts
+        if part.strip() and not re.match(r"\s*(?:\*|\w+\s*=(?!=))", part)
+    )
 
 
 def _extract_related_name(args_block: str) -> str | None:
@@ -1145,8 +1216,14 @@ def _collect_defs(
                         if ftype == "TaggableManager"
                         else _extract_related(inner)
                     )
+                    positional_od = relation_kind != "ManyToManyField"
                     parsed_field.on_delete = _extract_on_delete(
-                        inner, positional=relation_kind != "ManyToManyField"
+                        inner, positional=positional_od
+                    ) or (
+                        "CASCADE"
+                        if ftype == "ParentalKey"
+                        and not _has_on_delete_arg(inner, positional_od)
+                        else None
                     )
                     parsed_field.related_name = _extract_related_name(inner)
                     if relation_kind == "ManyToManyField":
@@ -1437,6 +1514,7 @@ _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "treebeard.ns_tree": ("NS_Node",),
     "treebeard.al_tree": ("AL_Node",),
     "django_softdelete.models": ("SoftDeleteModel",),
+    "rest_framework_api_key.models": ("AbstractAPIKey",),
 }
 
 
@@ -1557,6 +1635,15 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
         _django_field("deleted_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
         _django_field("restored_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
         _django_field("transaction_id", "UUIDField", "blank=True, null=True", "SoftDeleteModel"),
+    ),
+    ("rest_framework_api_key.models", "AbstractAPIKey"): (
+        _django_field("id", "CharField", "max_length=150, unique=True, primary_key=True, editable=False", "AbstractAPIKey"),
+        _django_field("prefix", "CharField", "max_length=8, unique=True, editable=False", "AbstractAPIKey"),
+        _django_field("hashed_key", "CharField", "max_length=150, editable=False", "AbstractAPIKey"),
+        _django_field("created", "DateTimeField", "auto_now_add=True, db_index=True", "AbstractAPIKey"),
+        _django_field("name", "CharField", "max_length=50, blank=False, default=None", "AbstractAPIKey"),
+        _django_field("revoked", "BooleanField", "blank=True, default=False", "AbstractAPIKey"),
+        _django_field("expiry_date", "DateTimeField", "blank=True, null=True", "AbstractAPIKey"),
     ),
     ("taggit.models", "TagBase"): (
         _django_field("name", "CharField", "max_length=100, unique=True", "TagBase"),
@@ -2627,6 +2714,7 @@ def scan_workspace(
     root: str,
     exclude_globs: Sequence[str] = DEFAULT_EXCLUDES,
     include_sqlalchemy: bool = False,
+    include_other_orms: bool = False,
 ) -> WorkspaceIndex:
     """Walk ``root``, parse every ``models.py`` (or ``models/*.py``), return an index.
 
@@ -2642,6 +2730,9 @@ def scan_workspace(
     (drift, blast radius, cascade, signals, ...) must never see them. A
     ``models.py`` that is SQLAlchemy code without a Django import is never
     read as Django models, whichever way the flag is set.
+
+    ``include_other_orms`` adds the models of every other supported ORM:
+    SQLAlchemy as above, and Prisma schemas (``orm = "prisma"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2683,6 +2774,7 @@ def scan_workspace(
     # Finding SQLAlchemy models means reading every file, which a big Django
     # project should not pay for: look only when there are no Django models
     # or the project declares SQLAlchemy.
+    include_sqlalchemy = include_sqlalchemy or include_other_orms
     if include_sqlalchemy and (not found or declares_sqlalchemy(root_path)):
         sa_models, sa_files = scan_sqlalchemy_models(root_path, exclude_globs)
         found = [*found, *sa_models]
@@ -2696,6 +2788,20 @@ def scan_workspace(
             app = ParsedApp(name=app_name, path=app_dir)
             apps[app_dir] = app
         app.models.append(model)
+
+    if include_other_orms:
+        # ``app.Model`` has to name one model, so a schema never shares its
+        # app name with another schema or with a Python app.
+        prisma_models, prisma_files = scan_prisma_models(
+            root_path, exclude_globs, {a.name for a in apps.values()}
+        )
+        scanned_files += prisma_files
+        for prisma_dir, model in prisma_models:
+            key = (prisma_dir, model.app_name)
+            app = apps.get(key)
+            if app is None:
+                app = apps[key] = ParsedApp(name=model.app_name, path=prisma_dir)
+            app.models.append(model)
 
     sorted_apps = sorted(apps.values(), key=lambda a: a.name)
     return WorkspaceIndex(
