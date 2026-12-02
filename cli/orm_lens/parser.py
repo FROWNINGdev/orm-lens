@@ -2800,7 +2800,16 @@ def scan_workspace(
             with_dropped[py] = (content, dropped)
         star_imports.extend(_star_imports(str(py), content))
     resolver = _WorkspaceResolver(root_path, exclude_globs)
-    resolver.source_roots = sorted(source_roots)
+    # A folder without ``__init__.py`` may be a namespace package inside the
+    # real import root, so every folder above it is a candidate too.
+    resolver.source_roots = sorted(
+        {
+            p
+            for src in source_roots
+            for p in (src, *src.parents)
+            if p == root_path or root_path in p.parents
+        }
+    )
     _restore_model_children(all_defs, with_dropped, resolver)
     all_defs.extend(_pull_star_imported_defs(star_imports, all_defs, resolver))
     resolver.index_models(all_defs)

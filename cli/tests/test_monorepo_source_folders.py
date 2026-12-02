@@ -52,6 +52,19 @@ def _job(src: str, models_text: str = CORE) -> dict[str, str]:
     }
 
 
+_EXTRA_FILES = {
+    "premium/src/extra/__init__.py": "",
+    "premium/src/extra/models.py": EXTRA,
+}
+
+
+def _export_job(files: dict[str, str]):
+    with tempfile.TemporaryDirectory() as tmp:
+        _write(Path(tmp), files)
+        index = scan_workspace(tmp)
+    return next(m for app in index.apps for m in app.models if m.name == "ExportJob")
+
+
 class SiblingSourceFolderTest(unittest.TestCase):
     def test_base_in_another_source_folder_is_found(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,25 +102,42 @@ class SiblingSourceFolderTest(unittest.TestCase):
         self.assertEqual(export.implicit_parent_links, set())
 
     def test_source_folder_above_the_importer_still_wins(self) -> None:
-        other = CORE.replace("Job", "Other")
-        with tempfile.TemporaryDirectory() as tmp:
-            _write(
-                Path(tmp),
-                {
-                    **_job("backend/src", other),
-                    **_job("premium/src"),
-                    "premium/src/extra/__init__.py": "",
-                    "premium/src/extra/models.py": EXTRA,
-                },
-            )
-            index = scan_workspace(tmp)
-        export = next(
-            m for app in index.apps for m in app.models if m.name == "ExportJob"
+        other = CORE.replace("state", "flavor")
+        export = _export_job(
+            {
+                **_job("backend/src", other),
+                **_job("premium/src"),
+                **_EXTRA_FILES,
+            }
         )
+        self.assertEqual(export.implicit_parent_links, {"job_ptr"})
         self.assertEqual(
-            Path(export.file_path).parts[-4:],
-            ("premium", "src", "extra", "models.py"),
+            Path(export.implicit_parents[0].file_path).parts[-4:],
+            ("premium", "src", "core", "models.py"),
         )
+
+    def test_base_in_a_namespace_package_is_found(self) -> None:
+        export = _export_job(
+            {
+                "backend/src/core/models.py": CORE,
+                **_EXTRA_FILES,
+            }
+        )
+        self.assertEqual(export.implicit_parent_links, {"job_ptr"})
+        self.assertEqual(
+            Path(export.implicit_parents[0].file_path).parts[-4:],
+            ("backend", "src", "core", "models.py"),
+        )
+
+    def test_two_namespace_packages_are_not_guessed(self) -> None:
+        export = _export_job(
+            {
+                "backend/src/core/models.py": CORE,
+                "other/src/core/models.py": CORE,
+                **_EXTRA_FILES,
+            }
+        )
+        self.assertEqual(export.implicit_parent_links, set())
 
 
 if __name__ == "__main__":
