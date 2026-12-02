@@ -304,6 +304,11 @@ class ReplayTest(unittest.TestCase):
                 "from helpers.ops import AddFieldIfMissing as AddIf",
                 "AddIf",
             ),
+            # An annotation without a value does not rebind the name.
+            (
+                "from helpers.ops import AddFieldIfMissing as AddIf\nAddIf: type",
+                "AddIf",
+            ),
             # Setting an attribute does not rebind the name.
             ("import helpers.ops\nhelpers.ops.flag = True", "helpers.ops.AddFieldIfMissing"),
         ]

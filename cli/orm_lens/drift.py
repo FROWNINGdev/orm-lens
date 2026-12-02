@@ -196,7 +196,12 @@ def _rebound_names(node: ast.stmt) -> list[str]:
         return [node.name]
     if isinstance(node, ast.Assign):
         targets = node.targets
-    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+    elif isinstance(node, ast.AnnAssign):
+        # ``name: type`` alone keeps whatever the name was bound to.
+        if node.value is None:
+            return []
+        targets = [node.target]
+    elif isinstance(node, ast.AugAssign):
         targets = [node.target]
     else:
         return []
