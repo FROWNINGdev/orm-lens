@@ -12,13 +12,13 @@
 | goose | `.sql` files with `-- +goose Up`, up to `-- +goose Down` | leading number |
 | dbmate | `.sql` files with `-- migrate:up`, up to `-- migrate:down` | leading number |
 
-Other `.sql` files, such as `schema.sql` or seed data, are not migrations and are not read. Neither are `node_modules`, `vendor`, `dist`, `build`, `target` and hidden directories.
+Other `.sql` files, such as `schema.sql` or seed data, are not migrations and are not read, except in `supabase/migrations`, where every `.sql` file is a migration. Neither are `node_modules`, `vendor`, `dist`, `build`, `target` and hidden directories.
 
-The MCP server accepts a workspace with SQL migrations and no Django or SQLAlchemy project when one of these files is at most four directories down: `migration_lock.toml`, `meta/_journal.json`, a Flyway or `*.up.sql` file, `.sql` files in a `migration` or `migrations` directory, or a numbered `.sql` file with a goose (`-- +goose Up`) or dbmate (`-- migrate:up`) marker. If yours is deeper, point `workspace_root` closer to it.
+The MCP server accepts a workspace with SQL migrations and no Django or SQLAlchemy project when one of these files is at most four directories down: `migration_lock.toml`, `meta/_journal.json`, a Flyway or `*.up.sql` file, `.sql` files in a `migration` or `migrations` directory, or a numbered `.sql` file with a goose (`-- +goose Up`) or dbmate (`-- migrate:up`) marker. For that marker only the first 20 numbered files of a directory are opened, and only their first 64 KiB. If yours is deeper, or its marker is further in, point `workspace_root` at the migrations directory or a directory named `migrations`.
 
 ## Dialect
 
-Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb` or `sqlite` decides, as in Mattermost's `db/migrations/mysql/`, and PostgreSQL is assumed otherwise.
+Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb`, `sqlite` or `postgres` below the scanned root decides, as in Mattermost's `db/migrations/mysql/`; the directories a project is checked out under don't count. Otherwise the SQL decides: backquoted names, `ENGINE=`, `AUTO_INCREMENT` or `MODIFY COLUMN` mean MySQL, `AUTOINCREMENT` or `PRAGMA` mean SQLite, and the dialect with the most of its own constructs wins. PostgreSQL is assumed when nothing tells.
 
 - **PostgreSQL** (also CockroachDB and SQL Server): every rule. CockroachDB builds indexes online, so the index rule is skipped there. The mitigations below are written for PostgreSQL: `CONCURRENTLY` and `NOT VALID` do not exist in SQL Server, where the counterparts are `CREATE INDEX ... WITH (ONLINE = ON)` (Enterprise edition and Azure SQL) and `ALTER TABLE ... WITH NOCHECK ADD CONSTRAINT`, checked later with `WITH CHECK CHECK CONSTRAINT`.
 - **MySQL and MariaDB:** a new NOT NULL column without a default gets the type's implicit default on existing rows, and InnoDB builds indexes online, so those two rules are skipped. `MODIFY` and `CHANGE` copy the table and are reported as type changes.
@@ -28,8 +28,8 @@ Prisma records the database in `migration_lock.toml` and Drizzle in its journal.
 
 Checked against 2539 real migrations: Prisma in Cal.com, Documenso, Umami, Langfuse and Trigger.dev, Drizzle in lobe-chat (PostgreSQL) and openstatus (SQLite).
 
-- The first migration of a history runs on an empty database.
-- A table created earlier in the same migration is new, and so is a table that takes its name by renaming such a table (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`). Renaming an existing table does not make it new: the lock rules still apply to it. Nobody uses a new table yet, so the lock rules skip it. If rows are inserted into it (`INSERT`, `COPY ... FROM`) before a NOT NULL column is added, that column is still critical.
+- The first migration of a history is assumed to run on an empty database, so it gets no findings. A history that starts on a database that already has rows is not covered for that first migration.
+- A table created earlier in the same migration is new, and so is a table that takes its name by renaming such a table (Prisma's SQLite redefine: `new_User` is created, filled, and renamed to `User`). Renaming an existing table does not make it new: the lock rules still apply to it. Nobody uses a new table yet, so the lock rules skip it. If rows are put into it (`INSERT`, `COPY ... FROM`, `CREATE TABLE ... AS SELECT`, `SELECT ... INTO`) before a NOT NULL column is added, that column is still critical.
 - `CREATE TABLE IF NOT EXISTS` of a table an earlier migration of the history created, and none dropped since, does nothing, so the table is not new. After a drop it creates the table again, empty. Drizzle writes every new table this way.
 - Tables in different schemas stay apart (`scratch.users` is not `users`); `public`, `dbo` and `main` are the default schema, so `"public"."User"` is `"User"`.
 - A table that is dropped or set aside (`ALTER TABLE t RENAME TO t_old`) and created again in the same migration is rebuilt, not dropped.
@@ -73,7 +73,7 @@ PostgreSQL scans the whole table under an exclusive lock to verify there are no 
 
 Most type changes rewrite the table under an exclusive lock. Some don't (a longer `varchar`, `varchar` to `text`), but the migration alone doesn't say what the old type was.
 
-**Mitigation:** Add a column of the new type, backfill, switch reads, then drop the old column.
+**Mitigation:** Add a column of the new type, write to both columns, backfill, switch reads, then drop the old column.
 
 ## sql_rename_column_breaks_running_code
 
@@ -89,7 +89,7 @@ Code still running from the previous release keeps using the old name until ever
 
 Code still running from the previous release keeps querying the old name.
 
-**Mitigation:** Create the new table or a view under the new name, migrate readers, then drop the old one.
+**Mitigation:** Create the new table, backfill it, write to both tables, switch reads, then drop the old one.
 
 ## sql_drop_column_breaks_running_code
 
@@ -113,7 +113,7 @@ The previous release still queries the table, so every remaining instance fails 
 
 The index is built while writes are blocked, and existing duplicates make it fail. `ADD CONSTRAINT ... USING INDEX` reuses an index that is already built and is not reported.
 
-**Mitigation:** For `UNIQUE` and `PRIMARY KEY`, `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ADD CONSTRAINT ... USING INDEX`. `USING INDEX` does not work for `EXCLUDE`: its index is always built under the lock, so add it while the table is small or writes can wait.
+**Mitigation:** For `UNIQUE` and `PRIMARY KEY`, `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ADD CONSTRAINT ... USING INDEX`. For a primary key, set NOT NULL on its columns first (backfilled and checked as in `sql_set_not_null_scans_table`): otherwise attaching the index scans the table under the lock. `USING INDEX` does not work for `EXCLUDE`: its index is always built under the lock, so add it while the table is small or writes can wait.
 
 ## sql_add_foreign_key_validates_rows
 

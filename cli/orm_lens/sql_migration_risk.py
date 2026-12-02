@@ -10,8 +10,9 @@ The rules are the Alembic rules (:mod:`.alembic_risk`) spelled in SQL, with
 the same severities: only an operation that fails for certain on a table with
 rows is critical, everything else is a warning. Where engines differ the
 dialect decides: the migration tool records it (``migration_lock.toml``, the
-Drizzle journal) or the directory names it (``migrations/mysql``), and
-PostgreSQL is assumed otherwise.
+Drizzle journal), a directory below the scanned root names it
+(``migrations/mysql``), or the SQL shows it (backquotes and ``ENGINE=`` are
+MySQL, ``AUTOINCREMENT`` is SQLite); PostgreSQL is assumed otherwise.
 
 Precision rules, as for Alembic: a table created earlier in the same
 migration is empty, the first migration of a history runs on an empty
@@ -23,6 +24,7 @@ SQLite "redefine" (create ``new_t``, copy, drop ``t``, rename ``new_t`` to
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -83,13 +85,49 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _dialect_from_path(directory: Path) -> str:
-    parts = {p.lower() for p in directory.parts}
+def _dialect_from_path(directory: Path, root: Path) -> str | None:
+    """The dialect a directory name gives, if any. Only the scanned tree
+    counts, with the root's own name (``--path db/migrations/mysql``): the
+    directories a project happens to be checked out under don't."""
+    try:
+        below = directory.relative_to(root).parts
+    except ValueError:
+        below = ()
+    parts = {p.lower() for p in (root.name, *below)}
     if parts & {"mysql", "mariadb"}:
         return MYSQL
     if parts & {"sqlite", "sqlite3"}:
         return SQLITE
-    return POSTGRESQL
+    if parts & {"postgres", "postgresql"}:
+        return POSTGRESQL
+    return None
+
+
+_DIALECT_HINTS = {
+    MYSQL: re.compile(
+        r"`[^`\n]+`|\bENGINE\s*=|\bAUTO_INCREMENT\b|\bUNSIGNED\b|\bMODIFY\s+COLUMN\b"
+        r"|\bCHANGE\s+COLUMN\b|\bDEFAULT\s+CHARSET\b",
+        re.I,
+    ),
+    SQLITE: re.compile(r"\bAUTOINCREMENT\b|\bPRAGMA\b|\bWITHOUT\s+ROWID\b", re.I),
+    POSTGRESQL: re.compile(
+        r"\b(?:BIG|SMALL)?SERIAL\b|::\s*\w|\bJSONB\b|\bTIMESTAMPTZ\b|\bCREATE\s+EXTENSION\b"
+        r"|\$\$|\bCONCURRENTLY\b|\bUSING\s+(?:GIN|GIST|BRIN)\b",
+        re.I,
+    ),
+}
+
+
+def _dialect_from_sql(migrations: list[_Migration]) -> str:
+    """The dialect the SQL itself shows, for a history no tool file or
+    directory name places: the one with the most of its own constructs,
+    PostgreSQL when none shows."""
+    text = "\n".join(m.text for m in migrations)
+    counts = {dialect: len(hint.findall(text)) for dialect, hint in _DIALECT_HINTS.items()}
+    best = max(counts.values())
+    if best == 0 or counts[POSTGRESQL] == best:
+        return POSTGRESQL
+    return MYSQL if counts[MYSQL] == best else SQLITE
 
 
 def _version_key(name: str) -> tuple:
@@ -98,7 +136,9 @@ def _version_key(name: str) -> tuple:
     return (int(m.group(1)) if m else float("inf"), name)
 
 
-def _prisma_history(directory: Path, filenames: list[str], dirnames: list[str]) -> _History | None:
+def _prisma_history(
+    directory: Path, filenames: list[str], dirnames: list[str], root: Path
+) -> _History | None:
     provider = ""
     if "migration_lock.toml" in filenames:
         lock = _read(directory / "migration_lock.toml") or ""
@@ -115,11 +155,13 @@ def _prisma_history(directory: Path, filenames: list[str], dirnames: list[str]) 
         return None
     if not provider and directory.name != "migrations":
         return None
-    dialect = _DIALECTS.get(provider) or _dialect_from_path(directory)
+    dialect = (
+        _DIALECTS.get(provider) or _dialect_from_path(directory, root) or _dialect_from_sql(migrations)
+    )
     return _History("prisma", dialect, provider in _ONLINE_INDEX_PROVIDERS, migrations)
 
 
-def _drizzle_history(meta_dir: Path) -> _History | None:
+def _drizzle_history(meta_dir: Path, root: Path) -> _History | None:
     raw = _read(meta_dir / "_journal.json")
     if raw is None:
         return None
@@ -141,7 +183,7 @@ def _drizzle_history(meta_dir: Path) -> _History | None:
     if not migrations:
         return None
     raw_dialect = str(journal.get("dialect") or "").lower()
-    dialect = _DIALECTS.get(raw_dialect) or _dialect_from_path(folder)
+    dialect = _DIALECTS.get(raw_dialect) or _dialect_from_path(folder, root) or _dialect_from_sql(migrations)
     return _History("drizzle", dialect, False, migrations)
 
 
@@ -162,39 +204,46 @@ def _flyway_key(name: str) -> tuple:
     return tuple(int(p) for p in re.split(r"[._]", m.group(1))) if m else ()
 
 
-def _flyway_location(directory: Path) -> Path:
-    """Flyway scans a location recursively: ``db/migration/releases/V2__x.sql``
-    belongs to the same history as ``db/migration/V1__init.sql``."""
-    for candidate in (directory, *directory.parents):
-        if candidate.name.lower() in ("migration", "migrations"):
-            return candidate
-    return directory
-
-
 def _merge_flyway(histories: list[_History]) -> list[_History]:
-    merged: dict[Path, _History] = {}
+    """Flyway scans a location recursively, so ``db/migration/releases/V2__x.sql``
+    belongs to the history of ``db/migration/V1__init.sql``. Sibling folders
+    (``db/migration/mysql`` and ``db/migration/postgresql``, one per vendor)
+    stay apart: a history joins an earlier one only when that one's directory
+    holds it. ``os.walk`` goes top-down, so a parent always comes first."""
+    roots: list[tuple[Path, _History]] = []
     out: list[_History] = []
     for history in histories:
         if history.tool != "flyway":
             out.append(history)
             continue
-        location = _flyway_location(history.migrations[0].path.parent)
-        if location in merged:
-            merged[location].migrations.extend(history.migrations)
+        directory = history.migrations[0].path.parent
+        parent = next((h for d, h in roots if d in directory.parents), None)
+        if parent is not None:
+            parent.migrations.extend(history.migrations)
         else:
-            merged[location] = history
+            roots.append((directory, history))
             out.append(history)
-    for history in merged.values():
+    for _, history in roots:
         history.migrations.sort(key=lambda m: _flyway_key(m.path.name))
     return out
 
 
-def _file_histories(directory: Path, filenames: list[str]) -> list[_History]:
+def _file_histories(directory: Path, filenames: list[str], root: Path) -> list[_History]:
     """Flyway, ``*.up.sql``, Supabase, goose and dbmate files in one directory."""
+    histories = _read_file_histories(directory, filenames)
+    named = _dialect_from_path(directory, root)
+    for history in histories:
+        if history.tool != "supabase":
+            history.dialect = named or _dialect_from_sql(history.migrations)
+    return histories
+
+
+def _read_file_histories(directory: Path, filenames: list[str]) -> list[_History]:
     sql_files = sorted(f for f in filenames if f.lower().endswith(".sql"))
     if not sql_files:
         return []
-    dialect = _dialect_from_path(directory)
+    # Set by _file_histories once the files are read.
+    dialect = POSTGRESQL
     parts = [p.lower() for p in directory.parts]
     if len(parts) >= 2 and parts[-1] == "migrations" and parts[-2] == "supabase":
         history = _History("supabase", POSTGRESQL, False)
@@ -251,7 +300,7 @@ def _iter_histories(root: Path) -> list[_History]:
             dirnames[:] = []
             continue
         if directory.name == "meta" and "_journal.json" in filenames:
-            drizzle = _drizzle_history(directory)
+            drizzle = _drizzle_history(directory, root)
             if drizzle is not None:
                 histories.append(drizzle)
             continue
@@ -259,7 +308,7 @@ def _iter_histories(root: Path) -> list[_History]:
             directory.name == "migrations"
             and any((directory / d / "migration.sql").is_file() for d in dirnames)
         ):
-            prisma = _prisma_history(directory, filenames, dirnames)
+            prisma = _prisma_history(directory, filenames, dirnames, root)
             if prisma is not None:
                 histories.append(prisma)
                 # Its migration folders are read already.
@@ -268,7 +317,7 @@ def _iter_histories(root: Path) -> list[_History]:
         if (directory / "meta" / "_journal.json").is_file():
             # Drizzle's SQL files are read through the journal, in its order.
             continue
-        histories.extend(_file_histories(directory, filenames))
+        histories.extend(_file_histories(directory, filenames, root))
     return _merge_flyway(histories)
 
 
@@ -336,8 +385,12 @@ def _blank(segment: str) -> str:
     return re.sub(r"[^\n]", " ", segment)
 
 
-def _split(text: str, base: int = 0) -> list[_Statement]:
-    """Top-level statements, split on ``;`` outside strings and comments."""
+def _split(text: str, base: int = 0, backslash_escapes: bool = False) -> list[_Statement]:
+    """Top-level statements, split on ``;`` outside strings and comments.
+
+    A backslash escapes a quote in PostgreSQL's ``E'...'`` strings, and in
+    every MySQL string (``backslash_escapes``).
+    """
     out: list[_Statement] = []
     masked: list[str] = []
     start = 0
@@ -362,7 +415,7 @@ def _split(text: str, base: int = 0) -> list[_Statement]:
             masked.append(_blank(text[i:j]))
             i = j
         elif c == "'":
-            escapes = i > 0 and text[i - 1] in "eE"
+            escapes = backslash_escapes or (i > 0 and text[i - 1] in "eE")
             j = i + 1
             while j < n:
                 if text[j] == "'":
@@ -473,6 +526,12 @@ def _split_top_level(clause: str) -> list[str]:
     return parts
 
 
+_AS_QUERY_RE = re.compile(r"\bAS\s*\(?\s*(?:SELECT|WITH|TABLE|VALUES)\b", re.I)
+_SELECT_INTO_RE = re.compile(
+    rf"^SELECT\b.*?\bINTO\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?(?:TABLE\s+)?"
+    rf"(?!OUTFILE\b|DUMPFILE\b)({_NAME})\s+FROM\b",
+    re.I | re.S,
+)
 _CREATE_TABLE_RE = re.compile(
     rf"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?"
     rf"TABLE\s+(IF\s+NOT\s+EXISTS\s+)?({_NAME})",
@@ -534,21 +593,19 @@ class _Op:
     detail: str = ""
 
 
-def _line_of(text: str, offset: int) -> int:
-    return text.count("\n", 0, offset) + 1
-
-
-def _ops(text: str) -> list[_Op]:
+def _ops(text: str, backslash_escapes: bool = False) -> list[_Op]:
     """Every schema operation in one migration, in file order."""
     ops: list[_Op] = []
-    for stmt in _split(text):
-        _collect(text, stmt, ops)
+    # Found once, so a seed file of many statements is not rescanned for each.
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    for stmt in _split(text, 0, backslash_escapes):
+        _collect(newlines, stmt, ops, backslash_escapes)
     return ops
 
 
-def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
+def _collect(newlines: list[int], stmt: _Statement, ops: list[_Op], backslash_escapes: bool) -> None:
     sql = _collapse(stmt.masked)
-    line = _line_of(text, stmt.offset)
+    line = bisect.bisect_left(newlines, stmt.offset) + 1
     if _DO_RE.match(sql):
         # Drizzle wraps foreign keys in DO $$ BEGIN ... EXCEPTION ... END $$.
         m = _DOLLAR_TAG_RE.search(stmt.raw)
@@ -563,12 +620,22 @@ def _collect(text: str, stmt: _Statement, ops: list[_Op]) -> None:
         cut = re.search(r"\bEXCEPTION\b|\bEND\s*;?\s*$", inner, re.I)
         if cut is not None:
             inner = inner[: cut.start()]
-        for sub in _split(inner, stmt.offset + body_start):
-            _collect(text, sub, ops)
+        for sub in _split(inner, stmt.offset + body_start, backslash_escapes):
+            _collect(newlines, sub, ops, backslash_escapes)
         return
     m = _CREATE_TABLE_RE.match(sql)
     if m:
-        ops.append(_Op("create_table", line, _table(m.group(2)), detail="if_not_exists" if m.group(1) else ""))
+        table = _table(m.group(2))
+        ops.append(_Op("create_table", line, table, detail="if_not_exists" if m.group(1) else ""))
+        # CREATE TABLE ... AS SELECT copies rows into the new table.
+        if _AS_QUERY_RE.search(sql, m.end()):
+            ops.append(_Op("fill", line, table))
+        return
+    m = _SELECT_INTO_RE.match(sql)
+    if m:
+        table = _table(m.group(1))
+        ops.append(_Op("create_table", line, table))
+        ops.append(_Op("fill", line, table))
         return
     m = _CREATE_INDEX_RE.match(sql)
     if m:
@@ -701,7 +768,7 @@ def _analyze_migration(
     """Findings for one migration. ``known`` holds the tables earlier
     migrations of the history created, and is brought up to date."""
     known = set() if known is None else known
-    ops = _ops(migration.text)
+    ops = _ops(migration.text, history.dialect == MYSQL)
     dialect = history.dialect
     created: set[str] = set()  # new in this migration, so nobody uses it yet
     filled: set[str] = set()  # new, but rows were inserted
@@ -803,7 +870,8 @@ def _analyze_migration(
                 history, migration, op, "ALTER COLUMN", "sql_alter_column_type_rewrites",
                 f"Changes the type of '{t}.{op.column}'; most type changes rewrite the table under "
                 f"an exclusive lock.",
-                "Add a column of the new type, backfill, switch reads, then drop the old column.",
+                "Add a column of the new type, write to both columns, backfill, switch reads, "
+                "then drop the old column.",
             ))
         elif op.kind == "rename_column":
             findings.append(_risk(
@@ -850,7 +918,8 @@ def _analyze_migration(
                 history, migration, op, "RENAME TABLE", "sql_rename_table_breaks_running_code",
                 f"Renames '{t}' to '{op.new_name}'; code still running from the previous release "
                 f"keeps querying '{t}'.",
-                "Create the new table or a view under the new name, migrate readers, then drop the old one.",
+                "Create the new table, backfill it, write to both tables, switch reads, "
+                "then drop the old one.",
                 old_name=t,
             ))
         elif op.kind == "add_unique":
@@ -860,7 +929,8 @@ def _analyze_migration(
                 history, migration, op, "ADD CONSTRAINT", "sql_add_unique_constraint_locks_and_may_fail",
                 f"Adds a {op.detail} constraint on '{t}': the index is built while writes are blocked, "
                 f"and existing duplicates make it fail.",
-                "CREATE UNIQUE INDEX CONCURRENTLY first, then ADD CONSTRAINT ... USING INDEX.",
+                "Set NOT NULL on the key columns first if it is a primary key, then CREATE UNIQUE "
+                "INDEX CONCURRENTLY and ADD CONSTRAINT ... USING INDEX.",
             ))
         elif op.kind == "add_foreign_key":
             if dialect == SQLITE:

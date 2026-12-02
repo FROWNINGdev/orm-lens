@@ -452,7 +452,7 @@ orm-lens stats-sql                    # read-only SQL for --stats
 
 > **Alembic (preview):** `migration-risk` also checks Alembic revisions — NOT NULL without `server_default`, indexes without `CONCURRENTLY`, multiple heads and [nine more rules](docs/rules/alembic.md) — so SQLAlchemy projects without Django (FastAPI, Flask) get the same static migration review.
 
-> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from the tool's own files. Checked on 2539 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
+> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from Prisma's and Drizzle's own files, a `mysql` / `sqlite` directory, or the SQL itself. Checked on 2539 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
 
 > **Django 6.1:** `on_delete=models.DB_CASCADE` deletes child rows in the database, so their `post_delete` handlers never run. Since **py-1.13.8**, `cascade` names the handlers each `DB_CASCADE` relation skips — [why that matters and what to do](docs/articles/django-6-1-db-cascade-signals.md).
 
@@ -489,8 +489,9 @@ orm-lens mcp
 
 **Workspace resolution (py-1.3.0+).** Every tool accepts an optional
 `workspace_root` argument on the call. Resolution priority: explicit arg →
-`$ORM_LENS_ROOT` → current working directory. Invalid or non-Django
-paths return a structured envelope
+`$ORM_LENS_ROOT` → current working directory. A path that doesn't exist, or
+holds no Django, SQLAlchemy, Prisma or SQL-migration project, returns a
+structured envelope
 (`{"error": "WORKSPACE_NOT_DJANGO", "hint": "…"}`) instead of empty results,
 so the agent can self-correct. Optional sandbox via
 `ORM_LENS_ALLOWED_ROOTS` (`;`-separated on Windows, `:` elsewhere).

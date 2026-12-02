@@ -367,7 +367,8 @@ class _RevisionAnalyzer:
                 call, "alter_column", "alembic_alter_column_type_rewrites", table, column,
                 f"Changes the type of {ref}; most type changes rewrite the table under an "
                 f"exclusive lock.",
-                "Add a column of the new type, backfill, switch reads, then drop the old column.",
+                "Add a column of the new type, write to both columns, backfill, switch reads, "
+                "then drop the old column.",
             )
 
     def _check_drop_column(self, call: ast.Call, batch_table: str | None) -> None:
@@ -406,7 +407,8 @@ class _RevisionAnalyzer:
             f"Renames {_quoted(old, 'a table named at runtime')} to "
             f"{_quoted(new, 'a name chosen at runtime')}; code still running from the previous "
             f"release keeps querying {_quoted(old, 'the old name')}.",
-            "Create the new table or a view under the new name, migrate readers, then drop the old one.",
+            "Create the new table, backfill it, write to both tables, switch reads, "
+            "then drop the old one.",
             old_name=old,
         )
 
@@ -418,7 +420,8 @@ class _RevisionAnalyzer:
             call, "create_unique_constraint", "alembic_add_unique_constraint_locks_and_may_fail", table, None,
             f"Adds a unique constraint on {_quoted(table, 'a table named at runtime')}: the index is built while writes are blocked, and "
             f"existing duplicates make it fail.",
-            "CREATE UNIQUE INDEX CONCURRENTLY first, then ADD CONSTRAINT ... USING INDEX.",
+            "Set NOT NULL on the key columns first if it is a primary key, then CREATE UNIQUE "
+            "INDEX CONCURRENTLY and ADD CONSTRAINT ... USING INDEX.",
         )
 
     def _check_create_foreign_key(self, call: ast.Call, batch_table: str | None) -> None:

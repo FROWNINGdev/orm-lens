@@ -52,7 +52,7 @@ PostgreSQL scans the whole table under an exclusive lock to verify there are no 
 
 Most type changes rewrite the table under an exclusive lock.
 
-**Mitigation:** Add a column of the new type, backfill it, switch reads, then drop the old column.
+**Mitigation:** Add a column of the new type, write to both columns, backfill it, switch reads, then drop the old column.
 
 ## alembic_rename_column_breaks_running_code
 
@@ -68,7 +68,7 @@ Code still running from the previous release keeps using the old name until ever
 
 The previous release keeps querying the old table name.
 
-**Mitigation:** Create the new table, or a view under the new name, migrate readers, then drop the old one.
+**Mitigation:** Create the new table, backfill it, write to both tables, switch reads, then drop the old one.
 
 ## alembic_drop_column_breaks_running_code
 
@@ -92,7 +92,7 @@ The previous release's models still query the table, so every remaining instance
 
 The backing index is built while writes are blocked, and existing duplicates make it fail.
 
-**Mitigation:** `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX`.
+**Mitigation:** `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX`. For a primary key, set NOT NULL on its columns first, or attaching the index scans the table under the lock.
 
 ## alembic_add_foreign_key_validates_rows
 

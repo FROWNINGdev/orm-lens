@@ -447,3 +447,58 @@ def test_mcp_accepts_goose_and_dbmate_outside_a_migrations_directory(tmp_path: P
     plain.mkdir(parents=True)
     (plain / "001_seed.sql").write_text("INSERT INTO a VALUES (1);\n", encoding="utf-8")
     assert not has_sql_migrations(tmp_path / "plain")
+
+
+def _flyway(folder: Path, *bodies: str) -> None:
+    folder.mkdir(parents=True)
+    for i, body in enumerate(bodies, 1):
+        (folder / f"V{i}__step{i}.sql").write_text(body, encoding="utf-8")
+
+
+def test_a_checkout_directory_does_not_name_the_dialect(tmp_path: Path) -> None:
+    project = tmp_path / "builds" / "mysql" / "app"
+    _flyway(project / "db" / "migration", "CREATE TABLE users (id bigint);", "ALTER TABLE users ADD COLUMN email text NOT NULL;")
+    assert [f.rule for f in analyze_sql_migration_risks(str(project))] == [NN]
+    # The scanned root's own name still counts: MySQL fills the new column.
+    assert analyze_sql_migration_risks(str(tmp_path / "builds" / "mysql")) == []
+
+
+def test_the_sql_names_the_dialect_when_nothing_else_does(tmp_path: Path) -> None:
+    folder = tmp_path / "db" / "migrations"
+    folder.mkdir(parents=True)
+    (folder / "1_init.up.sql").write_text(
+        "CREATE TABLE `users` (`id` int NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB;",
+        encoding="utf-8",
+    )
+    (folder / "2_email.up.sql").write_text("ALTER TABLE `users` ADD COLUMN `email` varchar(255) NOT NULL;", encoding="utf-8")
+    # MySQL gives existing rows the type's implicit default.
+    assert analyze_sql_migration_risks(str(tmp_path)) == []
+
+
+def test_sibling_flyway_vendor_folders_stay_apart(tmp_path: Path) -> None:
+    location = tmp_path / "src" / "main" / "resources" / "db" / "migration"
+    _flyway(location / "mysql", "CREATE TABLE users (id bigint);", "ALTER TABLE users ADD COLUMN a text NOT NULL;")
+    _flyway(location / "postgresql", "CREATE TABLE users (id bigint);", "ALTER TABLE users ADD COLUMN b text NOT NULL;")
+    assert [(f.rule, f.field) for f in analyze_sql_migration_risks(str(tmp_path))] == [(NN, "b")]
+
+
+def test_mysql_strings_escape_quotes_with_a_backslash(tmp_path: Path) -> None:
+    _flyway(
+        tmp_path / "db" / "migration" / "mysql",
+        "CREATE TABLE t (id int, c int);",
+        "INSERT INTO t VALUES (1, 'it\\'s; here');\nALTER TABLE t DROP COLUMN c;",
+    )
+    assert [f.rule for f in analyze_sql_migration_risks(str(tmp_path))] == ["sql_drop_column_breaks_running_code"]
+
+
+def test_tables_created_from_a_query_have_rows(tmp_path: Path) -> None:
+    body = (
+        'CREATE TABLE backup AS SELECT * FROM "User";\n'
+        "ALTER TABLE backup ADD COLUMN a text NOT NULL;\n"
+        'SELECT * INTO archive FROM "User";\n'
+        "ALTER TABLE archive ADD COLUMN b text NOT NULL;\n"
+        "CREATE TABLE g (x int, y int GENERATED ALWAYS AS (x * 2) STORED);\n"
+        "ALTER TABLE g ADD COLUMN c text NOT NULL;\n"
+    )
+    found = _rules(_prisma(tmp_path, body))[NN]
+    assert [(f.model, f.severity) for f in found] == [("backup", "critical"), ("archive", "critical")]
