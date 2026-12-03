@@ -37,6 +37,9 @@ see [TypeORM entities](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/ru
 Sequelize (preview): the same commands read `init`, `define` and sequelize-typescript
 models — see [Sequelize models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sequelize.md).
 
+GORM (preview): the same commands read the Go structs `AutoMigrate` builds tables from,
+with no Go toolchain — see [GORM models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/gorm.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).

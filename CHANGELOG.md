@@ -57,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete policy it gives each constraint. Checked on PeerTube, Outline, the
   Open Collective API and Juice Shop (192 models, 426 foreign keys). See
   [Sequelize models](docs/rules/sequelize.md).
+- **GORM models (preview).** The same commands and MCP tools read the Go
+  structs of the modules that require `gorm.io/gorm`: the tables
+  `AutoMigrate` builds, with embedded structs, GORM's names (`TableName()`,
+  snake_case and plural) and the belongs-to, has-one, has-many and
+  many2many keys it finds, with their `constraint:` delete policy. Checked
+  on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
+  tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

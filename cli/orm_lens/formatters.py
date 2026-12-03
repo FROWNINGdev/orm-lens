@@ -92,6 +92,11 @@ def _declaration(model: ParsedModel) -> str:
         if through:
             return f"belongsToMany through {table} ({through})"
         return f"{model.name} (table {table})"
+    if model.orm == "gorm":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if "joinTable" in model.meta:
+            return f"many2many {table} ({model.meta['joinTable']})"
+        return f"type {model.name} struct (table {table})"
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
