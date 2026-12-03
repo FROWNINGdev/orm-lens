@@ -24,14 +24,17 @@ from io import BytesIO
 from pathlib import Path
 
 BRANCH = "fix/379-model-detection"
+# Pin every external project to its latest commit on or before issue #379 was
+# opened (2026-11-27). Moving branches and stale cache folders made the
+# expected model counts non-reproducible.
 REPOS = [
-    ("openwisp/openwisp-controller", "master", "OpenWISP"),
-    ("bookwyrm-social/bookwyrm", "main", "BookWyrm"),
-    ("saleor/saleor", "main", "Saleor"),
-    ("wagtail/wagtail", "main", "Wagtail"),
-    ("HumanSignal/label-studio", "develop", "Label Studio"),
-    ("inventree/InvenTree", "master", "InvenTree"),
-    ("nautobot/nautobot", "develop", "Nautobot"),
+    ("openwisp/openwisp-controller", "674532f882ccdf916fcd12a4f85af57b728036c7", "OpenWISP"),
+    ("bookwyrm-social/bookwyrm", "8e3cb8ac7c8830013ef5ea3767eef4e785a9004e", "BookWyrm"),
+    ("saleor/saleor", "e1ccf4d580025b06c2ff01441a1e798dc4635f24", "Saleor"),
+    ("wagtail/wagtail", "bf14d6cb3fecb54a67d0602a8942f2e044b3c71b", "Wagtail"),
+    ("HumanSignal/label-studio", "a8ca8ade932781b4accf55be3e1a28b5b94b6fff", "Label Studio"),
+    ("inventree/InvenTree", "46e136ae0ce60a9ffd4862058acd3fffe216bd3b", "InvenTree"),
+    ("nautobot/nautobot", "115cb277e0e751ca559b3d22d15b3682ce0fccf9", "Nautobot"),
 ]
 OPENWISP_REQUIRED = {
     "Config", "OrganizationConfigSettings", "TaggedTemplate",
@@ -58,36 +61,23 @@ def request(url: str, *, api: bool = False) -> bytes:
     raise AssertionError("unreachable")
 
 
-def download_project(repo: str, branch: str, label: str) -> Path:
+def download_project(repo: str, sha: str, label: str) -> Path:
     owner, name = repo.split("/", 1)
+    root = CACHE / f"{owner}__{name}__{sha}"
+    marker = root / ".orm-lens-download-complete"
 
-    # Reuse a completed snapshot before consulting the GitHub API. This keeps
-    # repeat corpus runs working when the unauthenticated API rate limit is hit.
-    cached = [
-        path for path in CACHE.glob(f"{owner}__{name}__*")
-        if (path / ".orm-lens-download-complete").is_file()
-    ]
-    if cached:
-        root = max(cached, key=lambda path: path.stat().st_mtime)
-        sha = (root / ".orm-lens-download-complete").read_text(
-            encoding="utf-8"
-        ).strip()
-        print(f"  {label}: using cached {sha[:8]}")
+    # Reuse only the exact pinned snapshot. Never let a newer or older cached
+    # branch checkout silently change the regression corpus.
+    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == sha:
+        print(f"  {label}: using pinned cache {sha[:8]}")
         return root
 
-    commit = json.loads(request(
-        f"https://api.github.com/repos/{repo}/commits/{branch}", api=True
-    ))
-    sha = commit["sha"]
     tree = json.loads(request(
         f"https://api.github.com/repos/{repo}/git/trees/{sha}?recursive=1",
         api=True,
     ))
     if tree.get("truncated"):
         raise RuntimeError(f"{label}: GitHub returned a truncated source tree")
-
-    root = CACHE / f"{owner}__{name}__{sha}"
-    marker = root / ".orm-lens-download-complete"
 
     files = [
         item["path"] for item in tree.get("tree", [])
@@ -191,9 +181,9 @@ def main() -> int:
         print("Baseline: origin/main | Candidate: fix/379-model-detection")
         print("")
 
-        for repo, default_branch, label in REPOS:
+        for repo, revision, label in REPOS:
             try:
-                project = download_project(repo, default_branch, label)
+                project = download_project(repo, revision, label)
                 before = model_set(project, baseline_cli_path)
                 after = model_set(project, current_cli)
 
