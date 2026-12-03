@@ -49,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inheritance. Checked on n8n, Twenty, ToolJet, Vendure and Medusa (544
   tables, 79 join tables, 785 foreign keys). See
   [TypeORM entities](docs/rules/typeorm.md).
+- **Sequelize models (preview).** The same commands and MCP tools read the
+  models of the packages that depend on `sequelize`: sequelize-typescript
+  classes, `Model.init` and `sequelize.define`, with the associations made
+  anywhere in the package. The `id`, timestamps and keys Sequelize adds are
+  added, with its names (`UserId`, `underscored`, plural table names) and the
+  delete policy it gives each constraint. Checked on PeerTube, Outline, the
+  Open Collective API and Juice Shop (192 models, 426 foreign keys). See
+  [Sequelize models](docs/rules/sequelize.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

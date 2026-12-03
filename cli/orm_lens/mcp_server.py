@@ -475,8 +475,8 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "List every Django app, every package holding SQLAlchemy models "
             "and every Prisma schema, Drizzle output directory (read from its "
-            "latest snapshot), Rails schema, EF Core model snapshot and TypeORM "
-            "project in the workspace with model counts." + _WORKSPACE_HINT
+            "latest snapshot), Rails schema, EF Core model snapshot, TypeORM "
+            "and Sequelize project in the workspace with model counts." + _WORKSPACE_HINT
         ),
     },
     "list_models": {
@@ -491,7 +491,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Full JSON detail for one model: fields, relations, Meta, base "
             "classes, file path. Models of the other ORMs also carry orm, "
             "tableName and relationships (SQLAlchemy ones with their lazy "
-            "loader); Prisma, Drizzle, Rails, EF Core and TypeORM fields also carry "
+            "loader); Prisma, Drizzle, Rails, EF Core, TypeORM and Sequelize fields also carry "
             "nullable and primaryKey where they apply (a key's own row has "
             "neither) and, for a foreign key, keyColumns and references." + _WORKSPACE_HINT
         ),

@@ -25,16 +25,17 @@ ORM_LABELS = {
     "rails": "Rails",
     "efcore": "EF Core",
     "typeorm": "TypeORM",
+    "sequelize": "Sequelize",
 }
 
 #: ORMs whose models are read from a schema file or from TypeScript rather
 #: than from Python code. A Python relation never points at one of their models, every schema
 #: is an app of its own, and a foreign key is a column with its own type.
-SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm"})
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize"})
 
 
 def schema_model_names(index: Any) -> dict[str, set[str]]:
-    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM) of each app. A key
+    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize) of each app. A key
     in a schema file always points inside that same schema."""
     out: dict[str, set[str]] = {}
     for app in index.apps:
@@ -199,7 +200,8 @@ class ParsedModel:
     EF Core: ``ToTable``, after its schema when it names one. TypeORM: the
     name ``@Entity`` gives, or the class name in snake_case, after its schema
     (``auth.users``) when it names one; a join table is in its own schema or
-    its owner's, the same way. The schema is also ``meta["schema"]``."""
+    its owner's, the same way. The schema is also ``meta["schema"]``.
+    Sequelize: ``tableName``, or the model name in the plural."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""

@@ -69,3 +69,4 @@ These run from the Python CLI, not the editor. Both exit non-zero on findings (s
 - **[Rails schemas](rails.md)** (preview) — the same commands read `db/schema.rb`.
 - **[EF Core schemas](efcore.md)** (preview) — the same commands read `*ModelSnapshot.cs`.
 - **[TypeORM entities](typeorm.md)** (preview) — the same commands read `@Entity()` classes.
+- **[Sequelize models](sequelize.md)** (preview) — the same commands read `init`, `define` and sequelize-typescript models.

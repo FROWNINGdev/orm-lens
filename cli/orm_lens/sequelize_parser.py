@@ -1,0 +1,938 @@
+"""Sequelize models, read from TypeScript and JavaScript source.
+
+Two ways of declaring a model are read, as text, with no Node and no
+database:
+
+* sequelize-typescript classes: ``@Table`` with ``@Column``, ``@ForeignKey``,
+  ``@BelongsTo``, ``@HasMany`` ... on their properties;
+* ``Model.init({...}, { sequelize, ... })`` and ``sequelize.define("Name",
+  {...})``, with the associations made by ``belongsTo``, ``hasMany``,
+  ``hasOne`` and ``belongsToMany`` calls anywhere in the package.
+
+Only packages whose ``package.json`` depends on ``sequelize`` or
+``sequelize-typescript`` are read.
+
+What Sequelize adds is added too: an ``id`` when no attribute is the primary
+key, ``createdAt`` / ``updatedAt`` (and ``deletedAt`` for a paranoid model),
+and the column of an association whose key the model doesn't declare. Names
+follow Sequelize v6: a table is the model name in the plural unless
+``tableName`` or ``freezeTableName`` says otherwise, the key of
+``A.belongsTo(B)`` is ``BId``, and ``underscored`` gives the snake_case
+column. Options set once for the whole connection (``define`` in ``new
+Sequelize(...)``) come from configuration and are not read.
+
+The delete policy is the one Sequelize gives the constraint: the attribute's
+own ``onDelete``, else the association's, else ``SET NULL`` for a nullable key
+(``NO ACTION`` for ``belongsTo`` and ``CASCADE`` for ``hasMany`` / ``hasOne``
+when it isn't). All the models of a workspace are one app.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+
+from .models import ParsedField, ParsedModel, ParsedRelationship
+from .typeorm_parser import (
+    _CLASS_RE,
+    _IDENT,
+    _MAX_BYTES,
+    _class_at,
+    _close,
+    _Decorator,
+    _decorators,
+    _depths,
+    _Member,
+    _Source,
+    _split,
+    _string,
+    _walk,
+)
+
+_PACKAGE_RE = re.compile(r"^sequelize(?:-typescript)?$")
+_SOURCE_SUFFIXES = (".ts", ".js", ".mjs", ".cjs", ".mts", ".cts")
+_TEST_FILE_RE = re.compile(r"[.](?:spec|test)[.][cm]?[jt]s$")
+_DECORATOR_PACKAGE = "sequelize-typescript"
+_ON_DELETE = {
+    "CASCADE": "CASCADE",
+    "SET NULL": "SET_NULL",
+    "RESTRICT": "RESTRICT",
+    "NO ACTION": "NO_ACTION",
+    "SET DEFAULT": "SET_DEFAULT",
+}
+# The type sequelize-typescript gives ``@Column`` from the property's type.
+_TS_TYPES = {"string": "STRING", "number": "INTEGER", "boolean": "BOOLEAN", "Date": "DATE", "bigint": "BIGINT"}
+_STAMPS = ("CreatedAt", "UpdatedAt", "DeletedAt")
+_ASSOCIATION_DECORATORS = {
+    "BelongsTo": "belongsTo", "HasMany": "hasMany", "HasOne": "hasOne", "BelongsToMany": "belongsToMany",
+}
+
+_INIT_RE = re.compile(rf"(?<![\w$.])({_IDENT})\s*\.\s*init\s*\(")
+_DEFINE_RE = re.compile(rf"(?:\b(?:const|let|var)\s+({_IDENT})\s*=\s*(?:await\s+)?)?(?<![\w$])[\w$.]*\.\s*define\s*\(")
+_ASSOCIATION_RE = re.compile(rf"((?:{_IDENT}\s*\.\s*)*{_IDENT})\s*\.\s*(belongsToMany|belongsTo|hasMany|hasOne)\s*\(")
+_IMPORT_RE = re.compile(r"\bimport\s+(?:type\s+)?([^;]*?)\s+from\s+(['\"])([^'\"]+)\2")
+_REQUIRE_RE = re.compile(rf"\b(?:const|let|var)\s+(\{{[^}}]*\}}|{_IDENT})\s*=\s*require\s*\(\s*(['\"])([^'\"]+)\2\s*\)")
+_EXPORT_LIST_RE = re.compile(r"\bexport\s*\{([^}]*)\}")
+_EXPORT_DEFAULT_RE = re.compile(rf"\bexport\s+default\s+(?:class\s+)?({_IDENT})")
+_MODULE_EXPORTS_RE = re.compile(rf"\bmodule\.exports\s*=\s*({_IDENT})\b")
+_RELEVANT_RE = re.compile(r"sequelize|\.init\s*\(|\.define\s*\(|\.(?:belongsTo|hasMany|hasOne|belongsToMany)\s*\(")
+
+
+# ---------------------------------------------------------------------------
+# Names
+# ---------------------------------------------------------------------------
+
+_UNCOUNTABLE = (
+    "equipment", "information", "rice", "money", "species", "series", "fish", "sheep", "moose",
+    "deer", "news", "data", "feedback", "jeans", "police",
+)
+_IRREGULAR = {
+    "person": "people", "man": "men", "woman": "women", "child": "children", "sex": "sexes",
+    "move": "moves", "foot": "feet", "tooth": "teeth", "goose": "geese", "mouse": "mice",
+}
+# The rules of the ``inflection`` package Sequelize pluralizes with, most
+# specific first.
+_PLURAL_RULES = [
+    (r"(quiz)$", r"\1zes"), (r"^(ox)$", r"\1en"), (r"([ml])ouse$", r"\1ice"),
+    (r"(matr|vert|ind)(?:ix|ex)$", r"\1ices"), (r"(x|ch|ss|sh)$", r"\1es"), (r"([^aeiouy]|qu)y$", r"\1ies"),
+    (r"(hive)$", r"\1s"), (r"([lr])f$", r"\1ves"), (r"([^f])fe$", r"\1ves"), (r"sis$", "ses"),
+    (r"([ti])um$", r"\1a"), (r"(buffal|tomat|potat|ech|her|vet)o$", r"\1oes"), (r"(bu)s$", r"\1ses"),
+    (r"(alias|status)$", r"\1es"), (r"(octop|vir)us$", r"\1i"), (r"^(ax|test)is$", r"\1es"), (r"s$", "s"),
+]
+
+
+def pluralize(word: str) -> str:
+    """Sequelize's plural of a model name: ``User`` -> ``Users``."""
+    lower = word.lower()
+    for single, plural in _IRREGULAR.items():
+        if lower.endswith(single):
+            start = len(word) - len(single)
+            if start == 0 or not word[start - 1].isalpha() or word[start].isupper():
+                return word[:start] + word[start] + plural[1:]
+    if lower.endswith(_UNCOUNTABLE):
+        return word
+    for pattern, replacement in _PLURAL_RULES:
+        if re.search(pattern, word, re.I):
+            return re.sub(pattern, replacement, word, count=1, flags=re.I)
+    return word + "s"
+
+
+def _snake(name: str) -> str:
+    """Sequelize's ``underscore``: ``userId`` -> ``user_id``."""
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z\d])([A-Z])", r"\1_\2", name).replace("-", "_").lower()
+
+
+def _camelize(name: str) -> str:
+    """Sequelize's ``Utils.camelize``: ``User_id`` -> ``UserId``."""
+    return re.sub(r"_(.)", lambda m: m.group(1).upper(), name)
+
+
+def _type(raw: str) -> str:
+    """``DataTypes.STRING(64)`` -> ``STRING(64)``."""
+    raw = re.sub(r"\b(?:Sequelize\.)?DataTypes?\.|\bSequelize\.", "", raw.strip())
+    raw = re.sub(r"\s+", " ", raw)
+    if raw.startswith("ENUM"):
+        return "ENUM"
+    return raw if len(raw) <= 60 else raw.split("(", 1)[0]
+
+
+def _on_delete(raw: str | None) -> str | None:
+    literal = _string(raw or "")
+    return _ON_DELETE.get(literal.upper()) if literal else None
+
+
+def _bool(raw: str | None) -> bool | None:
+    return {"true": True, "false": False}.get((raw or "").strip())
+
+
+def _default(raw: str | None) -> str | None:
+    """A default as written, or the SQL of ``Sequelize.fn("now")`` / ``literal``."""
+    if raw is None:
+        return None
+    raw = raw.strip()
+    m = re.fullmatch(r"(?:Sequelize\.)?(fn|literal)\s*\(\s*(['\"])(.*)\2\s*\)", raw, re.S)
+    if m:
+        return f"{m.group(3)}()" if m.group(1) == "fn" else m.group(3)
+    return re.sub(r"\b(?:Sequelize\.)?DataTypes?\.", "", raw)
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Attr:
+    name: str
+    field: str
+    type: str
+    line: int
+    allow_null: bool | None = None
+    primary: bool = False
+    unique: bool = False
+    default: str | None = None
+    references: str | None = None
+    """Model or table the attribute's own ``references`` names."""
+    references_key: str | None = None
+    on_delete: str | None = None
+    declared: bool = True
+    stamp: str | None = None
+    """``CreatedAt``, ``UpdatedAt`` or ``DeletedAt`` for a decorated timestamp."""
+    inherited_from: str | None = None
+
+
+@dataclass
+class _Model:
+    name: str
+    path: Path
+    line: int
+    options: dict[str, str]
+    attrs: dict[str, _Attr] = field(default_factory=dict)
+    base: str | None = None
+    names: set[str] = field(default_factory=set)
+    """Identifiers that refer to the model: its class, aliases, variables."""
+    foreign_keys: dict[str, str] = field(default_factory=dict)
+    """``@ForeignKey(() => Target)`` attributes: attribute -> target identifier."""
+    abstract: bool = False
+
+    @property
+    def model_name(self) -> str:
+        return _string(self.options.get("modelName", "")) or self.name
+
+    @property
+    def underscored(self) -> bool:
+        return bool(_bool(self.options.get("underscored")))
+
+    @property
+    def table(self) -> str:
+        explicit = _string(self.options.get("tableName", ""))
+        if explicit:
+            return explicit
+        if _bool(self.options.get("freezeTableName")):
+            return self.model_name
+        return pluralize(self.model_name)
+
+    def primary(self) -> list[_Attr]:
+        return [a for a in self.attrs.values() if a.primary]
+
+    def key_name(self) -> str:
+        keys = self.primary()
+        return keys[0].name if keys else "id"
+
+
+@dataclass
+class _Association:
+    kind: str
+    source: str
+    target: str
+    options: dict[str, str]
+    """Raw texts; ``foreignKey`` may be a string literal or an object."""
+    line: int
+    path: Path
+    through: str | None = None
+
+
+@dataclass
+class _File:
+    path: Path
+    source: _Source
+    imports: dict[str, tuple[str, str]]
+    exports: dict[str, str]
+    """Exported name -> local name."""
+    models: list[_Model]
+    associations: list[_Association]
+
+
+def _options(src: _Source, span: tuple[int, int] | None) -> dict[str, str]:
+    """Raw texts of the object literal at ``span``."""
+    if span is None:
+        return {}
+    return {k: src.raw(v) for k, v in (src.obj(span) or {}).items()}
+
+
+def _imports(text: str) -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {}
+    for m in _IMPORT_RE.finditer(text):
+        clause, module = m.group(1), m.group(3)
+        named = re.search(r"\{([^}]*)\}", clause)
+        for part in named.group(1).split(",") if named else []:
+            part = re.sub(r"^\s*type\s+", "", part).strip()
+            if part:
+                imported, _, local = part.partition(" as ")
+                out[(local or imported).strip()] = (module, imported.strip())
+        default = re.match(rf"\s*({_IDENT})\s*(?:,|$)", clause)
+        if default:
+            out[default.group(1)] = (module, "default")
+        star = re.search(rf"\*\s+as\s+({_IDENT})", clause)
+        if star:
+            out[star.group(1)] = (module, "*")
+    for m in _REQUIRE_RE.finditer(text):
+        target, module = m.group(1), m.group(3)
+        if target.startswith("{"):
+            for part in target.strip("{}").split(","):
+                imported, _, local = part.partition(":")
+                if imported.strip():
+                    out[(local or imported).strip()] = (module, imported.strip())
+        else:
+            out[target] = (module, "default")
+    return out
+
+
+def _exports(code: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in _EXPORT_LIST_RE.finditer(code):
+        for part in m.group(1).split(","):
+            local, _, exported = part.strip().partition(" as ")
+            if local.strip():
+                out[(exported or local).strip()] = local.strip()
+    for regex in (_EXPORT_DEFAULT_RE, _MODULE_EXPORTS_RE):
+        found = regex.search(code)
+        if found:
+            out["default"] = found.group(1)
+    return out
+
+
+def _attribute(src: _Source, name: str, span: tuple[int, int], line: int) -> _Attr:
+    """An attribute of ``init`` / ``define``: ``DataTypes.X`` or its options."""
+    options = _options(src, span)
+    if not options:
+        return _Attr(name, name, _type(src.raw(span)), line)
+    references = None
+    references_key = None
+    if "references" in options:
+        ref = _options(src, (src.obj(span) or {}).get("references"))
+        model = ref.get("model") or options["references"]
+        references = _string(model) or re.sub(r"\s+", "", model).rsplit(".", 1)[-1]
+        references_key = _string(ref.get("key", "")) or None
+    unique = options.get("unique")
+    return _Attr(
+        name=name,
+        field=_string(options.get("field", "")) or name,
+        type=_type(options.get("type", "")) or "unknown",
+        line=line,
+        allow_null=_bool(options.get("allowNull")),
+        primary=bool(_bool(options.get("primaryKey"))),
+        unique=bool(_bool(unique)) or (unique is not None and _string(unique) is not None),
+        default=_default(options.get("defaultValue")),
+        references=references,
+        references_key=references_key,
+        on_delete=_on_delete(options.get("onDelete")),
+    )
+
+
+def _decorated_attribute(src: _Source, member: _Member, kinds: dict[str | None, _Decorator]) -> _Attr:
+    """An attribute of a sequelize-typescript class."""
+    column = kinds.get("Column")
+    attr = _Attr(member.name, member.name, "", member.line)
+    if column is not None and column.args:
+        span = column.args[0]
+        if src.obj(span) is not None:
+            attr = _attribute(src, member.name, span, member.line)
+            if attr.type == "unknown":
+                attr.type = ""
+        else:
+            attr.type = _type(src.raw(span))
+    stamp = next((s for s in _STAMPS if s in kinds), None)
+    if not attr.type:
+        ts = re.sub(r"\s*\|\s*(?:null|undefined)\b", "", member.ts_type).strip()
+        attr.type = "DATE" if stamp else _TS_TYPES.get(ts, ts or "unknown")
+    attr.stamp = stamp
+    if "PrimaryKey" in kinds:
+        attr.primary = True
+    if "AllowNull" in kinds:
+        args = kinds["AllowNull"].args
+        attr.allow_null = _bool(src.raw(args[0])) if args else True
+    if "Unique" in kinds:
+        attr.unique = True
+    default = kinds.get("Default")
+    if default is not None and default.args:
+        attr.default = _default(src.raw(default.args[0]))
+    return attr
+
+
+def _arrow_target(raw: str) -> str | None:
+    """``() => User`` -> ``User``."""
+    m = re.match(rf"^\(?\s*(?:{_IDENT})?\s*\)?\s*=>\s*\(?\s*((?:{_IDENT}\.)*{_IDENT})", raw.strip())
+    return m.group(1).rsplit(".", 1)[-1] if m else None
+
+
+def _enclosing_class(code: str, offset: int) -> str | None:
+    """The class whose body holds ``offset`` (``static associate()`` uses ``this``)."""
+    best = None
+    for m in _CLASS_RE.finditer(code, 0, offset):
+        brace = code.find("{", m.end())
+        if 0 <= brace < offset and _close(code, brace) > offset:
+            best = m.group(1)
+    return best
+
+
+def _parse_file(path: Path, text: str) -> _File:
+    src = _Source(path, text)
+    code = src.code
+    depths = _depths(code)
+    imports = _imports(text)
+    exports = _exports(code)
+    decorators = {local: name for local, (module, name) in imports.items() if module == _DECORATOR_PACKAGE}
+    models: list[_Model] = []
+    associations: list[_Association] = []
+
+    # sequelize-typescript classes, and the base classes they extend.
+    ends = {d.end: d for d in _decorators(src, 0, len(code))}
+    for m in _CLASS_RE.finditer(code):
+        if depths[m.start()] != 0:
+            continue
+        cls = _class_at(src, depths, m, ends)
+        if cls is None:
+            continue
+        table = next((d for d in cls.decorators if decorators.get(d.name) == "Table"), None)
+        columns = any(decorators.get(d.name) == "Column" for member in cls.members for d in member.decorators)
+        if table is None and not columns:
+            continue
+        options = _options(src, table.args[0]) if table is not None and table.args else {}
+        model = _Model(cls.name, path, cls.line, options, base=cls.base, names={cls.name}, abstract=table is None)
+        for member in cls.members:
+            kinds: dict[str | None, _Decorator] = {decorators.get(d.name): d for d in member.decorators}
+            if "Column" in kinds or any(s in kinds for s in _STAMPS):
+                model.attrs[member.name] = _decorated_attribute(src, member, kinds)
+            fk = kinds.get("ForeignKey")
+            if fk is not None and fk.args:
+                target = _arrow_target(src.raw(fk.args[0]))
+                if target:
+                    model.foreign_keys[member.name] = target
+            for decorator, kind in _ASSOCIATION_DECORATORS.items():
+                d = kinds.get(decorator)
+                target = _arrow_target(src.raw(d.args[0])) if d is not None and d.args else None
+                if d is None or not target:
+                    continue
+                assoc_options: dict[str, str] = {"as": json.dumps(member.name)}
+                through = None
+                rest = d.args[1:]
+                # ``@BelongsToMany(() => Tag, () => VideoTag)``, or the through
+                # model in the options.
+                if kind == "belongsToMany" and rest and src.obj(rest[0]) is None:
+                    through = _arrow_target(src.raw(rest[0])) or _string(src.raw(rest[0]))
+                    rest = rest[1:]
+                for span in rest:
+                    raw = src.raw(span)
+                    if _string(raw) is not None:
+                        assoc_options["foreignKey"] = raw
+                    else:
+                        assoc_options.update(_options(src, span))
+                if through is None and "through" in assoc_options:
+                    through = _arrow_target(assoc_options["through"]) or _string(assoc_options["through"])
+                associations.append(_Association(kind, cls.name, target, assoc_options, member.line, path, through))
+        models.append(model)
+
+    # Model.init({...}, { sequelize, ... })
+    for m in _INIT_RE.finditer(code):
+        paren = m.end() - 1
+        args = _split(code, paren + 1, _close(code, paren))
+        if len(args) < 2 or src.obj(args[0]) is None:
+            continue
+        options = _options(src, args[1])
+        if not any(k in options for k in ("sequelize", "tableName", "modelName")):
+            continue
+        model = _Model(m.group(1), path, src.line(m.start()), options, names={m.group(1)})
+        for name, value in (src.obj(args[0]) or {}).items():
+            if not name.startswith("..."):
+                model.attrs[name] = _attribute(src, name, value, src.line(value[0]))
+        models.append(model)
+
+    # sequelize.define("Name", {...}, {...})
+    for m in _DEFINE_RE.finditer(code):
+        paren = code.index("(", m.end() - 1)
+        args = _split(code, paren + 1, _close(code, paren))
+        defined = _string(src.raw(args[0])) if args else None
+        if not defined or len(args) < 2 or src.obj(args[1]) is None:
+            continue
+        options = _options(src, args[2]) if len(args) > 2 else {}
+        options.setdefault("modelName", json.dumps(defined))
+        aliases = {defined, *([m.group(1)] if m.group(1) else [])}
+        model = _Model(defined, path, src.line(m.start()), options, names=aliases)
+        for attr_name, value in (src.obj(args[1]) or {}).items():
+            if not attr_name.startswith("..."):
+                model.attrs[attr_name] = _attribute(src, attr_name, value, src.line(value[0]))
+        models.append(model)
+
+    # A.belongsTo(B, {...}) and the like.
+    for m in _ASSOCIATION_RE.finditer(code):
+        paren = m.end() - 1
+        args = _split(code, paren + 1, _close(code, paren))
+        if not args:
+            continue
+        source = re.sub(r"\s+", "", m.group(1)).rsplit(".", 1)[-1]
+        if source == "this":
+            source = _enclosing_class(code, m.start()) or ""
+        target = re.sub(r"\s+", "", src.raw(args[0])).rsplit(".", 1)[-1]
+        if not re.fullmatch(_IDENT, source) or not re.fullmatch(_IDENT, target):
+            continue
+        options = _options(src, args[1]) if len(args) > 1 else {}
+        through = None
+        if m.group(2) == "belongsToMany" and "through" in options:
+            raw = options["through"]
+            if raw.startswith("{"):
+                raw = _options(src, (src.obj(args[1]) or {}).get("through")).get("model", raw)
+            through = _string(raw) or re.sub(r"\s+", "", raw).rsplit(".", 1)[-1]
+        associations.append(_Association(m.group(2), source, target, options, src.line(m.start()), path, through))
+    return _File(path, src, imports, exports, models, associations)
+
+
+# ---------------------------------------------------------------------------
+# Project
+# ---------------------------------------------------------------------------
+
+
+class _Project:
+    def __init__(self, files: list[_File], root: Path) -> None:
+        self.files = files
+        self.root = root
+        self.by_path = {f.path: f for f in files}
+        self.models = [m for f in files for m in f.models]
+        self.by_name: dict[str, list[_Model]] = {}
+        for f in files:
+            for model in f.models:
+                for exported, local in f.exports.items():
+                    if local in model.names and exported != "default":
+                        model.names.add(exported)
+                for name in model.names | {model.model_name}:
+                    self.by_name.setdefault(name, []).append(model)
+
+    def module(self, f: _File, module: str) -> _File | None:
+        """The file a relative import names."""
+        if not module.startswith("."):
+            return None
+        base = Path(os.path.normpath(f.path.parent / module))
+        stem = base.with_suffix("") if base.suffix in _SOURCE_SUFFIXES else base
+        candidates = [stem.with_name(stem.name + s) for s in _SOURCE_SUFFIXES]
+        candidates += [stem / f"index{s}" for s in _SOURCE_SUFFIXES]
+        return next((self.by_path[c] for c in candidates if c in self.by_path), None)
+
+    def resolve(self, f: _File, name: str) -> _Model | None:
+        """The model ``name`` refers to in file ``f``."""
+        for model in f.models:
+            if name in model.names:
+                return model
+        if name in f.imports:
+            module, imported = f.imports[name]
+            target = self.module(f, module)
+            if target is not None:
+                local = target.exports.get(imported, imported)
+                hit = next((m for m in target.models if local in m.names), None)
+                if hit is not None:
+                    return hit
+            if imported not in ("default", "*"):
+                name = imported
+        found = self.by_name.get(name, [])
+        concrete = [m for m in found if not m.abstract]
+        return sorted(concrete or found, key=lambda m: str(m.path))[0] if found else None
+
+    def file_of(self, model: _Model) -> _File:
+        return self.by_path[model.path]
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+
+def _complete(project: _Project, model: _Model) -> None:
+    """Inherited attributes, then the ones Sequelize adds: ``id`` and the
+    timestamps."""
+    if model.base:
+        own = dict(model.attrs)
+        inherited: dict[str, _Attr] = {}
+        seen = {id(model)}
+        base = project.resolve(project.file_of(model), model.base)
+        while base is not None and id(base) not in seen:
+            seen.add(id(base))
+            for name, attr in base.attrs.items():
+                # Only what the base declares; ``id`` and the timestamps are added below.
+                if attr.declared and name not in own and name not in inherited:
+                    inherited[name] = _Attr(**{**attr.__dict__, "inherited_from": base.name})
+            for name, target in base.foreign_keys.items():
+                model.foreign_keys.setdefault(name, target)
+            base = project.resolve(project.file_of(base), base.base) if base.base else None
+        model.attrs = {**inherited, **own}
+    if model.underscored:
+        for attr in model.attrs.values():
+            if attr.field == attr.name:
+                attr.field = _snake(attr.name)
+    if model.abstract:
+        return
+    if not model.primary():
+        model.attrs = {"id": _Attr("id", "id", "INTEGER", model.line, allow_null=False, primary=True,
+                                   declared=False), **model.attrs}
+    if _bool(model.options.get("timestamps")) is False:
+        return
+    stamps = ["createdAt", "updatedAt"] + (["deletedAt"] if _bool(model.options.get("paranoid")) else [])
+    for key in stamps:
+        raw = model.options.get(key)
+        if _bool(raw) is False or any(a.stamp == key[0].upper() + key[1:] for a in model.attrs.values()):
+            continue
+        column = _string(raw or "") or (_snake(key) if model.underscored else key)
+        if key in model.attrs or any(a.field == column for a in model.attrs.values()):
+            continue
+        model.attrs[key] = _Attr(key, column, "DATE", model.line, allow_null=key == "deletedAt", declared=False)
+
+
+def _given_key(raw: str | None) -> tuple[str | None, bool | None]:
+    """The key a ``foreignKey`` / ``otherKey`` option names: ``"userId"`` or
+    ``{ name: "userId", allowNull: false }``, with that ``allowNull``."""
+    if not raw:
+        return None, None
+    literal = _string(raw)
+    if literal:
+        return literal, None
+    obj = dict(re.findall(rf"({_IDENT})\s*:\s*([^,}}]+)", raw))
+    name = _string(obj.get("name", "")) or _string(obj.get("field", ""))
+    return name, _bool(obj.get("allowNull")) if name else None
+
+
+def _key_attribute(project: _Project, assoc: _Association, holder: _Model, other: _Model) -> tuple[str, bool | None]:
+    """The attribute an association keys on, and the ``allowNull`` its
+    ``foreignKey`` object gives. ``holder`` has the key, ``other`` is the
+    model it points at."""
+    name, allow_null = _given_key(assoc.options.get("foreignKey"))
+    if name:
+        return name, allow_null
+    # sequelize-typescript: the one @ForeignKey attribute that points at ``other``.
+    pointing = [
+        attr for attr, target in holder.foreign_keys.items()
+        if project.resolve(project.file_of(holder), target) is other
+    ]
+    if len(pointing) == 1:
+        return pointing[0], None
+    if assoc.kind == "belongsTo":
+        alias = _string(assoc.options.get("as", "")) or other.model_name
+        return _camelize(f"{alias}_{other.key_name()}"), None
+    return _camelize(f"{other.model_name}_{other.key_name()}"), None
+
+
+@dataclass
+class _Key:
+    holder: _Model
+    attr: str
+    target: _Model
+    line: int
+    allow_null: bool | None = None
+    rules: list[tuple[str, str | None, bool]] = field(default_factory=list)
+    """(association kind, its onDelete, whether it makes a constraint)."""
+    own: str | None = None
+    """The attribute's own ``references`` delete policy, which wins."""
+
+
+def _policy(key: _Key, attr: _Attr) -> str | None:
+    """What the database does on delete, as Sequelize creates the key."""
+    if key.own is not None:
+        return key.own
+    if key.rules and not any(constraints for _, _, constraints in key.rules):
+        return None
+    for _, on_delete, _ in key.rules:
+        if on_delete:
+            return on_delete
+    # A declared attribute is nullable only with ``allowNull: true``; one the
+    # association adds is nullable unless its ``foreignKey`` says otherwise.
+    nullable = attr.allow_null is True if attr.declared else attr.allow_null is not False
+    if nullable:
+        return "SET_NULL"
+    return "NO_ACTION" if any(kind == "belongsTo" for kind, _, _ in key.rules) else "CASCADE"
+
+
+def _row(attr: _Attr) -> ParsedField:
+    nullable = attr.allow_null is not False and not attr.primary
+    parts = [] if nullable else ["NOT NULL"]
+    if attr.unique:
+        parts.append("UNIQUE")
+    if attr.default is not None:
+        parts.append(f"DEFAULT {attr.default}")
+    row = ParsedField(
+        name=attr.field,
+        type=attr.type,
+        args=" ".join(parts),
+        is_relation=False,
+        line_number=attr.line,
+        nullable=nullable,
+        primary_key=attr.primary,
+    )
+    row.inherited_from = attr.inherited_from
+    return row
+
+
+def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
+    for model in project.models:
+        _complete(project, model)
+    concrete = [m for m in project.models if not m.abstract]
+    counts: dict[str, int] = {}
+    # Listed under the class (or ``define``) name; ``modelName`` names the
+    # table and the default keys.
+    for model in concrete:
+        counts[model.name] = counts.get(model.name, 0) + 1
+    names: dict[int, str] = {}
+    for model in concrete:
+        name = model.name
+        if counts[name] > 1:
+            rel = model.path.relative_to(project.root).with_suffix("").as_posix()
+            name = re.sub(r"\W+", "_", f"{rel}_{name}").strip("_")
+        names[id(model)] = name
+
+    keys: dict[tuple[int, str], _Key] = {}
+    relationships: dict[int, list[ParsedRelationship]] = {}
+    junctions: list[tuple[_Model, _Model, _Association]] = []
+
+    def key(holder: _Model, attr: str, target: _Model, line: int) -> _Key:
+        return keys.setdefault((id(holder), attr), _Key(holder, attr, target, line))
+
+    for f in project.files:
+        for assoc in f.associations:
+            source = project.resolve(f, assoc.source)
+            target = project.resolve(f, assoc.target)
+            if source is None or target is None or id(source) not in names or id(target) not in names:
+                continue
+            relationships.setdefault(id(source), []).append(
+                ParsedRelationship(
+                    name=_string(assoc.options.get("as", "")) or names[id(target)],
+                    target=names[id(target)],
+                    line_number=assoc.line,
+                    lazy=None,
+                    collection=assoc.kind in ("hasMany", "belongsToMany"),
+                )
+            )
+            constraints = _bool(assoc.options.get("constraints")) is not False
+            on_delete = _on_delete(assoc.options.get("onDelete"))
+            if assoc.kind == "belongsTo":
+                key_attr, null = _key_attribute(project, assoc, source, target)
+                k = key(source, key_attr, target, assoc.line)
+            elif assoc.kind in ("hasMany", "hasOne"):
+                key_attr, null = _key_attribute(project, assoc, target, source)
+                k = key(target, key_attr, source, assoc.line)
+            else:
+                through = project.resolve(f, assoc.through) if assoc.through else None
+                if through is None or id(through) not in names:
+                    if assoc.through:
+                        junctions.append((source, target, assoc))
+                    continue
+                # The key named in the options, else the through model's one
+                # @ForeignKey to that side (sequelize-typescript), else Sequelize's.
+                sides = []
+                for option, other in (("foreignKey", source), ("otherKey", target)):
+                    pointing = [a for a, t in through.foreign_keys.items()
+                                if project.resolve(project.file_of(through), t) is other]
+                    sides.append((
+                        _given_key(assoc.options.get(option))[0]
+                        or (pointing[0] if len(pointing) == 1 else None)
+                        or _camelize(f"{other.model_name}_{other.key_name()}"),
+                        other,
+                    ))
+                for key_attr, other in sides:
+                    k = key(through, key_attr, other, assoc.line)
+                    k.rules.append(("belongsToMany", on_delete or "CASCADE", constraints))
+                continue
+            k.rules.append((assoc.kind, on_delete, constraints))
+            if k.allow_null is None:
+                k.allow_null = null
+
+    # An attribute's own ``references`` makes a key too, and its delete policy wins.
+    for model in concrete:
+        for attr in model.attrs.values():
+            if not attr.references:
+                continue
+            target = project.resolve(project.file_of(model), attr.references) or next(
+                (m for m in concrete if m.table == attr.references), None
+            )
+            if target is not None and id(target) in names:
+                k = key(model, attr.name, target, attr.line)
+                k.target = target
+                k.own = attr.on_delete or "NO_ACTION"
+
+    out: list[ParsedModel] = []
+    for model in concrete:
+        parsed = ParsedModel(
+            name=names[id(model)],
+            app_name=app_name,
+            file_path=str(model.path),
+            line_number=model.line,
+            base_classes=[model.base] if model.base else [],
+            meta={},
+            orm="sequelize",
+            table_name=model.table,
+        )
+        rows: dict[str, ParsedField] = {}
+        for attr in model.attrs.values():
+            rows[attr.name] = _row(attr)
+            parsed.fields.append(rows[attr.name])
+        primary = model.primary()
+        if len(primary) > 1:
+            parsed.meta["primaryKey"] = ", ".join(a.field for a in primary)
+        for (holder, attr_name), k in keys.items():
+            if holder != id(model):
+                continue
+            target_keys = k.target.primary()
+            if attr_name not in model.attrs:
+                model.attrs[attr_name] = _Attr(
+                    attr_name, _snake(attr_name) if model.underscored else attr_name,
+                    target_keys[0].type if target_keys else "INTEGER", k.line,
+                    allow_null=k.allow_null, declared=False,
+                )
+                rows[attr_name] = _row(model.attrs[attr_name])
+                parsed.fields.append(rows[attr_name])
+            attr = model.attrs[attr_name]
+            row = rows[attr_name]
+            row.is_relation = True
+            row.related_model = names[id(k.target)]
+            one = row.primary_key or "UNIQUE" in row.args.split() or (
+                bool(k.rules) and all(kind == "hasOne" for kind, _, _ in k.rules)
+            )
+            row.relation_kind = "OneToOneField" if one else "ForeignKey"
+            row.on_delete = _policy(k, attr)
+            row.key_columns = (row.name,)
+            referenced = attr.references_key or (target_keys[0].name if target_keys else None)
+            if referenced:
+                hit = k.target.attrs.get(referenced)
+                row.references = (hit.field if hit else referenced,)
+        parsed.relationships = relationships.get(id(model), [])
+        out.append(parsed)
+
+    taken = {m.name for m in out}
+    for source, target, assoc in junctions:
+        out.append(_junction(source, target, assoc, names, app_name, taken))
+    return out
+
+
+def _junction(source: _Model, target: _Model, assoc: _Association, names: dict[int, str],
+              app_name: str, taken: set[str]) -> ParsedModel:
+    """The table ``belongsToMany(..., { through: "name" })`` creates."""
+    table = assoc.through or "through"
+    left = _given_key(assoc.options.get("foreignKey"))[0] or _camelize(f"{source.model_name}_{source.key_name()}")
+    right = _given_key(assoc.options.get("otherKey"))[0] or _camelize(f"{target.model_name}_{target.key_name()}")
+    model = ParsedModel(
+        name=table if table not in taken else f"{table}_join",
+        app_name=app_name,
+        file_path=str(assoc.path),
+        line_number=assoc.line,
+        base_classes=[],
+        meta={"through": f"{names[id(source)]}.{_string(assoc.options.get('as', '')) or names[id(target)]}"},
+        orm="sequelize",
+        table_name=table,
+    )
+    taken.add(model.name)
+    for column, other in ((left, source), (right, target)):
+        keys = other.primary()
+        row = ParsedField(
+            name=column, type=keys[0].type if keys else "INTEGER", args="NOT NULL", is_relation=True,
+            line_number=assoc.line, nullable=False, primary_key=True,
+        )
+        row.related_model = names[id(other)]
+        row.relation_kind = "ForeignKey"
+        row.on_delete = "CASCADE"
+        row.key_columns = (column,)
+        row.references = (keys[0].field if keys else "id",)
+        model.fields.append(row)
+    model.meta["primaryKey"] = f"{left}, {right}"
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Workspace
+# ---------------------------------------------------------------------------
+
+
+def _depends_on_sequelize(package_json: Path) -> bool:
+    try:
+        data: Any = json.loads(package_json.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for key in ("dependencies", "devDependencies", "peerDependencies"):
+        deps = data.get(key)
+        if isinstance(deps, dict) and any(_PACKAGE_RE.match(str(name)) for name in deps):
+            return True
+    return False
+
+
+def sequelize_packages(root: Path, max_depth: int | None = None) -> list[Path]:
+    """Directories under ``root`` whose ``package.json`` depends on Sequelize."""
+    return [
+        here for here, filenames in _walk(root, max_depth)
+        if "package.json" in filenames and _depends_on_sequelize(here / "package.json")
+    ]
+
+
+def iter_sequelize_sources(root: Path, exclude_globs: Sequence[str] = ()) -> list[Path]:
+    """Source files of the Sequelize packages under ``root``, a resolved
+    directory. Declaration files, tests and links out of ``root`` are skipped."""
+    out: list[Path] = []
+    packages = sequelize_packages(root)
+    prefix = len(str(root)) + 1
+    # Each package is read up to the packages inside it, which are read on
+    # their own when they depend on Sequelize too.
+    for package in packages:
+        for here, filenames in _walk(package, own_package=True):
+            directory = str(here)
+            for name in filenames:
+                if not name.endswith(_SOURCE_SUFFIXES) or name.endswith(".d.ts") or _TEST_FILE_RE.search(name):
+                    continue
+                path = os.path.join(directory, name)
+                rel = path[prefix:].replace(os.sep, "/")
+                if exclude_globs and any(fnmatch(rel, g) for g in exclude_globs):
+                    continue
+                try:
+                    # ``os.walk`` does not enter a linked directory, so only a
+                    # linked file can lead outside ``root``.
+                    if os.path.islink(path):
+                        Path(path).resolve().relative_to(root)
+                    st = os.stat(path)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                # Reading a named pipe would block the scan.
+                if stat.S_ISREG(st.st_mode) and st.st_size <= _MAX_BYTES:
+                    out.append(Path(path))
+    return sorted(out)
+
+
+def scan_sequelize_models(
+    root: Path | str,
+    exclude_globs: Sequence[str] = (),
+    taken_names: Collection[str] = (),
+) -> tuple[list[tuple[str, ParsedModel]], int]:
+    """Return ``([(app_directory, model), ...], file_count)`` for ``root``.
+
+    The models of the workspace are one app, ``sequelize`` unless
+    ``taken_names`` has that name.
+    """
+    root_path = Path(root).resolve()
+    files: list[_File] = []
+    read = 0
+    for path in iter_sequelize_sources(root_path, exclude_globs):
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        read += 1
+        if _RELEVANT_RE.search(text):
+            parsed = _parse_file(path, text)
+            if parsed.models or parsed.associations:
+                files.append(parsed)
+    if not any(f.models for f in files):
+        return [], read
+    project = _Project(files, root_path)
+    name = "sequelize"
+    number = 2
+    while name in taken_names:
+        name = f"sequelize_{number}"
+        number += 1
+    return [(str(root_path), m) for m in build_models(project, name)], read
+
+
+def has_sequelize_project(root: Path | str, max_depth: int = 4) -> bool:
+    """True when a ``package.json`` that depends on Sequelize is at most
+    ``max_depth`` directories below ``root``."""
+    return bool(sequelize_packages(Path(root).resolve(), max_depth=max_depth))

@@ -34,6 +34,9 @@ see [EF Core schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rul
 TypeORM (preview): the same commands read `@Entity()` classes, with no Node —
 see [TypeORM entities](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/typeorm.md).
 
+Sequelize (preview): the same commands read `init`, `define` and sequelize-typescript
+models — see [Sequelize models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sequelize.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).
