@@ -2122,6 +2122,15 @@ def _resolve_and_filter(
             for _, module in _star_imports(str(source_path), content):
                 for imported_path in _module_files(module, str(source_path), resolver.root):
                     imported_path = resolver._resolved(imported_path)
+                    # This fallback is specifically for django-oscar's
+                    # get_model()-based proxy modules. Applying it to every
+                    # star import can invent unrelated models (e.g. Wagtail.Workflow).
+                    try:
+                        imported_content = imported_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "oscar.core.loading" not in imported_content:
+                        continue
                     for imported in candidates:
                         if resolver._resolved(Path(imported.file_path)) != imported_path:
                             continue
