@@ -207,3 +207,16 @@ def test_model_with_plain_helper_base_is_kept(tmp_path: Path) -> None:
         "\n"
         "class SharedJob(BaseModel, Handler):\n    name = models.TextField()\n",
     }) == ["SharedJob"]
+
+
+def test_mixin_first_does_not_hide_real_model_base(tmp_path: Path) -> None:
+    # An excluded helper after a Mixin guess must not hide models.Model.
+    assert _names(tmp_path, {
+        "shop/models.py": "from django.db import models\n"
+        "\n"
+        "\n"
+        "class Handler:\n    pass\n"
+        "\n"
+        "\n"
+        "class MixinFirst(ValidationMixin, models.Model, Handler):\n    name = models.TextField()\n",
+    }) == ["MixinFirst"]

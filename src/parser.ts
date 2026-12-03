@@ -98,7 +98,7 @@ export function looksLikeModel(baseClasses: string[]): boolean {
     ) {
       return true;
     }
-    if (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail)) return !excluded;
+    if (!excluded && (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail))) return true;
   }
   return false;
 }

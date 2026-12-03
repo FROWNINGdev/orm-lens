@@ -721,11 +721,13 @@ def _looks_like_model(
             # subclasses into models (#249 follow-up).
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return not excluded
+            if not excluded:
+                return True
         if re.search(r"Mixin$", tail):
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return not excluded
+            if not excluded:
+                return True
     return False
 
 

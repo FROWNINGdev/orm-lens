@@ -214,3 +214,18 @@ class SharedJob(BaseModel, Handler):
   const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
   assert.ok(names.includes('SharedJob'));
 });
+
+test('MixinFirst: excluded helper after mixin guess does not hide model base', async (t) => {
+  const { app, write } = makeTree(t);
+  write('shop/models/mixin_first.py', `from django.db import models
+
+class Handler:
+    pass
+
+class MixinFirst(ValidationMixin, models.Model, Handler):
+    name = models.TextField()
+`);
+  const index = await scan(app);
+  const names = index.apps.flatMap((a) => a.models.map((m) => m.name));
+  assert.ok(names.includes('MixinFirst'));
+});
