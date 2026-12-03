@@ -846,6 +846,9 @@ def _junction(source: _Model, target: _Model, assoc: _Association, names: dict[i
 
 def _depends_on_sequelize(package_json: Path) -> bool:
     try:
+        # A named pipe would block the read.
+        if not stat.S_ISREG(os.stat(package_json).st_mode):
+            return False
         data: Any = json.loads(package_json.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
