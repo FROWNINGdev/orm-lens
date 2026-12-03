@@ -2029,6 +2029,7 @@ def _has_unresolved_external_abstract_ancestry(
         # Keep this list explicit: broad "unknown external base" inference
         # incorrectly promotes non-model mixins such as Wagtail's
         # ClusterableModel.
+        external_base = base.split(".")[-1]
         external_abstract_roots = {
             "TimeStampedEditableModel",  # openwisp-utils
             "UUIDModel",  # openwisp-utils
@@ -2036,7 +2037,15 @@ def _has_unresolved_external_abstract_ancestry(
             "GenericUUIDTaggedItemBase",  # django-taggit
             "TaggedItemBase",  # django-taggit
         }
-        if abstract_ancestor and base.split('.')[-1] in external_abstract_roots:
+        # A local abstract class can wrap an external abstract base that is
+        # unavailable to the static scanner. Names ending in "Base" are a
+        # useful conservative signal (unlike arbitrary unresolved mixins).
+        # Keep the explicit model roots above for external classes whose names
+        # do not carry that suffix.
+        if abstract_ancestor and (
+            external_base in external_abstract_roots
+            or external_base.endswith("Base")
+        ):
             return True
         if known:
             continue
