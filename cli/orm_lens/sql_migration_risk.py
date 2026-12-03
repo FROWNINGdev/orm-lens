@@ -889,15 +889,19 @@ def _analyze_migration(
                 history, migration, op, "ALTER COLUMN", "sql_alter_column_type_rewrites",
                 f"Changes the type of '{t}.{op.column}'; most type changes rewrite the table under "
                 f"an exclusive lock.",
-                "Add a column of the new type, write to both columns, backfill, switch reads, "
-                "then drop the old column.",
+                "Add a column of the new type and keep it in step with a trigger on the old "
+                "one; backfill with batched UPDATE ... SET new = old, which reads and writes "
+                "each row under its lock so no newer write is overwritten; switch reads, then "
+                "drop the old column.",
             ))
         elif op.kind == "rename_column":
             findings.append(_risk(
                 history, migration, op, "RENAME COLUMN", "sql_rename_column_breaks_running_code",
                 f"Renames '{t}.{op.column}' to '{op.new_name}'; code still running from the previous "
                 f"release keeps using the old name until it is replaced.",
-                "Add the new column, write to both, backfill, switch reads, then drop the old one.",
+                "Add the new column and keep it in step with a trigger on the old one; "
+                "backfill with batched UPDATE ... SET new = old, which reads and writes each "
+                "row under its lock; switch reads, then drop the old one.",
                 field_name=op.new_name, old_name=op.column,
             ))
         elif op.kind == "drop_column":
@@ -937,9 +941,11 @@ def _analyze_migration(
                 history, migration, op, "RENAME TABLE", "sql_rename_table_breaks_running_code",
                 f"Renames '{t}' to '{op.new_name}'; code still running from the previous release "
                 f"keeps querying '{t}'.",
-                "Create the new table, write to both tables (deletes too), backfill in batches that "
-                "lock the rows they copy and skip rows already there, so neither a newer write nor "
-                "a delete is undone, then switch reads and drop the old one.",
+                "Create the new table and mirror every insert, update and delete on the old "
+                "one into it with a trigger, in the same transaction; backfill in batches that "
+                "lock the rows they copy (SELECT ... FOR SHARE) and skip rows already there, "
+                "so an update or delete waits for the batch and is then mirrored; switch "
+                "reads, then drop the old one.",
                 old_name=t,
             ))
         elif op.kind == "add_unique":

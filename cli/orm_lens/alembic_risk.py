@@ -351,7 +351,9 @@ class _RevisionAnalyzer:
                 call, "alter_column", "alembic_rename_column_breaks_running_code", table, new_name,
                 f"Renames {ref} to '{new_name}'; code still running from the previous "
                 f"release keeps using the old name until it is replaced.",
-                "Add the new column, write to both, backfill, switch reads, then drop the old one.",
+                "Add the new column and keep it in step with a trigger on the old one; "
+                "backfill with batched UPDATE ... SET new = old, which reads and writes each "
+                "row under its lock; switch reads, then drop the old one.",
                 old_name=column,
             )
         if _literal(_kw(call, "nullable")) is False and _kw(call, "server_default") is None:
@@ -367,8 +369,10 @@ class _RevisionAnalyzer:
                 call, "alter_column", "alembic_alter_column_type_rewrites", table, column,
                 f"Changes the type of {ref}; most type changes rewrite the table under an "
                 f"exclusive lock.",
-                "Add a column of the new type, write to both columns, backfill, switch reads, "
-                "then drop the old column.",
+                "Add a column of the new type and keep it in step with a trigger on the old "
+                "one; backfill with batched UPDATE ... SET new = old, which reads and writes "
+                "each row under its lock so no newer write is overwritten; switch reads, then "
+                "drop the old column.",
             )
 
     def _check_drop_column(self, call: ast.Call, batch_table: str | None) -> None:
@@ -407,9 +411,11 @@ class _RevisionAnalyzer:
             f"Renames {_quoted(old, 'a table named at runtime')} to "
             f"{_quoted(new, 'a name chosen at runtime')}; code still running from the previous "
             f"release keeps querying {_quoted(old, 'the old name')}.",
-            "Create the new table, write to both tables (deletes too), backfill in batches that "
-            "lock the rows they copy and skip rows already there, so neither a newer write nor "
-            "a delete is undone, then switch reads and drop the old one.",
+            "Create the new table and mirror every insert, update and delete on the old one "
+            "into it with a trigger, in the same transaction; backfill in batches that lock "
+            "the rows they copy (SELECT ... FOR SHARE) and skip rows already there, so an "
+            "update or delete waits for the batch and is then mirrored; switch reads, then "
+            "drop the old one.",
             old_name=old,
         )
 
