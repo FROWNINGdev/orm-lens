@@ -99,3 +99,15 @@ class SampleOnly(models.Model):
     ]
   );
 });
+
+test('an unresolved non-model base is not promoted by abstract ancestry alone', () => {
+  const defs = collectDefs('shop/models.py', `
+class AbstractConfig(ExternalConfigurationMixin):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
+});
