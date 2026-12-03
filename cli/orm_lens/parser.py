@@ -1973,14 +1973,30 @@ def _attach_inherited_index_options(
 
 
 def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
-    """Whether a scanned model source lives under a conventional test directory."""
-    path = Path(model.file_path)
+    """Whether a scanned model source is a test module."""
+    source_path = Path(model.file_path)
+    path = source_path
     if resolver is not None:
         try:
-            path = path.resolve().relative_to(resolver.root)
+            path = source_path.resolve().relative_to(resolver.root)
         except ValueError:
             pass
+
     file_name = path.name.lower()
+
+    # Some real Django apps live in packages named "tests". Their models
+    # modules are app sources when the package has its own migrations or
+    # AppConfig; don't mistake the package name for a test fixture directory.
+    is_app_models_module = (
+        file_name == "models.py"
+        and (
+            (source_path.parent / "apps.py").is_file()
+            or (source_path.parent / "migrations" / "__init__.py").is_file()
+        )
+    )
+    if is_app_models_module:
+        return False
+
     return (
         file_name.startswith("test_")
         or file_name.endswith("_test.py")

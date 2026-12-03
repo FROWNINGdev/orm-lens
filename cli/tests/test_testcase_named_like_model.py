@@ -53,12 +53,12 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             _write(root / "shop" / "__init__.py", "")
             _write(
                 root / "shop" / "models.py",
-                "from django.db import models\\n\\n"
-                "class Page(models.Model):\\n"
-                "    title = models.CharField(max_length=100)\\n\\n"
-                "class PageType(Page):\\n"
-                "    class Meta:\\n"
-                "        proxy = True\\n",
+                "from django.db import models\n\n"
+                "class Page(models.Model):\n"
+                "    title = models.CharField(max_length=100)\n\n"
+                "class PageType(Page):\n"
+                "    class Meta:\n"
+                "        proxy = True\n",
             )
 
             index = scan_workspace(str(root))
