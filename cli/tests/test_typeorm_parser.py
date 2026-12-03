@@ -672,7 +672,11 @@ import { Profile } from "./z_profile";
   @ManyToMany(() => Label, (label) => label.cards, { onDelete: "RESTRICT" }) labels: Label[];
 }
 """,
-    # Its own package, without TypeORM: not read.
+    # Its own package, without TypeORM: not read. One that lists no
+    # dependencies lives on the root's and is read (PeerTube's server/).
+    "api/server/package.json": '{"name": "server", "type": "module"}',
+    "api/server/gadget.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
+                            "@Entity() export class Gadget { @PrimaryColumn() id: number; }\n",
     "api/web/package.json": '{"dependencies": {"react": "^19.0.0"}}',
     "api/web/widget.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
                          "@Entity() export class Widget { @PrimaryColumn() id: number; }\n",
@@ -684,6 +688,7 @@ def test_imports_and_names_as_typescript_reads_them(tmp_path: Path) -> None:
 
     models = _models(_write(tmp_path, IMPORTS))
     assert "Widget" not in models
+    assert "Gadget" in models
     report = models["Report"]
     assert [f.name for f in report.fields] == ["id", "score"]
     assert "@Entity(\"daily\\\"report\") class Report" in format_model(report)

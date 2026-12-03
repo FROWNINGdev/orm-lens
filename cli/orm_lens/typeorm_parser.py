@@ -1568,14 +1568,8 @@ def _join_table(owner: _Table, target: _Table, member: _Member, d: _Decorator, a
 
 
 def _depends_on_typeorm(package_json: Path) -> bool:
-    try:
-        # A named pipe would block the read.
-        if not stat.S_ISREG(os.stat(package_json).st_mode):
-            return False
-        data = json.loads(package_json.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
+    data = _manifest(package_json)
+    if data is None:
         return False
     for key in ("dependencies", "devDependencies", "peerDependencies"):
         deps = data.get(key)
@@ -1584,17 +1578,39 @@ def _depends_on_typeorm(package_json: Path) -> bool:
     return False
 
 
+def _manifest(package_json: Path | str) -> dict | None:  # type: ignore[type-arg]
+    """The object a ``package.json`` holds, or ``None``."""
+    try:
+        # A named pipe would block the read.
+        if not stat.S_ISREG(os.stat(package_json).st_mode):
+            return None
+        data = json.loads(Path(package_json).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _declares_dependencies(package_json: Path | str) -> bool:
+    """Whether a ``package.json`` lists dependencies of its own. One that
+    doesn't (PeerTube's ``server/``) lives on the workspace root's."""
+    data = _manifest(package_json)
+    return data is not None and any(
+        isinstance(data.get(key), dict) and data[key]
+        for key in ("dependencies", "devDependencies", "peerDependencies")
+    )
+
+
 def _walk(root: Path, max_depth: int | None = None, own_package: bool = False):  # type: ignore[no-untyped-def]
     """Directories under ``root`` and their files. With ``own_package``, a
-    directory with a ``package.json`` of its own is another package and is
-    left out."""
+    directory whose ``package.json`` lists dependencies of its own is another
+    package and is left out."""
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
         if max_depth is not None and len(here.relative_to(root).parts) >= max_depth:
             dirnames[:] = []
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d.lower() not in _SKIP_DIRS)
         if own_package:
-            dirnames[:] = [d for d in dirnames if not os.path.isfile(os.path.join(dirpath, d, "package.json"))]
+            dirnames[:] = [d for d in dirnames if not _declares_dependencies(os.path.join(dirpath, d, "package.json"))]
         yield here, filenames
 
 
