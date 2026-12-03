@@ -890,9 +890,10 @@ def _analyze_migration(
                 f"Changes the type of '{t}.{op.column}'; most type changes rewrite the table under "
                 f"an exclusive lock.",
                 "Add a column of the new type and keep it in step with a trigger on the old "
-                "one; backfill with batched UPDATE ... SET new = old, which reads and writes "
-                "each row under its lock so no newer write is overwritten; switch reads, then "
-                "drop the old column.",
+                "one; backfill with batched UPDATE ... SET new = old (with the cast the "
+                "migration uses), which reads and writes each row under its lock so no newer "
+                "write is overwritten; move reads and writes to the new column, then drop the "
+                "old one once no instance of the previous release is left.",
             ))
         elif op.kind == "rename_column":
             findings.append(_risk(
@@ -901,7 +902,8 @@ def _analyze_migration(
                 f"release keeps using the old name until it is replaced.",
                 "Add the new column and keep it in step with a trigger on the old one; "
                 "backfill with batched UPDATE ... SET new = old, which reads and writes each "
-                "row under its lock; switch reads, then drop the old one.",
+                "row under its lock; move reads and writes to the new column, then drop the "
+                "old one once no instance of the previous release is left.",
                 field_name=op.new_name, old_name=op.column,
             ))
         elif op.kind == "drop_column":
@@ -944,8 +946,9 @@ def _analyze_migration(
                 "Create the new table and mirror every insert, update and delete on the old "
                 "one into it with a trigger, in the same transaction; backfill in batches that "
                 "lock the rows they copy (SELECT ... FOR SHARE) and skip rows already there, "
-                "so an update or delete waits for the batch and is then mirrored; switch "
-                "reads, then drop the old one.",
+                "so an update or delete waits for the batch and is then mirrored; move reads "
+                "and writes to the new table and point foreign keys that reference the old one "
+                "at it, then drop the old one once no instance of the previous release is left.",
                 old_name=t,
             ))
         elif op.kind == "add_unique":

@@ -73,7 +73,7 @@ PostgreSQL scans the whole table under an exclusive lock to verify there are no 
 
 Most type changes rewrite the table under an exclusive lock. Some don't (a longer `varchar`, `varchar` to `text`), but the migration alone doesn't say what the old type was.
 
-**Mitigation:** Add a column of the new type and keep it in step with a trigger on the old one; backfill with batched UPDATE ... SET new = old, which reads and writes each row under its lock so no newer write is overwritten; switch reads, then drop the old column.
+**Mitigation:** Add a column of the new type and keep it in step with a trigger on the old one; backfill with batched UPDATE ... SET new = old (with the cast the migration uses), which reads and writes each row under its lock so no newer write is overwritten; move reads and writes to the new column, then drop the old one once no instance of the previous release is left.
 
 ## sql_rename_column_breaks_running_code
 
@@ -81,7 +81,7 @@ Most type changes rewrite the table under an exclusive lock. Some don't (a longe
 
 Code still running from the previous release keeps using the old name until every instance is replaced. The finding's `field` is the new name, and the description names the old one.
 
-**Mitigation:** Add the new column and keep it in step with a trigger on the old one; backfill with batched UPDATE ... SET new = old, which reads and writes each row under its lock; switch reads, then drop the old one.
+**Mitigation:** Add the new column and keep it in step with a trigger on the old one; backfill with batched UPDATE ... SET new = old, which reads and writes each row under its lock; move reads and writes to the new column, then drop the old one once no instance of the previous release is left.
 
 ## sql_rename_table_breaks_running_code
 
@@ -89,7 +89,7 @@ Code still running from the previous release keeps using the old name until ever
 
 Code still running from the previous release keeps querying the old name.
 
-**Mitigation:** Create the new table and mirror every insert, update and delete on the old one into it with a trigger, in the same transaction; backfill in batches that lock the rows they copy (SELECT ... FOR SHARE) and skip rows already there, so an update or delete waits for the batch and is then mirrored; switch reads, then drop the old one.
+**Mitigation:** Create the new table and mirror every insert, update and delete on the old one into it with a trigger, in the same transaction; backfill in batches that lock the rows they copy (SELECT ... FOR SHARE) and skip rows already there, so an update or delete waits for the batch and is then mirrored; move reads and writes to the new table and point foreign keys that reference the old one at it, then drop the old one once no instance of the previous release is left.
 
 ## sql_drop_column_breaks_running_code
 
