@@ -1992,19 +1992,10 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
     parts = [part.lower() for part in path.parts[:-1]]
     in_test_package = any(part in {"tests", "testing"} for part in parts)
     name = model.name.lower()
-    # Some projects ship complete sample Django apps under tests/ (for
-    # example OpenWISP's tests/openwisp2/sample_config). These are fixtures,
-    # not production apps, even when their model names are ordinary names.
-    in_sample_app = in_test_package and any(
-        part.startswith("sample_") for part in parts
-    )
-    return in_sample_app or (
-        in_test_package
-        and (
-            name.startswith("test")
-            or "testmodel" in name
-            or name.endswith("fixture")
-        )
+    return in_test_package and (
+        name.startswith("test")
+        or "testmodel" in name
+        or name.endswith("fixture")
     )
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
@@ -2106,9 +2097,29 @@ def _resolve_and_filter(
                 and (target_def is None or target_def.name in known_def_names)
             )
 
-    # Exclude test fixtures before resolving inheritance. A fixture with the
-    # same name as a production model must not seed or inherit model identity.
+    # Exclude conventional test modules before resolving inheritance. A
+    # fixture with the same name as a production model must not seed or
+    # inherit model identity.
     candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
+
+    # Some projects package reusable sample apps below tests/ (for example
+    # OpenWISP's tests/openwisp2/sample_config). Keep sample models that have
+    # no production counterpart, but don't count a same-named sample copy as
+    # a second application model.
+    def is_sample_test_model(model: ParsedModel) -> bool:
+        path = Path(model.file_path)
+        parts = [part.lower() for part in path.parts[:-1]]
+        return any(part in {"tests", "testing"} for part in parts) and any(
+            part.startswith("sample_") for part in parts
+        )
+
+    production_names = {
+        model.name for model in candidates if not is_sample_test_model(model)
+    }
+    candidates = [
+        model for model in candidates
+        if not is_sample_test_model(model) or model.name not in production_names
+    ]
 
     def model_identity(model: ParsedModel) -> tuple[str, str, int]:
         # The resolver parses imported modules independently from the main
