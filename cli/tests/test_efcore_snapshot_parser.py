@@ -407,7 +407,22 @@ namespace App.Data.Migrations
                         .HasColumnType("nvarchar(max)")
                         .HasDefaultValueSql(@"N'C:\\temp ""x""'");
 
+                    b.Property<string>("Note")
+                        .HasColumnType("text")
+                        .HasDefaultValueSql("'a\\nb'");
+
+                    b.Property<char>("Open")
+                        .HasColumnType("nchar(1)")
+                        .HasDefaultValue('(');
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.HasKey("Id");
+
+                    b.HasIndex(new[] { "Slug" }, "UX_Posts_Slug")
+                        .IsUnique();
 
                     b.ToTable("Posts", "content", t =>
                         {
@@ -483,6 +498,32 @@ namespace App.Data.Migrations
                         .HasColumnName("FeedUrl");
                 });
 
+            modelBuilder.Entity("App.Pair", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("int");
+
+                    b.Property<int>("A")
+                        .HasColumnType("int");
+
+                    b.Property<int>("B")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("A", "B")
+                        .IsUnique();
+
+                    b.ToTable("Pairs");
+                });
+
+            modelBuilder.Entity("App.Pair", b =>
+                {
+                    b.HasOne("App.Record", null)
+                        .WithMany()
+                        .HasForeignKey("B", "A");
+                });
+
             modelBuilder.Entity("App.RssBlog", b =>
                 {
                     b.HasOne("App.Blog", null)
@@ -506,6 +547,14 @@ def test_shapes_of_newer_snapshots(tmp_path: Path) -> None:
     # ``=>`` in SQL is no lambda; a verbatim string keeps its backslash.
     assert _fields(post)["Ttl"].args == "NOT NULL DEFAULT make_interval(days => 1)"
     assert _fields(post)["Dir"].args == "DEFAULT N'C:\\temp \"x\"'"
+    # A regular string's escapes are decoded; a character literal's paren
+    # does not hide the statements after it; a named index keeps its column.
+    assert _fields(post)["Note"].args == "DEFAULT 'a\nb'"
+    assert _fields(post)["Open"].args == "NOT NULL DEFAULT '('"
+    assert _fields(post)["Slug"].args == "NOT NULL UNIQUE"
+    # A unique index on (A, B) makes a key on (B, A) one-to-one.
+    pair = [f for f in models["Pair"].fields if f.is_relation][0]
+    assert (pair.key_columns, pair.relation_kind) == (("B", "A"), "OneToOneField")
     # Table-per-type: the derived table has the key, pointing at the base table.
     rss = _fields(models["RssBlog"])
     assert list(rss) == ["BlogId", "RssUrl"]

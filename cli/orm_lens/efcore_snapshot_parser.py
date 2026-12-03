@@ -35,6 +35,7 @@ _GENERIC_DIRS = frozenset({"migrations", "data", "src", "infrastructure", "datab
 _MIGRATION_EXCLUDES = frozenset({"**/migrations/**"})
 _ENTITY_RE = re.compile(r'\bmodelBuilder\s*\.\s*Entity\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\w+)\s*=>\s*\{')
 _STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{([^{}]*)\}")
 _CALL_RE = re.compile(r"\.\s*(\w+)\s*(?:<((?:[^<>]|<[^<>]*>)*)>)?\s*\(")
 _ON_DELETE = {
     "Cascade": "CASCADE",
@@ -61,8 +62,8 @@ def _closing(text: str, start: int) -> int:
     i = start
     while i < len(text):
         ch = text[i]
-        if ch == '"':
-            i = _string_end(text, i)
+        if ch in "\"'":
+            i = _literal_end(text, i)
             continue
         if ch == "{":
             depth += 1
@@ -92,12 +93,38 @@ def _string_end(text: str, start: int) -> int:
     return len(text)
 
 
+def _literal_end(text: str, start: int) -> int:
+    """Index just past the string or character literal at ``start``."""
+    if text[start] == '"':
+        return _string_end(text, start)
+    # A character literal: ``'('``, ``'\\''`` or ``'\\u0041'``.
+    if text[start + 1 : start + 2] == "\\":
+        end = text.find("'", start + 3)
+        return len(text) if end < 0 else end + 1
+    return start + 3 if text[start + 2 : start + 3] == "'" else start + 1
+
+
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _unescape(text: str) -> str:
+    """A regular C# string's escapes decoded: ``\\n``, ``\\u00e9``, ``\\"``."""
+
+    def one(m: re.Match[str]) -> str:
+        code = m.group(1)
+        if code[0] in "uUx" and len(code) > 1:
+            return chr(int(code[1:], 16))
+        return _ESCAPES.get(code, code)
+
+    return re.sub(r"\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4}|.)", one, text, flags=re.S)
+
+
 def _literal(part: str) -> str | None:
     """The value of ``part`` when it is one string literal, else ``None``."""
     if part.startswith('@"') and len(part) > 2 and _string_end(part, 1) == len(part):
         return part[2:-1].replace('""', '"')
     if part.startswith('"') and _string_end(part, 0) == len(part):
-        return re.sub(r"\\(.)", r"\1", part[1:-1])
+        return _unescape(part[1:-1])
     return None
 
 
@@ -109,8 +136,8 @@ def _statements(body: str, base: int) -> list[tuple[int, str]]:
     i = 0
     while i < len(body):
         ch = body[i]
-        if ch == '"':
-            i = _string_end(body, i)
+        if ch in "\"'":
+            i = _literal_end(body, i)
             continue
         if ch in "({[":
             depth += 1
@@ -136,8 +163,8 @@ def _calls(statement: str) -> list[tuple[str, str, list[str]]]:
         i = start
         while i < len(statement) and depth:
             ch = statement[i]
-            if ch == '"':
-                i = _string_end(statement, i)
+            if ch in "\"'":
+                i = _literal_end(statement, i)
                 continue
             if ch in "({[":
                 depth += 1
@@ -159,8 +186,8 @@ def _string_args(inner: str) -> list[str]:
     i = 0
     while i < len(inner):
         ch = inner[i]
-        if ch == '"':
-            i = _string_end(inner, i)
+        if ch in "\"'":
+            i = _literal_end(inner, i)
             continue
         if ch in "({[":
             depth += 1
@@ -336,8 +363,12 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
                 entity.unique.append(tuple(args))
             elif method == "HasIndex" and args:
                 names = [c for c, _, _ in calls]
-                if "IsUnique" in names and "HasFilter" not in names:
-                    entity.unique.append(tuple(args))
+                # A named index lists its properties in an array:
+                # ``HasIndex(new[] { "Url" }, "UX_Url")``.
+                array = _INDEX_ARRAY_RE.search(statement)
+                columns = _string_args(array.group(1)) if array else args
+                if "IsUnique" in names and "HasFilter" not in names and columns:
+                    entity.unique.append(tuple(columns))
             elif method in ("ToTable", "ToView") and args:
                 entity.table = args[0]
                 entity.schema = args[1] if len(args) > 1 else None
@@ -429,7 +460,7 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
     # columns of their own.
     owned: dict[str, dict[tuple[str, str], ParsedField]] = {}
     table_keys: dict[str, tuple[str, ...]] = {}
-    unique_columns: dict[str, set[tuple[str, ...]]] = {}
+    unique_columns: dict[str, set[frozenset[str]]] = {}
     for table in tables:
         keys = table.key or next((e.key for e in members[table.name] if e.key), ())
         ancestors = _ancestors(table, entities)
@@ -445,8 +476,9 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                     inherited.append(prop)
         table_keys[table.name] = keys
         # Columns, not property names: siblings may share a property name.
+        # Sets: a key's column order doesn't change what it makes unique.
         unique = {
-            tuple(_column_of(e, p, entities) for p in u) for e in members[table.name] for u in e.unique
+            frozenset(_column_of(e, p, entities) for p in u) for e in members[table.name] for u in e.unique
         }
         unique_columns[table.name] = unique
         model = ParsedModel(
@@ -476,7 +508,7 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                 f = ParsedField(
                     name=prop.column,
                     type=prop.column_type,
-                    args=_args(prop, (prop.column,) in unique),
+                    args=_args(prop, frozenset({prop.column}) in unique),
                     is_relation=False,
                     line_number=prop.line,
                     nullable=not prop.required and prop.name not in keys,
@@ -526,8 +558,8 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
         source_key = table_keys[source.name]
         is_unique = (
             rel.one_to_one
-            or tuple(rel.properties) == tuple(source_key)
-            or tuple(f.name for f in key_fields) in unique_columns[source.name]
+            or set(rel.properties) == set(source_key)
+            or frozenset(f.name for f in key_fields) in unique_columns[source.name]
         )
         row.related_model = names[target.name]
         row.relation_kind = "OneToOneField" if is_unique else "ForeignKey"
