@@ -2074,8 +2074,19 @@ def _resolve_and_filter(
     # same name as a production model must not seed or inherit model identity.
     candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
 
+    def model_identity(model: ParsedModel) -> tuple[str, str]:
+        # The resolver parses imported modules independently from the main
+        # workspace collection. The same source class can therefore be
+        # represented by two ParsedModel objects; object id would lose valid
+        # descendants (notably proxy models). File + class keeps identity
+        # per definition without conflating same-named classes elsewhere.
+        path = Path(model.file_path)
+        if resolver is not None:
+            path = resolver._resolved(path)
+        return str(path), model.name
+
     is_model_ids = {
-        id(m)
+        model_identity(m)
         for m in candidates
         if _looks_like_model(
             m.base_classes,
@@ -2114,15 +2125,16 @@ def _resolve_and_filter(
     while changed:
         changed = False
         for model in candidates:
-            if id(model) in is_model_ids:
+            identity = model_identity(model)
+            if identity in is_model_ids:
                 continue
-            if any(id(parent) in is_model_ids for parent in resolved_parents(model)):
-                is_model_ids.add(id(model))
+            if any(model_identity(parent) in is_model_ids for parent in resolved_parents(model)):
+                is_model_ids.add(identity)
                 changed = True
 
     result: list[ParsedModel] = []
     for model in all_defs:
-        if id(model) not in is_model_ids:
+        if model_identity(model) not in is_model_ids:
             continue
         abstract_val = model.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
