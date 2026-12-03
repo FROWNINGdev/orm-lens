@@ -421,7 +421,13 @@ namespace App.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.Property<string>("Tag{v1}")
+                        .HasColumnType("text");
+
                     b.HasIndex(new[] { "Slug" }, "UX_Posts_Slug")
+                        .IsUnique();
+
+                    b.HasIndex(new[] { "Tag{v1}" }, "UX_Posts_Tag")
                         .IsUnique();
 
                     b.ToTable("Posts", "content", t =>
@@ -552,6 +558,7 @@ def test_shapes_of_newer_snapshots(tmp_path: Path) -> None:
     assert _fields(post)["Note"].args == "DEFAULT 'a\nb'"
     assert _fields(post)["Open"].args == "NOT NULL DEFAULT '('"
     assert _fields(post)["Slug"].args == "NOT NULL UNIQUE"
+    assert _fields(post)["Tag{v1}"].args == "UNIQUE"
     # A unique index on (A, B) makes a key on (B, A) one-to-one.
     pair = [f for f in models["Pair"].fields if f.is_relation][0]
     assert (pair.key_columns, pair.relation_kind) == (("B", "A"), "OneToOneField")

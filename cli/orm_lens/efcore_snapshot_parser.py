@@ -35,7 +35,7 @@ _GENERIC_DIRS = frozenset({"migrations", "data", "src", "infrastructure", "datab
 _MIGRATION_EXCLUDES = frozenset({"**/migrations/**"})
 _ENTITY_RE = re.compile(r'\bmodelBuilder\s*\.\s*Entity\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\w+)\s*=>\s*\{')
 _STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{([^{}]*)\}")
+_INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{")
 _CALL_RE = re.compile(r"\.\s*(\w+)\s*(?:<((?:[^<>]|<[^<>]*>)*)>)?\s*\(")
 _ON_DELETE = {
     "Cascade": "CASCADE",
@@ -366,7 +366,12 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
                 # A named index lists its properties in an array:
                 # ``HasIndex(new[] { "Url" }, "UX_Url")``.
                 array = _INDEX_ARRAY_RE.search(statement)
-                columns = _string_args(array.group(1)) if array else args
+                if array:
+                    # The array ends at its own brace, not at one inside a name.
+                    end = _closing(statement, array.end())
+                    columns = _string_args(statement[array.end() : end - 1])
+                else:
+                    columns = args
                 if "IsUnique" in names and "HasFilter" not in names and columns:
                     entity.unique.append(tuple(columns))
             elif method in ("ToTable", "ToView") and args:
