@@ -1973,42 +1973,18 @@ def _attach_inherited_index_options(
 
 
 def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
-    """Whether a scanned model source is a test module."""
-    source_path = Path(model.file_path)
-    path = source_path
-    if resolver is not None:
-        try:
-            path = source_path.resolve().relative_to(resolver.root)
-        except ValueError:
-            pass
+    """Whether a scanned model source is a test module.
 
-    file_name = path.name.lower()
-
-    # Some real Django apps live in packages named "tests". Their models
-    # modules are app sources when the package has its own migrations or
-    # AppConfig; don't mistake the package name for a test fixture directory.
-    is_app_models_module = (
-        file_name == "models.py"
-        and path.parent.name.lower() in {"test", "tests", "testing"}
-        and (
-            (source_path.parent / "apps.py").is_file()
-            or (source_path.parent / "migrations" / "__init__.py").is_file()
-        )
-    )
-    if is_app_models_module:
-        return False
-
+    Only classify explicit test filenames as tests. Directory names are not
+    reliable: Wagtail and OpenWISP contain real Django apps beneath tests/
+    directories, and those app models must remain visible.
+    """
+    file_name = Path(model.file_path).name.lower()
     return (
         file_name == "tests.py"
         or file_name.startswith("test_")
         or file_name.endswith("_test.py")
-        or any(
-            part.lower() in {"test", "tests", "testing"}
-            or part.lower().startswith("test_")
-            for part in path.parts[:-1]
-        )
     )
-
 
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
