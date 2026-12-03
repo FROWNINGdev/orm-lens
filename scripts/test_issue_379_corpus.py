@@ -60,6 +60,21 @@ def request(url: str, *, api: bool = False) -> bytes:
 
 def download_project(repo: str, branch: str, label: str) -> Path:
     owner, name = repo.split("/", 1)
+
+    # Reuse a completed snapshot before consulting the GitHub API. This keeps
+    # repeat corpus runs working when the unauthenticated API rate limit is hit.
+    cached = [
+        path for path in CACHE.glob(f"{owner}__{name}__*")
+        if (path / ".orm-lens-download-complete").is_file()
+    ]
+    if cached:
+        root = max(cached, key=lambda path: path.stat().st_mtime)
+        sha = (root / ".orm-lens-download-complete").read_text(
+            encoding="utf-8"
+        ).strip()
+        print(f"  {label}: using cached {sha[:8]}")
+        return root
+
     commit = json.loads(request(
         f"https://api.github.com/repos/{repo}/commits/{branch}", api=True
     ))
@@ -73,9 +88,6 @@ def download_project(repo: str, branch: str, label: str) -> Path:
 
     root = CACHE / f"{owner}__{name}__{sha}"
     marker = root / ".orm-lens-download-complete"
-    if marker.is_file():
-        print(f"  {label}: using cached {sha[:8]}")
-        return root
 
     files = [
         item["path"] for item in tree.get("tree", [])
