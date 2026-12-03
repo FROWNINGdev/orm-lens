@@ -34,7 +34,6 @@ _GENERIC_DIRS = frozenset({"migrations", "data", "src", "infrastructure", "datab
 #: ``parser.DEFAULT_EXCLUDES`` entries that only exist for Django migrations.
 _MIGRATION_EXCLUDES = frozenset({"**/migrations/**"})
 _ENTITY_RE = re.compile(r'\bmodelBuilder\s*\.\s*Entity\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\w+)\s*=>\s*\{')
-_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{")
 _CALL_RE = re.compile(r"\.\s*(\w+)\s*(?:<((?:[^<>]|<[^<>]*>)*)>)?\s*\(")
 _ON_DELETE = {
