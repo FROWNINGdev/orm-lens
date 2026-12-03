@@ -190,21 +190,28 @@ def main() -> int:
                 if label == "OpenWISP":
                     names = {model for _, model, _ in after}
                     missing = OPENWISP_REQUIRED - names
-                    passed = len(after) == 50 and not missing
-                    detail = f"{len(after)} models (expected 50)"
+                    # This pinned OpenWISP revision has 23 production models
+                    # and 29 concrete models in its tests/openwisp2 sample apps.
+                    # Those sample apps are real Django apps and must remain
+                    # separate from production apps, including same-named models.
+                    passed = len(after) == 52 and not missing
+                    detail = f"{len(after)} models (expected 52: 23 production + 29 sample)"
                     if missing:
                         detail += f"; missing: {', '.join(sorted(missing))}"
-                    if len(after) != 50:
+                    if len(after) != 52:
                         detail += f"; model set: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in after))}"
                 elif label == "BookWyrm":
                     removed = before - after
                     added = after - before
-                    passed = len(removed) == 15 and not added
-                    detail = f"{len(removed)} test models removed (expected 15)"
-                    if added:
-                        detail += f"; unexpected additions: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in added))}"
+                    # This pinned BookWyrm snapshot has no model classes in
+                    # conventional test modules. Its 70 production models
+                    # should therefore be unchanged by test-module filtering.
+                    passed = before == after
+                    detail = f"{len(after)} models; unchanged from origin/main (no test-module models in this snapshot)"
                     if removed:
                         detail += f"; removed: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in removed))}"
+                    if added:
+                        detail += f"; added: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in added))}"
                 else:
                     passed = before == after
                     detail = (
