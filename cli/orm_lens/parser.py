@@ -2074,7 +2074,7 @@ def _resolve_and_filter(
     # same name as a production model must not seed or inherit model identity.
     candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
 
-    def model_identity(model: ParsedModel) -> tuple[str, str]:
+    def model_identity(model: ParsedModel) -> tuple[str, str, int]:
         # The resolver parses imported modules independently from the main
         # workspace collection. The same source class can therefore be
         # represented by two ParsedModel objects; object id would lose valid
@@ -2083,7 +2083,7 @@ def _resolve_and_filter(
         path = Path(model.file_path)
         if resolver is not None:
             path = resolver._resolved(path)
-        return str(path), model.name
+        return str(path), model.name, model.line_number
 
     is_model_ids = {
         model_identity(m)
