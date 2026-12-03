@@ -175,6 +175,15 @@ def nplusone_sarif(
     return _sarif_doc([rule], results)
 
 
+def _migration_rule_doc(rule: str) -> str:
+    """The rules page that documents ``rule``: Alembic and SQL rules have their own."""
+    if rule.startswith("alembic_"):
+        return "alembic.md"
+    if rule.startswith("sql_"):
+        return "sql-migrations.md"
+    return "migrations.md"
+
+
 def migration_risks_sarif(
     findings: Iterable[MigrationRisk], root: str | None = None
 ) -> dict[str, Any]:
@@ -191,7 +200,7 @@ def migration_risks_sarif(
                 "id": f.rule,
                 "name": "".join(w.capitalize() for w in f.rule.split("_")),
                 "shortDescription": {"text": f.rule.replace("_", " ")},
-                "helpUri": f"{_RULES_DOCS}/migrations.md#{f.rule}",
+                "helpUri": f"{_RULES_DOCS}/{_migration_rule_doc(f.rule)}#{f.rule}",
                 "defaultConfiguration": {
                     "level": _SEVERITY_LEVEL.get(f.severity, "warning")
                 },

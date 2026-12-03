@@ -54,12 +54,15 @@ from .models import (
     cascade_preview,
     find_model,
     find_user_model,
+    is_schema_model,
     related_model_app,
     resolve_related_tail,
+    schema_model_names,
 )
 from .parser import DEFAULT_EXCLUDES, _iter_python_files, scan_workspace
 from .query_analyzer import suggest_indexes
 from .signals_parser import signal_graph, skipped_delete_receivers
+from .sql_migration_risk import analyze_sql_migration_risks
 from .sqlalchemy_nplusone import scan_all_nplusone
 from .stats import STATS_QUERY, ProductionStats, StatsError
 
@@ -160,8 +163,9 @@ def _load_index(
                 )
             if include_other_orms:
                 print(
-                    "      Prisma models are read from .prisma files; none were\n"
-                    "      found either.",
+                    "      Prisma models are read from .prisma files, Drizzle tables\n"
+                    "      from drizzle-kit snapshots and Rails tables from\n"
+                    "      db/schema.rb; none were found either.",
                     file=sys.stderr,
                 )
     return index
@@ -323,8 +327,12 @@ def _only_paths(paths: Sequence[str], root: str) -> set[str] | None:
 
 
 def _cmd_migration_risk(args: argparse.Namespace) -> int:
-    """Analyze Django migrations and Alembic revisions for operations dangerous in production."""
-    findings = analyze_migration_risks(args.path) + analyze_alembic_risks(args.path)
+    """Analyze Django, Alembic and plain-SQL migrations for operations dangerous in production."""
+    findings = (
+        analyze_migration_risks(args.path)
+        + analyze_alembic_risks(args.path)
+        + analyze_sql_migration_risks(args.path)
+    )
     # Every migration is analyzed (leaf conflicts and earlier RunPython need
     # the whole history); only the report is narrowed to the given files.
     only = _only_paths([*args.only, *args.files], args.path)
@@ -738,16 +746,23 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
     def sanitize_label(s: str) -> str:
         return "".join(ch if (ch.isalnum() or ch in "_.- ") else "_" for ch in s)
 
+    schema_names = schema_model_names(index)
+
     for app in index.apps:
         for model in app.models:
             for f in _er_columns(model):
                 if not f.is_relation or not f.related_model:
                     continue
-                if f.related_model == "self":
+                if is_schema_model(model):
+                    # A schema's keys name a model of the same schema, literally.
+                    if f.related_model not in schema_names.get(app.name, ()):
+                        continue
+                    target = entity(app.name, f.related_model)
+                elif f.related_model == "self":
                     target = entity(app.name, model.name)
                 else:
                     tail = resolve_related_tail(f.related_model, user_model_name)
-                    target_apps = targets.get((model.orm == "prisma", tail or ""))
+                    target_apps = targets.get((is_schema_model(model), tail or ""))
                     if tail is None or not target_apps:
                         continue
                     target = entity(
@@ -791,7 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     p.set_defaults(func=_cmd_hello)
 
-    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy and Prisma models")
+    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle and Rails models")
     _add_scan_flags(scan)
     scan.add_argument(
         "--format", "-f", choices=("json", "markdown", "table"), default="json"
@@ -904,8 +919,10 @@ def build_parser() -> argparse.ArgumentParser:
     mrisk = sub.add_parser(
         "migration-risk",
         help=(
-            "Flag risky migration operations in Django migrations and Alembic "
-            "revisions (NOT NULL without default, missing CONCURRENTLY, etc.)"
+            "Flag risky migration operations in Django migrations, Alembic "
+            "revisions and SQL migrations (Prisma, Drizzle, Supabase, Flyway, "
+            "golang-migrate, goose, dbmate): NOT NULL without default, missing "
+            "CONCURRENTLY, etc."
         ),
     )
     _add_scan_flags(mrisk)

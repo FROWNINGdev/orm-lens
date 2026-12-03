@@ -45,6 +45,7 @@ from .models import (
     cascade_preview,
     find_model,
     find_user_model,
+    is_schema_model,
     relation_points_at,
     workspace_app_names,
 )
@@ -203,14 +204,14 @@ def _tool_find_relations(args: dict[str, Any]) -> str:
     known_apps = workspace_app_names(idx)
     for app in idx.apps:
         for other in app.models:
-            if (other.orm == "prisma") != (m.orm == "prisma"):
+            if is_schema_model(other) != is_schema_model(m):
                 continue
-            # A Prisma model that points at itself is inbound as well.
-            if other is m and m.orm != "prisma":
+            # A schema model that points at itself is inbound as well.
+            if other is m and not is_schema_model(m):
                 continue
-            # Every Prisma schema is an app of its own and never refers to
-            # another one, even when that one has a model of the same name.
-            if m.orm == "prisma" and app.name != target_app:
+            # Every schema is an app of its own and never refers to another
+            # one, even when that one has a model of the same name.
+            if is_schema_model(m) and app.name != target_app:
                 continue
             for f in other.all_fields():
                 if not f.is_relation:
@@ -344,7 +345,7 @@ def _tool_nplusone_scan(args: dict[str, Any]) -> str:
 
 
 def _tool_migration_risk(args: dict[str, Any]) -> str:
-    """Analyze Django migrations and Alembic revisions for operations dangerous in production.
+    """Analyze Django, Alembic and plain-SQL migrations for operations dangerous in production.
 
     Static analysis across both migration systems: detects operations that lock
     tables, drop data or break zero-downtime deploys.
@@ -354,6 +355,7 @@ def _tool_migration_risk(args: dict[str, Any]) -> str:
         return _error_json(ws)
     from .alembic_risk import analyze_alembic_risks
     from .migrations_parser import analyze_migration_risks
+    from .sql_migration_risk import analyze_sql_migration_risks
 
     severity = str(args.get("severity") or "critical")
     rank = {"critical": 0, "warning": 1, "info": 2}
@@ -365,7 +367,11 @@ def _tool_migration_risk(args: dict[str, Any]) -> str:
             },
             indent=2,
         )
-    findings = analyze_migration_risks(str(ws)) + analyze_alembic_risks(str(ws))
+    findings = (
+        analyze_migration_risks(str(ws))
+        + analyze_alembic_risks(str(ws))
+        + analyze_sql_migration_risks(str(ws))
+    )
     findings.sort(key=lambda r: (rank.get(r.severity, 99), r.file_path, r.line_number))
     if severity != "all":
         threshold = rank[severity]
@@ -459,7 +465,8 @@ def _tool_impact(args: dict[str, Any]) -> str:
 _WORKSPACE_HINT = (
     " Optional 'workspace_root' argument overrides the ORM_LENS_ROOT "
     "env var and current directory — pass the absolute path to your "
-    "project root (the directory containing manage.py, alembic.ini or prisma/)."
+    "project root (the directory containing manage.py, alembic.ini, prisma/ "
+    "or the migrations)."
 )
 
 TOOLS: dict[str, dict[str, Any]] = {
@@ -467,7 +474,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_list_apps,
         "description": (
             "List every Django app, every package holding SQLAlchemy models "
-            "and every Prisma schema in the workspace with model counts." + _WORKSPACE_HINT
+            "and every Prisma schema, Drizzle output directory (read from its "
+            "latest snapshot) and Rails schema in the workspace with model "
+            "counts." + _WORKSPACE_HINT
         ),
     },
     "list_models": {
@@ -480,10 +489,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_describe_model,
         "description": (
             "Full JSON detail for one model: fields, relations, Meta, base "
-            "classes, file path. SQLAlchemy and Prisma models also carry orm, "
+            "classes, file path. SQLAlchemy, Prisma, Drizzle and Rails models also carry orm, "
             "tableName and relationships (SQLAlchemy ones with their lazy "
-            "loader); Prisma fields also carry nullable, primaryKey and, for "
-            "a foreign key, keyColumns and references." + _WORKSPACE_HINT
+            "loader); Prisma, Drizzle and Rails fields also carry nullable and "
+            "primaryKey where they apply (a key's own row has neither) and, for a "
+            "foreign key, keyColumns and references." + _WORKSPACE_HINT
         ),
     },
     "find_relations": {
@@ -542,7 +552,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "migration_risk": {
         "handler": _tool_migration_risk,
         "description": (
-            "Analyze Django migrations and Alembic revisions for operations "
+            "Analyze Django migrations, Alembic revisions and SQL migrations "
+            "(Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose, dbmate) for operations "
             "dangerous in production (table locks, dropped columns/tables, "
             "missing defaults on NOT NULL columns). Returns findings in the "
             "same shape as 'migration-risk --format json'. Optional 'severity' "

@@ -32,6 +32,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from ._paths import BROAD_SKIP_DIRS, _app_dir_for, _package_dir
+from .drizzle_parser import scan_drizzle_models
 from .models import (
     ParsedApp,
     ParsedField,
@@ -39,6 +40,7 @@ from .models import (
     WorkspaceIndex,
 )
 from .prisma_parser import scan_prisma_models
+from .rails_schema_parser import scan_rails_models
 from .sqlalchemy_parser import (
     declares_sqlalchemy,
     is_sqlalchemy_only_source,
@@ -1732,6 +1734,7 @@ def _abstract_bases_fields(
     """
     out: list[ParsedField] = []
     taken: set[str] = set()
+    shadowed_by_mixins: set[str] = set()
     model_key = (
         str(resolver._resolved(Path(model.file_path)))
         if resolver is not None
@@ -1770,10 +1773,23 @@ def _abstract_bases_fields(
             if is_mptt_base:
                 contributed = _django_mptt_fields(mptt_names)
             elif third_party is not None:
-                contributed = [replace(f) for f in third_party]
+                contributed = [
+                    replace(f)
+                    for f in third_party
+                    if f.inherited_from != "TagBase" or f.name not in shadowed_by_mixins
+                ]
             else:
                 contributed = [replace(f) for f in DJANGO_ABSTRACT_BASES.get(target, ())]
         elif parent is model or not _is_abstract(parent):
+            if (
+                parent is not model
+                and parent.removed_fields
+                and not _has_model_ancestry(
+                    parent, by_name, resolver, frozenset({model_key}), known_non_models
+                )
+            ):
+                # An earlier plain base can hide a TagBase field without contributing fields.
+                shadowed_by_mixins.update(parent.removed_fields)
             continue
         else:
             parent_key = (
@@ -2732,7 +2748,9 @@ def scan_workspace(
     read as Django models, whichever way the flag is set.
 
     ``include_other_orms`` adds the models of every other supported ORM:
-    SQLAlchemy as above, and Prisma schemas (``orm = "prisma"``).
+    SQLAlchemy as above, Prisma schemas (``orm = "prisma"``), the tables of
+    drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
+    files (``orm = "rails"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2792,16 +2810,17 @@ def scan_workspace(
     if include_other_orms:
         # ``app.Model`` has to name one model, so a schema never shares its
         # app name with another schema or with a Python app.
-        prisma_models, prisma_files = scan_prisma_models(
-            root_path, exclude_globs, {a.name for a in apps.values()}
-        )
-        scanned_files += prisma_files
-        for prisma_dir, model in prisma_models:
-            key = (prisma_dir, model.app_name)
-            app = apps.get(key)
-            if app is None:
-                app = apps[key] = ParsedApp(name=model.app_name, path=prisma_dir)
-            app.models.append(model)
+        for scan in (scan_prisma_models, scan_drizzle_models, scan_rails_models):
+            schema_models, schema_files = scan(
+                root_path, exclude_globs, {a.name for a in apps.values()}
+            )
+            scanned_files += schema_files
+            for schema_dir, model in schema_models:
+                key = (schema_dir, model.app_name)
+                app = apps.get(key)
+                if app is None:
+                    app = apps[key] = ParsedApp(name=model.app_name, path=schema_dir)
+                app.models.append(model)
 
     sorted_apps = sorted(apps.values(), key=lambda a: a.name)
     return WorkspaceIndex(

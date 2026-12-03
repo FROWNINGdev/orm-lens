@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import os
 
-from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex
+from .drizzle_parser import TABLE_FUNCTIONS
+from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex, is_schema_model
 
 
 def format_index(index: WorkspaceIndex, fmt: str = "json") -> str:
@@ -50,14 +51,26 @@ def _relationship_line(r) -> str:
 
 
 def _is_listed_field(model: ParsedModel, f: ParsedField) -> bool:
-    """Non-relations, and Prisma key columns: those are relations too, but
-    the relation lines do not show their type."""
-    return not f.is_relation or (model.orm == "prisma" and f.type != "relationship")
+    """Non-relations, and the key columns of a schema ORM: those are
+    relations too, but the relation lines do not show their type."""
+    return not f.is_relation or (is_schema_model(model) and f.type != "relationship")
 
 
 def _declaration(model: ParsedModel) -> str:
     if model.orm == "prisma":
         return f"model {model.name}"
+    if model.orm == "drizzle":
+        table = model.table_name or model.name
+        function = TABLE_FUNCTIONS.get(model.meta.get("dialect", ""), "table")
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: pgTable("auth.users") keeps its dot.
+        if schema and table.startswith(f"{schema}."):
+            table = table[len(schema) + 1:]
+        if schema and function == "pgTable":
+            return f'pgSchema("{schema}").table("{table}")'
+        return f'{function}("{table}")'
+    if model.orm == "rails":
+        return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
 
 
@@ -65,7 +78,7 @@ def format_hover(model: ParsedModel) -> str:
     """Compact hover-card markdown — identical spirit to the VS Code hover."""
     lines: list[str] = []
     bases = ", ".join(model.base_classes) or (
-        "Prisma" if model.orm == "prisma" else "models.Model"
+        ORM_LABELS[model.orm] if is_schema_model(model) else "models.Model"
     )
     lines.append(f"**{model.app_name}.{model.name}**")
     lines.append(f"_{bases}_")

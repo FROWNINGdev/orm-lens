@@ -49,7 +49,7 @@ Your entire model graph — live in your editor sidebar, gating your CI, and ans
 ```bash
 uvx orm-lens scan -f table   # every app and model at a glance
 uvx orm-lens nplusone        # N+1 loops, with the select_related / selectinload to add
-uvx orm-lens migration-risk  # Django migrations and Alembic revisions that lock tables or fail
+uvx orm-lens migration-risk  # Django, Alembic and SQL migrations that lock tables or fail
 ```
 
 Cold clone, broken venv, no settings module — you still see every app and model of the project, then the N+1 loops and risky migrations in it, right in your terminal. (`uvx` is from [uv](https://docs.astral.sh/uv/); `pipx run` works the same way.)
@@ -408,16 +408,16 @@ Tuned against Superset, Airflow, Prefect, Polar, Dispatch, Mealie, CTFd, Redash 
 
 <br/>
 
-## 🧪 Prisma, for Node and TypeScript projects (preview)
+## 🧪 Prisma, Drizzle and Rails schemas (preview)
 
-The CLI and the MCP server also read Prisma schemas, including ones split over several files. They don't need Node, the Prisma CLI or a database.
+The CLI and the MCP server also read Prisma schemas, including ones split over several files, the snapshots `drizzle-kit generate` writes, and Rails `db/schema.rb`. They don't need Node, Ruby, the Prisma CLI, drizzle-kit or a database.
 
 ```bash
-uvx orm-lens scan -f table     # every model in your .prisma files
+uvx orm-lens scan -f table     # every model in your .prisma files, Drizzle snapshots and db/schema.rb
 uvx orm-lens er -f mermaid     # ER diagram, with what each relation does on delete
 ```
 
-Checked on Cal.com, Documenso, Formbricks, Dub, Langfuse, Umami, Hoppscotch and Trigger.dev: all 547 models and 862 foreign keys were found. Details: [Prisma schemas](docs/rules/prisma.md).
+Checked on Cal.com, Documenso, Formbricks, Dub, Langfuse, Umami, Hoppscotch and Trigger.dev: all 547 models and 862 foreign keys were found. Drizzle was checked on 13 projects, among them lobe-chat, openstatus, karakeep, Cap and midday: all 663 tables and 1385 foreign keys. Rails was checked on Mastodon, Forem, Chatwoot, Maybe, Lobsters and four more: all 777 tables and 671 foreign keys. Details: [Prisma schemas](docs/rules/prisma.md) · [Drizzle schemas](docs/rules/drizzle.md) · [Rails schemas](docs/rules/rails.md).
 
 <br/>
 
@@ -452,6 +452,8 @@ orm-lens stats-sql                    # read-only SQL for --stats
 
 > **Alembic (preview):** `migration-risk` also checks Alembic revisions — NOT NULL without `server_default`, indexes without `CONCURRENTLY`, multiple heads and [nine more rules](docs/rules/alembic.md) — so SQLAlchemy projects without Django (FastAPI, Flask) get the same static migration review.
 
+> **SQL migrations (preview):** the same rules read migrations kept as plain SQL — Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate — with the dialect taken from Prisma's and Drizzle's own files, a `mysql` / `sqlite` directory, or the SQL itself. Checked on 2539 migrations of Cal.com, Documenso, Langfuse, Trigger.dev, lobe-chat and others: [SQL migration rules](docs/rules/sql-migrations.md).
+
 > **Django 6.1:** `on_delete=models.DB_CASCADE` deletes child rows in the database, so their `post_delete` handlers never run. Since **py-1.13.8**, `cascade` names the handlers each `DB_CASCADE` relation skips — [why that matters and what to do](docs/articles/django-6-1-db-cascade-signals.md).
 
 Every command except `stats-sql` and `mcp` accepts `--path <dir>` and `--exclude <glob>`; `orm-lens <cmd> --help` lists a command's flags. `nplusone` / `migration-risk` / `diff` exit code `1` on findings — drop them into CI to block PRs on regressions.
@@ -471,7 +473,7 @@ Register it once with your agent and it exposes fourteen read-only tools:
 | `describe_migration_dependency` | Per-app migration DAG: roots, leaves, cross-app deps |
 | `suggest_indexes` | `Meta.indexes` proposals from observed QuerySet usage |
 | `signal_graph` | Sender→signal→handler graph from `@receiver` decorators and `signal.connect()` calls |
-| `migration_risk` | Dangerous schema changes in Django migrations & Alembic revisions (table locks, dropped columns) |
+| `migration_risk` | Dangerous schema changes in Django, Alembic and SQL migrations (table locks, dropped columns) |
 | `blast_radius` | What a destructive migration hits: its risks, the code still reading it, the cascade fallout |
 | `drift` | `makemigrations --check` without booting Django — migrations diffed against `models.py` |
 | `impact` | Every reference to a field or model name, grouped by Django layer |
@@ -487,8 +489,9 @@ orm-lens mcp
 
 **Workspace resolution (py-1.3.0+).** Every tool accepts an optional
 `workspace_root` argument on the call. Resolution priority: explicit arg →
-`$ORM_LENS_ROOT` → current working directory. Invalid or non-Django
-paths return a structured envelope
+`$ORM_LENS_ROOT` → current working directory. A path that doesn't exist, or
+holds no Django, SQLAlchemy, Prisma or SQL-migration project, returns a
+structured envelope
 (`{"error": "WORKSPACE_NOT_DJANGO", "hint": "…"}`) instead of empty results,
 so the agent can self-correct. Optional sandbox via
 `ORM_LENS_ALLOWED_ROOTS` (`;`-separated on Windows, `:` elsewhere).

@@ -48,9 +48,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .drizzle_parser import has_drizzle_snapshot
 from .models import WorkspaceIndex
 from .parser import DEFAULT_EXCLUDES, scan_workspace
 from .prisma_parser import has_prisma_schema
+from .rails_schema_parser import has_rails_schema
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -327,23 +329,32 @@ def harden_path(raw: str) -> Path | WorkspaceError:
             ),
             path=str(resolved),
         )
+    # Imported here: the SQL reader imports the Django analyzer, which this
+    # module must not load at import time.
+    from .sql_migration_risk import has_sql_migrations
+
     if not (
         _has_django_marker(resolved)
         or _has_sqlalchemy_marker(resolved)
         or has_prisma_schema(resolved)
+        or has_sql_migrations(resolved)
+        or has_drizzle_snapshot(resolved)
+        or has_rails_schema(resolved)
     ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
             message=(
                 f"No Django project markers (manage.py, django dep in "
                 f"pyproject.toml, or models.py), SQLAlchemy markers "
-                f"(alembic.ini, sqlalchemy/sqlmodel dep) or Prisma schema "
-                f"(*.prisma) found under {resolved}."
+                f"(alembic.ini, sqlalchemy/sqlmodel dep), Prisma schema "
+                f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb) or SQL "
+                f"migrations (Prisma, Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
-                "containing manage.py, alembic.ini, pyproject.toml or prisma/. "
-                "A Prisma schema is looked for at most four directories down."
+                "containing manage.py, alembic.ini, pyproject.toml, prisma/, "
+                "drizzle/, db/schema.rb or the migrations. Prisma, Drizzle and Rails "
+                "schemas and SQL migrations are looked for at most four directories down."
             ),
             path=str(resolved),
         )

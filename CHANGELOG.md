@@ -16,13 +16,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
   and the JSON for Django and SQLAlchemy models is unchanged. See
   [Prisma schemas](docs/rules/prisma.md).
+- **Drizzle schemas (preview).** The same commands and MCP tools read the
+  snapshot `drizzle-kit generate` writes next to every migration, in both
+  layouts (0.x `meta/` and 1.x migration folders), on PostgreSQL, MySQL and
+  SQLite, with no Node, drizzle-kit or database. Each foreign key shows its
+  `onDelete`; composite, shared and one-to-one keys are kept. Checked on 13
+  projects (663 tables, 1385 foreign keys). The MCP server also accepts a
+  workspace that only has a Drizzle snapshot, and `migration-risk` reads
+  the SQL migrations of drizzle-kit 1.x folders too. See
+  [Drizzle schemas](docs/rules/drizzle.md).
+- **Rails schemas (preview).** The same commands and MCP tools read
+  `db/schema.rb` and the per-database `db/*_schema.rb` of Rails 8, with no
+  Ruby or database: tables, primary keys from `id:` / `primary_key:`,
+  columns, unique indexes, and `add_foreign_key` with its `on_delete`. When
+  `column:` is left out, the singular of the target table is worked out and
+  checked against the table's columns. Checked on 9 projects (777 tables,
+  671 foreign keys). See [Rails schemas](docs/rules/rails.md).
+- **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
+  Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
+  dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
+  them with the Alembic rules and severities: a NOT NULL column without a
+  default on a populated table is critical, locking indexes, constraints,
+  type changes, drops and renames are warnings. The dialect comes from
+  `migration_lock.toml`, the Drizzle journal or snapshot, or the directory
+  name, and MySQL and SQLite skip the rules that do not apply to them.
+  Checked on 2539 migrations of Cal.com, Documenso, Umami, Langfuse, Trigger.dev, lobe-chat
+  and openstatus; Django and Alembic findings on the 29 regression projects
+  are unchanged. The MCP server also accepts a workspace that has SQL
+  migrations and no Python project. See `docs/rules/sql-migrations.md`.
 
 ### Fixed
 
+- **SARIF help links for Alembic rules.** They pointed at anchors in
+  `docs/rules/migrations.md` that do not exist; they now open
+  `docs/rules/alembic.md`.
+
 - **parser: custom django-taggit tag and through models are recognized.**
-  Models built on the `taggit.models` bases include the inherited
-  `TagBase.name` and `TagBase.slug`, so `drift` no longer reports those
-  columns as missing from the model. Fixes #405 (#418).
+  The parser includes the inherited `TagBase` fields and respects an earlier
+  plain base that explicitly removes a field with `slug = None`.
+  Fixes #405 (#418).
 
 ## [py-1.18.8] - 2026-12-01
 

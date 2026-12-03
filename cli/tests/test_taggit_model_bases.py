@@ -51,6 +51,52 @@ class Migration(migrations.Migration):
     ]
 '''
 
+SHADOWED_MODELS = '''
+from django.db import models
+from taggit.models import TagBase as BaseTag
+
+
+class WithoutSlug:
+    slug = None
+
+
+class Captioned(models.Model):
+    caption = models.CharField(max_length=40)
+
+    class Meta:
+        abstract = True
+
+
+class Keyword(WithoutSlug, BaseTag, Captioned):
+    pass
+
+
+class ReverseKeyword(BaseTag, WithoutSlug, Captioned):
+    pass
+'''
+
+SHADOWED_MIGRATION = '''
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(name="Keyword", fields=[
+            ("id", models.BigAutoField(primary_key=True)),
+            ("name", models.CharField(max_length=100, unique=True)),
+            ("caption", models.CharField(max_length=40)),
+        ]),
+        migrations.CreateModel(name="ReverseKeyword", fields=[
+            ("id", models.BigAutoField(primary_key=True)),
+            ("name", models.CharField(max_length=100, unique=True)),
+            ("slug", models.SlugField(max_length=100, unique=True, allow_unicode=True)),
+            ("caption", models.CharField(max_length=40)),
+        ]),
+    ]
+'''
+
 
 def test_custom_taggit_models_include_tagbase_fields() -> None:
     models = {m.name: m for m in parse_models_file("base/models.py", MODELS)}
@@ -64,12 +110,19 @@ def test_custom_taggit_models_include_tagbase_fields() -> None:
     ]
 
 
-def test_taggit_models_match_initial_migration(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source", "migration"),
+    [(MODELS, INITIAL_MIGRATION), (SHADOWED_MODELS, SHADOWED_MIGRATION)],
+    ids=["tag-and-through", "shadowed-slug"],
+)
+def test_taggit_models_match_initial_migration(
+    tmp_path: Path, source: str, migration: str
+) -> None:
     app = tmp_path / "base"
     migrations = app / "migrations"
     migrations.mkdir(parents=True)
-    (app / "models.py").write_text(MODELS, encoding="utf-8")
-    (migrations / "0001_initial.py").write_text(INITIAL_MIGRATION, encoding="utf-8")
+    (app / "models.py").write_text(source, encoding="utf-8")
+    (migrations / "0001_initial.py").write_text(migration, encoding="utf-8")
 
     assert detect_drift(tmp_path).drifted == []
 
