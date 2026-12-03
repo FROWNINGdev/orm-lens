@@ -818,29 +818,35 @@ class _Project:
                 return table.get(found)
         return by_name.get(name)
 
-    def origin(
-        self, path: Path, name: str, seen: set[tuple[Path, str]] | None = None,
-    ) -> tuple[Path, str] | None:
+    def origin(self, path: Path, name: str) -> tuple[Path, str] | None:
         """The file that declares the function ``name`` that ``path``
         exports, and its name there, following re-exports; ``None`` when the
-        trail leaves the files read. Each binding is visited once per lookup,
-        so barrels that re-export each other cost no more than their count."""
-        seen = set() if seen is None else seen
-        exports = self.exports.get(path)
-        if exports is None or (path, name) in seen:
-            return None
-        seen.add((path, name))
-        if name in exports.declared:
-            return path, name
-        if name in exports.named:
-            module, original = exports.named[name]
-            target = _module_path(path, module, self.sources)
-            return self.origin(target, original, seen) if target is not None else None
-        for module in exports.star:
-            target = _module_path(path, module, self.sources)
-            found = self.origin(target, name, seen) if target is not None else None
-            if found is not None:
-                return found
+        trail leaves the files read. Each binding is visited once, so barrels
+        that re-export each other cost no more than their count, and the walk
+        keeps its own stack, so a long chain of them can't overflow Python's."""
+        seen: set[tuple[Path, str]] = set()
+        stack = [(path, name)]
+        while stack:
+            path, name = stack.pop()
+            exports = self.exports.get(path)
+            if exports is None or (path, name) in seen:
+                continue
+            seen.add((path, name))
+            if name in exports.declared:
+                return path, name
+            if name in exports.named:
+                # ``export { A as B } from`` names one place; the stars don't count.
+                module, original = exports.named[name]
+                target = _module_path(path, module, self.sources)
+                if target is not None:
+                    stack.append((target, original))
+                continue
+            # The first ``export * from`` that has it wins, so the first is
+            # taken off the stack first.
+            for module in reversed(exports.star):
+                target = _module_path(path, module, self.sources)
+                if target is not None:
+                    stack.append((target, name))
         return None
 
     def column_kind(self, f: _File, local: str) -> _ColumnKind | None:

@@ -761,3 +761,21 @@ def test_re_exports_and_generated_join_columns(tmp_path: Path) -> None:
     key = _fields(models["Order"])["profileUser"]
     assert (key.type, key.references, key.related_model) == ("uuid", ("userId",), "Profile")
     assert _fields(models["Profile"])["userId"].type == "uuid"
+
+
+def test_a_long_re_export_chain_is_followed(tmp_path: Path) -> None:
+    # Longer than Python's recursion limit, alternating both kinds of re-export.
+    n = 1500
+    files = {
+        "api/package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+        f"api/chain/b{n}.ts": 'import { Column } from "typeorm";\n'
+                              'export function Deep() { return Column({ type: "json" }); }\n',
+        "api/deep.ts": 'import { Entity, PrimaryColumn } from "typeorm";\nimport { Deep } from "./chain/b0";\n'
+                       "@Entity() export class Deep1 { @PrimaryColumn() id: number; @Deep() data: object; }\n",
+    }
+    for i in range(n):
+        files[f"api/chain/b{i}.ts"] = (
+            f'export * from "./b{i + 1}";\n' if i % 2 else f'export {{ Deep }} from "./b{i + 1}";\n'
+        )
+    models = _models(_write(tmp_path, files))
+    assert _fields(models["Deep1"])["data"].type == "json"
