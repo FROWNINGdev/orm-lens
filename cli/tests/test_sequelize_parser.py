@@ -603,13 +603,16 @@ User.hasOne(Profile, { as: "billingProfile" });
 User.belongsToMany(User, { as: "Followers", through: "links" });
 User.belongsToMany(User, { as: "Following", through: "links" });
 User.belongsToMany(User, { as: "Statuses", through: "status_links" });
-User.belongsToMany(User, { as: { singular: "Friend", plural: "Friends" }, through: "friend_links" });
+User.belongsToMany(User, { as: { singular: "Pal", plural: "Friends" }, through: "friend_links" });
 class Role extends Model {}
 Role.init({ name: DataTypes.STRING }, { sequelize });
 Role.belongsToMany(User, { through: "grants", foreignKey: "roleId", otherKey: "userCode" });
 User.belongsToMany(Role, { through: "grants", foreignKey: "userCode", sourceKey: "code" });
 class Seat extends Model {}
-Seat.init({ seatNo: { type: DataTypes.INTEGER, primaryKey: true } }, { sequelize });
+Seat.init({
+  seatNo: { type: DataTypes.INTEGER, primaryKey: true },
+  userId: { type: DataTypes.INTEGER, allowNull: true },
+}, { sequelize });
 User.belongsToMany(Role, { through: Seat, foreignKey: { name: "userId", allowNull: false } });
 """,
     # The base reads the target under an alias the child doesn't import.
@@ -624,6 +627,13 @@ export class Owned extends Model { @ForeignKey(() => Owner) @Column ownerId: num
 import { Account } from "./account";
 import { Owned } from "./owned";
 @Table export class Doc extends Owned { @BelongsTo(() => Account) account: Account; }
+""",
+    # The base's key points at Account; an association with a subclass uses it too.
+    "api/business.ts": """import { BelongsTo, Table } from "sequelize-typescript";
+import { Account } from "./account";
+import { Owned } from "./owned";
+@Table export class BusinessAccount extends Account {}
+@Table export class Ledger extends Owned { @BelongsTo(() => BusinessAccount) business: BusinessAccount; }
 """,
 }
 
@@ -640,3 +650,6 @@ def test_aliases_pairs_and_inherited_keys(tmp_path: Path) -> None:
     doc = _fields(models["Doc"])
     assert doc["ownerId"].related_model == "Account"
     assert "accountId" not in doc
+    ledger = _fields(models["Ledger"])
+    assert ledger["ownerId"].related_model == "BusinessAccount"
+    assert "businessId" not in ledger

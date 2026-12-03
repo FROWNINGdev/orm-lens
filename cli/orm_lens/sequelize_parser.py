@@ -789,7 +789,7 @@ def _key_attribute(project: _Project, assoc: _Association, holder: _Model, other
     if given.name:
         return given
     # sequelize-typescript: the one @ForeignKey attribute that points at ``other``.
-    pointing = [attr for attr in holder.foreign_keys if _fk_target(project, holder, attr) is other]
+    pointing = [attr for attr in holder.foreign_keys if _extends(project, other, _fk_target(project, holder, attr))]
     if len(pointing) == 1:
         given.name = pointing[0]
     elif assoc.kind == "belongsTo":
@@ -801,6 +801,19 @@ def _key_attribute(project: _Project, assoc: _Association, holder: _Model, other
     else:
         given.name = _camelize(f"{other.model_name}_{key}")
     return given
+
+
+def _extends(project: _Project, model: _Model, target: _Model | None) -> bool:
+    """``model`` is ``target`` or a subclass of it, as sequelize-typescript
+    matches a ``@ForeignKey`` to an association."""
+    seen: set[int] = set()
+    current: _Model | None = model
+    while current is not None and id(current) not in seen:
+        if current is target:
+            return True
+        seen.add(id(current))
+        current = project.resolve(project.file_of(current), current.base) if current.base else None
+    return False
 
 
 def _fk_target(project: _Project, holder: _Model, attr: str) -> _Model | None:
@@ -1014,7 +1027,10 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             )
             return
         k.declared_null = attr.allow_null
-        if attr.allow_null is None and k.allow_null is not None:
+        # A join key is overwritten by ``foreignKey``'s options
+        # (``Object.assign`` in belongs-to-many.js); any other only filled in.
+        joins = any(kind == "belongsToMany" for kind, _, _ in k.rules)
+        if k.allow_null is not None and (joins or attr.allow_null is None):
             attr.allow_null = k.allow_null
 
     # The join keys come first: a through model whose primary key Sequelize
@@ -1126,7 +1142,7 @@ def _through_key(project: _Project, assoc: _Association, source: _Model, target:
     given = _given_key(assoc.options.get(option))
     if given.name:
         return given.name
-    pointing = [a for a in through.foreign_keys if _fk_target(project, through, a) is other]
+    pointing = [a for a in through.foreign_keys if _extends(project, other, _fk_target(project, through, a))]
     if len(pointing) == 1:
         return pointing[0]
     ref = _string(assoc.options.get("sourceKey" if option == "foreignKey" else "targetKey", "")) or None
@@ -1164,13 +1180,14 @@ def _key_stem(source: _Model, target: _Model, assoc: _Association, other_side: b
 
 
 def _singular_alias(raw: str | None) -> str | None:
-    """The singular of ``as``: ``"Friends"`` -> ``Friend``, and
-    ``{ singular: "Friend", plural: "Friends" }`` -> ``Friend``."""
+    """The singular of ``as``: ``"Friends"`` -> ``Friend``; an object ``as``
+    is its ``plural``, singularized as belongs-to-many.js does
+    (``{ singular: "Pal", plural: "Friends" }`` -> ``Friend``)."""
     if not raw:
         return None
     if raw.lstrip().startswith("{"):
-        m = re.search(r"""['"]?singular['"]?\s*:\s*(['"`])([^'"`]+)\1""", raw)
-        return m.group(2) if m else None
+        m = re.search(r"""['"]?plural['"]?\s*:\s*(['"`])([^'"`]+)\1""", raw)
+        return singularize(m.group(2)) if m else None
     alias = _string(raw)
     return singularize(alias) if alias else None
 
