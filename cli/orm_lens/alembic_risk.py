@@ -407,8 +407,9 @@ class _RevisionAnalyzer:
             f"Renames {_quoted(old, 'a table named at runtime')} to "
             f"{_quoted(new, 'a name chosen at runtime')}; code still running from the previous "
             f"release keeps querying {_quoted(old, 'the old name')}.",
-            "Create the new table, write to both tables, backfill it without overwriting "
-            "newer rows, switch reads, then drop the old one.",
+            "Create the new table, write to both tables (deletes too), backfill in batches that "
+            "lock the rows they copy and skip rows already there, so neither a newer write nor "
+            "a delete is undone, then switch reads and drop the old one.",
             old_name=old,
         )
 

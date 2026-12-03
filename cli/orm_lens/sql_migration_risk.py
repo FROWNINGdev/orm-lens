@@ -218,10 +218,18 @@ def _merge_flyway(histories: list[_History]) -> list[_History]:
             out.append(history)
             continue
         directory = history.migrations[0].path.parent
-        parent = next((h for d, h in roots if d in directory.parents), None)
-        # A folder named for another database is a history of its own.
-        if parent is not None and history.named and parent.named and history.dialect != parent.dialect:
-            parent = None
+        # The closest enclosing history joins it, unless a folder name gave it
+        # another database; then the next one out is tried.
+        ancestors = sorted(
+            ((d, h) for d, h in roots if d in directory.parents), key=lambda r: len(r[0].parts), reverse=True
+        )
+        parent = next(
+            (
+                h for _, h in ancestors
+                if not (history.named and h.named and history.dialect != h.dialect)
+            ),
+            None,
+        )
         if parent is not None:
             parent.migrations.extend(history.migrations)
             if history.named and not parent.named:
@@ -929,8 +937,9 @@ def _analyze_migration(
                 history, migration, op, "RENAME TABLE", "sql_rename_table_breaks_running_code",
                 f"Renames '{t}' to '{op.new_name}'; code still running from the previous release "
                 f"keeps querying '{t}'.",
-                "Create the new table, write to both tables, backfill it without overwriting "
-                "newer rows, switch reads, then drop the old one.",
+                "Create the new table, write to both tables (deletes too), backfill in batches that "
+                "lock the rows they copy and skip rows already there, so neither a newer write nor "
+                "a delete is undone, then switch reads and drop the old one.",
                 old_name=t,
             ))
         elif op.kind == "add_unique":

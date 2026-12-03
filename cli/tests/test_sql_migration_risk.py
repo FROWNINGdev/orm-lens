@@ -533,3 +533,16 @@ def test_a_nested_vendor_folder_names_the_merged_history(tmp_path: Path) -> None
         "INSERT INTO t VALUES (1, 'it\\'s; here');\nALTER TABLE t DROP COLUMN c;", encoding="utf-8"
     )
     assert [f.rule for f in analyze_sql_migration_risks(str(tmp_path))] == ["sql_drop_column_breaks_running_code"]
+
+
+def test_a_nested_release_joins_the_closest_vendor_history(tmp_path: Path) -> None:
+    location = tmp_path / "db" / "migration"
+    _flyway(location, "CREATE TABLE t (id int);")
+    (location / "mysql").mkdir()
+    (location / "mysql" / "V2__m.sql").write_text("CREATE TABLE m (id int);", encoding="utf-8")
+    (location / "postgresql").mkdir()
+    (location / "postgresql" / "V2__p.sql").write_text("CREATE TABLE p (id int, c text);", encoding="utf-8")
+    (location / "postgresql" / "releases").mkdir()
+    (location / "postgresql" / "releases" / "V3__drop.sql").write_text("ALTER TABLE p DROP COLUMN c;", encoding="utf-8")
+    found = analyze_sql_migration_risks(str(tmp_path))
+    assert [(f.rule, f.model) for f in found] == [("sql_drop_column_breaks_running_code", "p")]

@@ -18,7 +18,7 @@ The MCP server accepts a workspace with SQL migrations and no Django or SQLAlche
 
 ## Dialect
 
-Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools a directory named `mysql`, `mariadb`, `sqlite` or `postgres` below the scanned root decides, as in Mattermost's `db/migrations/mysql/`; the directories a project is checked out under don't count. Otherwise the SQL decides, outside comments and strings: backquoted names, `ENGINE=`, `AUTO_INCREMENT` or `MODIFY COLUMN` mean MySQL, `AUTOINCREMENT` or `PRAGMA` mean SQLite, and the dialect with the most of its own constructs wins. A Flyway folder named for a database inside a location (`db/migration/mysql`) gives its dialect to the history it joins, or stays a history of its own when that one has another. PostgreSQL is assumed when nothing tells.
+Prisma records the database in `migration_lock.toml` and Drizzle in its journal. For the other tools the scanned root or a directory below it named `mysql`, `mariadb`, `sqlite` or `postgres` decides, as in Mattermost's `db/migrations/mysql/`; the directories a project is checked out under don't count. Otherwise the SQL decides, outside comments and strings: backquoted names, `ENGINE=`, `AUTO_INCREMENT` or `MODIFY COLUMN` mean MySQL, `AUTOINCREMENT` or `PRAGMA` mean SQLite, and the dialect with the most of its own constructs wins. A Flyway folder named for a database inside a location (`db/migration/mysql`) gives its dialect to the history it joins, or stays a history of its own when that one has another. PostgreSQL is assumed when nothing tells.
 
 - **PostgreSQL** (also CockroachDB and SQL Server): every rule. CockroachDB builds indexes online, so the index rule is skipped there. The mitigations below are written for PostgreSQL: `CONCURRENTLY` and `NOT VALID` do not exist in SQL Server, where the counterparts are `CREATE INDEX ... WITH (ONLINE = ON)` (Enterprise edition and Azure SQL) and `ALTER TABLE ... WITH NOCHECK ADD CONSTRAINT`, checked later with `WITH CHECK CHECK CONSTRAINT`.
 - **MySQL and MariaDB:** a new NOT NULL column without a default gets the type's implicit default on existing rows, and InnoDB builds indexes online, so those two rules are skipped. `MODIFY` and `CHANGE` copy the table and are reported as type changes.
@@ -89,7 +89,7 @@ Code still running from the previous release keeps using the old name until ever
 
 Code still running from the previous release keeps querying the old name.
 
-**Mitigation:** Create the new table, write to both tables, backfill it without overwriting newer rows, switch reads, then drop the old one.
+**Mitigation:** Create the new table, write to both tables (deletes too), backfill in batches that lock the rows they copy and skip rows already there, so neither a newer write nor a delete is undone, then switch reads and drop the old one.
 
 ## sql_drop_column_breaks_running_code
 
