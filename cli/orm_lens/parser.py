@@ -2102,41 +2102,9 @@ def _resolve_and_filter(
     # inherit model identity.
     candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
 
-    # Some projects package reusable sample apps below tests/ (for example
-    # OpenWISP's tests/openwisp2/sample_config). Keep sample models that have
-    # no production counterpart, but don't count a same-named sample copy as
-    # a second application model.
-    def is_sample_test_model(model: ParsedModel) -> bool:
-        path = Path(model.file_path)
-        parts = [part.lower() for part in path.parts[:-1]]
-        return any(part in {"tests", "testing"} for part in parts) and any(
-            part.startswith("sample_") for part in parts
-        )
-
-    production_definitions = {
-        (Path(model.file_path).parent.name.lower(), model.name)
-        for model in candidates
-        if not is_sample_test_model(model)
-    }
-
-    def duplicates_production_model(model: ParsedModel) -> bool:
-        if not is_sample_test_model(model):
-            return False
-        path = Path(model.file_path)
-        sample_app = next(
-            (
-                part.lower()[7:]
-                for part in path.parts[:-1]
-                if part.lower().startswith("sample_")
-            ),
-            "",
-        )
-        return (sample_app, model.name) in production_definitions
-
-    candidates = [
-        model for model in candidates if not duplicates_production_model(model)
-    ]
-
+    # Sample apps under tests/ are real Django apps in their own right. Keep
+    # their concrete models separate from production models, even when class
+    # names match (e.g. OpenWISP's tests/openwisp2/sample_config).
     def model_identity(model: ParsedModel) -> tuple[str, str, int]:
         # The resolver parses imported modules independently from the main
         # workspace collection. The same source class can therefore be
