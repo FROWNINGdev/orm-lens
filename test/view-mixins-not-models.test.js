@@ -72,3 +72,30 @@ class Config(models.Model):
   assert.deepEqual(models.map((m) => m.name), ['Config']);
   assert.deepEqual(models[0].fields.map((f) => f.name), ['name']);
 });
+
+test('real sample-app models inside a tests package are retained', () => {
+  const production = collectDefs('shop/models.py', `
+from django.db import models
+
+class Config(models.Model):
+    name = models.CharField(max_length=100)
+`);
+  const sample = collectDefs('tests/sample_shop/models.py', `
+from django.db import models
+
+class Config(models.Model):
+    test_only = models.BooleanField()
+
+class SampleOnly(models.Model):
+    value = models.CharField(max_length=100)
+`);
+  const models = resolveAndFilter([...production, ...sample]);
+  assert.deepEqual(
+    models.map((m) => [m.appName, m.name, m.fields.map((f) => f.name)]),
+    [
+      ['shop', 'Config', ['name']],
+      ['sample_shop', 'Config', ['test_only']],
+      ['sample_shop', 'SampleOnly', ['value']]
+    ]
+  );
+});
