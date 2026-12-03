@@ -74,7 +74,13 @@ def _declaration(model: ParsedModel) -> str:
     if model.orm == "typeorm":
         if "joinTable" in model.meta:
             return f"@JoinTable() {model.meta['joinTable']}"
-        return f'@Entity("{model.table_name or model.name}") class {model.name}'
+        decorator = "@ViewEntity" if model.meta.get("view") else "@Entity"
+        table = model.table_name or model.name
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: a table name may have a dot.
+        if schema and table.startswith(f"{schema}."):
+            return f'{decorator}({{ schema: "{schema}", name: "{table[len(schema) + 1:]}" }}) class {model.name}'
+        return f'{decorator}("{table}") class {model.name}'
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"

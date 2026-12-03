@@ -33,8 +33,11 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import TypeVar
 
 from .models import ParsedField, ParsedModel, ParsedRelationship
+
+_K = TypeVar("_K")
 
 _SKIP_DIRS = frozenset(
     {
@@ -80,7 +83,15 @@ _ARROW_RE = re.compile(rf"\b(?:export\s+)?(?:const|let)\s+({_IDENT})\s*(?::[^=]+
 _CONST_CALL_RE = re.compile(rf"\b(?:export\s+)?const\s+({_IDENT})\s*=\s*({_IDENT}\s*\()")
 _CONST_VALUE_RE = re.compile(rf"\b(?:export\s+)?const\s+({_IDENT})\s*(?::[^=]+)?=\s*([^;\n]+)")
 _IMPORT_RE = re.compile(r"\bimport\s+(?:type\s+)?([^;]*?)\s+from\s+(['\"])([^'\"]+)\2")
-_STRING_RE = re.compile(r"""(['"`])((?:\\.|(?!\1).)*)\1""")
+# The two branches never take the same character, so a failed match is linear.
+_STRING_RE = re.compile(r"""(['"`])((?:\\[\s\S]|(?!\1)[^\\\n])*)\1""")
+_ESCAPE_RE = re.compile(r"\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|[\s\S])")
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+#: After these a ``/`` starts a regular expression, not a division.
+_REGEX_AFTER = frozenset("(,=:[!&|?{};+-*%<>~^")
+_REGEX_KEYWORDS = frozenset(
+    {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "instanceof", "yield", "await", "else", "do"}
+)
 _ARROW_TARGET_RE = re.compile(rf"^\(?\s*(?:{_IDENT}\s*(?::\s*[^)]*)?)?\)?\s*=>\s*\(?\s*({_IDENT}(?:\.{_IDENT})*)")
 _TEST_FILE_RE = re.compile(r"[.](?:spec|test)[.]ts$")
 _OWN_PRIMARY_RE = re.compile(r"Primary[A-Z]\w*")
@@ -112,6 +123,14 @@ def _mask(text: str) -> str:
                 if out[k] != "\n":
                     out[k] = " "
             i = j
+        elif ch == "/" and _regex_starts(out, i):
+            j = _regex_end(text, i)
+            if j < 0:
+                i += 1
+                continue
+            for k in range(i + 1, j):
+                out[k] = "_"
+            i = j + 1
         elif ch in "'\"":
             j = i + 1
             while j < n and text[j] != ch and text[j] != "\n":
@@ -145,6 +164,42 @@ def _mask(text: str) -> str:
         else:
             i += 1
     return "".join(out)
+
+
+def _regex_starts(out: list[str], i: int) -> bool:
+    """Whether the ``/`` at ``i`` opens a regular expression: it follows an
+    operator, an opening bracket or a keyword, not a value it would divide.
+    ``out`` is the text masked so far, so comments before it are blanks."""
+    k = i - 1
+    while k >= 0 and out[k].isspace():
+        k -= 1
+    if k < 0 or out[k] in _REGEX_AFTER:
+        return True
+    end = k + 1
+    while k >= 0 and (out[k].isalnum() or out[k] in "_$"):
+        k -= 1
+    return "".join(out[k + 1:end]) in _REGEX_KEYWORDS
+
+
+def _regex_end(text: str, i: int) -> int:
+    """Offset of the ``/`` that closes the regular expression opened at
+    ``i``, or -1 when the line ends first (it was a division after all)."""
+    j, n, in_class = i + 1, len(text), False
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return -1
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            return j
+        j += 1
+    return -1
 
 
 def _close(code: str, start: int) -> int:
@@ -191,7 +246,19 @@ def _string(raw: str) -> str | None:
     m = _STRING_RE.fullmatch(raw)
     if not m or "${" in raw:
         return None
-    return re.sub(r"\\(.)", r"\1", m.group(2))
+    return _ESCAPE_RE.sub(_unescape, m.group(2))
+
+
+def _unescape(m: re.Match[str]) -> str:
+    """One escape of a string literal; a backslash before a line break is a
+    line continuation and gives nothing."""
+    s = m.group(1)
+    if s[0] in "\r\n  ":
+        return ""
+    if s[0] in "ux" and len(s) > 1:
+        code = int(s[2:-1] if s.startswith("u{") else s[1:], 16)
+        return chr(code) if code <= 0x10FFFF else s
+    return _ESCAPES.get(s, s)
 
 
 def _snake(name: str) -> str:
@@ -367,6 +434,11 @@ def _members(src: _Source, depths: list[int], start: int, end: int) -> list[_Mem
             j = m.end()
             while j < end and code[j] in " \t?!":
                 j += 1
+            if j < end and code[j] == "=" and code[j + 1:j + 2] not in ("=", ">"):
+                # ``@Column("varchar") status = "open"``: no annotation; the
+                # initializer is TypeScript's, not a database default.
+                out.append(_Member(word.strip("'\""), src.line(m.start(1)), group, "", src))
+                break
             if j >= end or code[j] != ":":
                 break
             stop = _type_end(code, j + 1, end)
@@ -586,25 +658,43 @@ class _Column:
     default: str | None
 
 
+def _module_path(path: Path, module: str, among: Collection[Path]) -> Path | None:
+    """The file of ``among`` that a relative import in ``path`` names."""
+    if not module.startswith("."):
+        return None
+    base = Path(os.path.normpath(path.parent / module))
+    for candidate in (base.with_name(base.name + ".ts"), base / "index.ts", base):
+        if candidate in among:
+            return candidate
+    return None
+
+
 class _Project:
-    def __init__(self, files: list[_File], root: Path) -> None:
+    def __init__(self, files: list[_File], root: Path, sources: Collection[Path] = ()) -> None:
         self.files = files
         self.root = root
         self.by_path = {f.source.path: f for f in files}
+        self.sources = set(sources) | set(self.by_path)
+        """Every TypeScript file read, parsed or not."""
         self.classes: dict[str, list[tuple[_File, _Class]]] = {}
         for f in files:
             for cls in f.classes:
                 self.classes.setdefault(cls.name, []).append((f, cls))
         self.mixins = {name: (f, cls) for f in files for name, cls in f.mixins.items()}
         self.compositions = {name: (f, c) for f in files for name, c in f.compositions.items()}
-        self.kinds = self._column_kinds()
-        self.entity_kinds = self._entity_kinds()
+        self.kinds: dict[tuple[Path, str], _ColumnKind] = {}
+        """Column decorators of the project, by file and function name."""
+        self.kind_names: dict[str, _ColumnKind] = {}
+        self._column_kinds()
+        self.entity_kinds: dict[tuple[Path, str], int] = {}
+        """Entity decorators of the project -> index of the parameter they
+        pass on as the table's name, -1 for none."""
+        self.entity_kind_names: dict[str, int] = {}
+        self._entity_kinds()
 
-    def _entity_kinds(self) -> dict[str, int | None]:
+    def _entity_kinds(self) -> None:
         """Functions of the project that call ``Entity()``
-        (``FeatureFlagEntity(flag, name)``), with the index of the parameter
-        they pass on as the table's name."""
-        out: dict[str, int | None] = {}
+        (``FeatureFlagEntity(flag, name)``)."""
         for f in self.files:
             for name, (start, stop) in f.functions.items():
                 if name in _TYPEORM_NAMES:
@@ -616,39 +706,75 @@ class _Project:
                     args = _split(f.source.code, paren + 1, _close(f.source.code, paren))
                     first = f.source.raw(args[0]) if args else ""
                     params = f.params.get(name, [])
-                    out[name] = params.index(first) if first in params else None
+                    index = params.index(first) if first in params else -1
+                    self.entity_kinds[(f.source.path, name)] = index
+                    self.entity_kind_names.setdefault(name, index)
                     break
-        return out
 
-    def _column_kinds(self) -> dict[str, _ColumnKind]:
+    def _column_kinds(self) -> None:
         """Functions of the project whose body calls a column decorator."""
-        kinds: dict[str, _ColumnKind] = {}
-        bodies: dict[str, tuple[_File, tuple[int, int]]] = {}
-        for f in self.files:
-            for name, span in f.functions.items():
-                bodies.setdefault(name, (f, span))
         changed = True
         while changed:
             changed = False
-            for name, (f, (start, stop)) in bodies.items():
-                if name in kinds or name in _TYPEORM_NAMES:
-                    continue
-                for m in re.finditer(rf"\b({_IDENT})\s*\(", f.source.code[start:stop]):
-                    called = m.group(1)
-                    builtin = f.typeorm.get(called)
-                    if builtin in _COLUMN_DECORATORS:
-                        kind = _ColumnKind(builtin)
-                    elif called in kinds and called != name:
-                        kind = _ColumnKind(kinds[called].builtin, kinds[called].type)
-                    else:
+            for f in self.files:
+                for name, (start, stop) in f.functions.items():
+                    if (f.source.path, name) in self.kinds or name in _TYPEORM_NAMES:
                         continue
-                    t = re.search(r"\btype\s*:\s*([^,}\n]+)", f.source.text[start:stop])
-                    if t:
-                        kind.type = self.type_value(f, t.group(1)) or kind.type
-                    kinds[name] = kind
-                    changed = True
-                    break
-        return kinds
+                    for m in re.finditer(rf"\b({_IDENT})\s*\(", f.source.code[start:stop]):
+                        called = m.group(1)
+                        builtin = f.typeorm.get(called)
+                        inner = self.column_kind(f, called) if called != name else None
+                        if builtin in _COLUMN_DECORATORS:
+                            kind = _ColumnKind(builtin)
+                        elif inner is not None:
+                            kind = _ColumnKind(inner.builtin, inner.type)
+                        else:
+                            continue
+                        t = re.search(r"\btype\s*:\s*([^,}\n]+)", f.source.text[start:stop])
+                        if t:
+                            kind.type = self.type_value(f, t.group(1)) or kind.type
+                        self.kinds[(f.source.path, name)] = kind
+                        self.kind_names.setdefault(name, kind)
+                        changed = True
+                        break
+
+    def _lookup(self, f: _File, local: str, table: dict[tuple[Path, str], _K], by_name: dict[str, _K]) -> _K | None:
+        """What ``table`` has for the function that ``local`` names in file
+        ``f``, followed through its import (``import { JsonColumn } from
+        "./columns"``, ``cols.JsonColumn`` from ``import * as cols``). Only a
+        name that leads nowhere the project can read (a package alias) falls
+        back to any function of that name."""
+        head, _, short = local.rpartition(".")
+        module: str | None = None
+        if head:
+            imported = f.imports.get(head.split(".")[0])
+            if imported is not None and imported[1] == "*":
+                module = imported[0]
+            name = short
+        elif local in f.imports:
+            module, name = f.imports[local]
+        else:
+            name = local
+            if (f.source.path, name) in table:
+                return table[(f.source.path, name)]
+            if name in f.functions:
+                return None
+        if module is not None and module.startswith("."):
+            target = self.module(f, module)
+            if target is not None:
+                hit = table.get((target.source.path, name))
+                if hit is not None or name in target.functions:
+                    return hit
+            elif self.module_path(f, module) is not None:
+                # A file of the project that doesn't import TypeORM.
+                return None
+        return by_name.get(name)
+
+    def column_kind(self, f: _File, local: str) -> _ColumnKind | None:
+        return self._lookup(f, local, self.kinds, self.kind_names)
+
+    def entity_kind(self, f: _File, local: str) -> int | None:
+        return self._lookup(f, local, self.entity_kinds, self.entity_kind_names)
 
     def type_value(self, f: _File, raw: str) -> str | None:
         """A column type written as a literal, or as a constant that holds
@@ -676,18 +802,27 @@ class _Project:
         return raw
 
     def module(self, f: _File, module: str) -> _File | None:
-        """The file a relative import names."""
-        if not module.startswith("."):
-            return None
-        base = Path(os.path.normpath(f.source.path.parent / module))
-        for candidate in (base.with_name(base.name + ".ts"), base / "index.ts", base):
-            hit = self.by_path.get(candidate)
-            if hit is not None:
-                return hit
-        return None
+        """The parsed file a relative import names."""
+        path = self.module_path(f, module, self.by_path)
+        return self.by_path[path] if path is not None else None
+
+    def module_path(self, f: _File, module: str, among: Collection[Path] | None = None) -> Path | None:
+        """The file of the project a relative import names."""
+        return _module_path(f.source.path, module, self.sources if among is None else among)
 
     def resolve(self, f: _File, name: str) -> tuple[_File, _Class] | None:
-        """The class ``name`` refers to in file ``f``."""
+        """The class ``name`` refers to in file ``f``; ``billing.Account``
+        goes through ``import * as billing``."""
+        head, _, short = name.rpartition(".")
+        if head:
+            namespace = f.imports.get(head.split(".")[0])
+            if namespace is not None and namespace[1] == "*":
+                target = self.module(f, namespace[0])
+                if target is not None:
+                    for cls in target.classes:
+                        if cls.name == short:
+                            return target, cls
+            name = short
         for g, cls in self.classes.get(name, []):
             if g is f:
                 return g, cls
@@ -710,10 +845,9 @@ class _Project:
         column decorator of the project, or ``None``."""
         if d.name in f.typeorm:
             return f.typeorm[d.name]
-        short = d.name.rsplit(".", 1)[-1]
-        if short in self.entity_kinds:
+        if self.entity_kind(f, d.name) is not None:
             return "Entity"
-        return short if short in self.kinds else None
+        return d.name.rsplit(".", 1)[-1] if self.column_kind(f, d.name) is not None else None
 
     def is_entity(self, f: _File, cls: _Class) -> bool:
         return any(self.decorator(f, d) in _ENTITY_DECORATORS for d in cls.decorators)
@@ -774,8 +908,8 @@ def _entity_options(project: _Project, f: _File, cls: _Class) -> tuple[str, dict
         options: dict[str, str] = {}
         if d.name not in f.typeorm:
             # A project's own wrapper: the table is the argument it passes on.
-            index = project.entity_kinds.get(d.name.rsplit(".", 1)[-1])
-            literal = _string(f.source.raw(d.args[index])) if index is not None and index < len(d.args) else None
+            index = project.entity_kind(f, d.name)
+            literal = _string(f.source.raw(d.args[index])) if index is not None and 0 <= index < len(d.args) else None
             if literal:
                 options["name"] = literal
             return name, options
@@ -786,7 +920,8 @@ def _entity_options(project: _Project, f: _File, cls: _Class) -> tuple[str, dict
                 continue
             for key, value in (f.source.obj(span) or {}).items():
                 text = _string(f.source.raw(value))
-                if text is not None:
+                # ``@Entity("orders", { name: "x" })``: the positional name wins.
+                if text is not None and not (key == "name" and "name" in options):
                     options[key] = text
         return name, options
     return "", {}
@@ -819,7 +954,7 @@ def _default(raw: str) -> str:
 def _column(project: _Project, f: _File, member: _Member, decorator: str, d: _Decorator) -> _Column:
     src = member.source
     options = _options(src, d)
-    kind = project.kinds.get(decorator)
+    kind = None if decorator in _COLUMN_DECORATORS else project.column_kind(f, d.name)
     builtin = kind.builtin if kind else decorator
     positional = [_string(src.raw(span)) for span in d.args if src.obj(span) is None]
     column_type: str | None = None
@@ -875,7 +1010,8 @@ def _target(src: _Source, d: _Decorator) -> str | None:
         return literal
     m = _ARROW_TARGET_RE.match(raw)
     if m:
-        return m.group(1).rsplit(".", 1)[-1]
+        # ``() => billing.Account`` keeps its namespace for ``resolve``.
+        return m.group(1)
     return raw if re.fullmatch(_IDENT, raw) else None
 
 
@@ -885,6 +1021,9 @@ class _Table:
 
     table: str
     model: ParsedModel
+    bare: str = ""
+    """The table's name without its schema."""
+    schema: str | None = None
     columns: dict[str, _Column] = field(default_factory=dict)
     """By property name."""
     fields: dict[str, ParsedField] = field(default_factory=dict)
@@ -935,12 +1074,21 @@ def _unique_properties(project: _Project, f: _File, cls: _Class, members: list[t
 def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     entities = [(f, cls) for f in project.files for cls in f.classes if project.is_entity(f, cls)]
     counts = Counter(cls.name for _, cls in entities)
-
-    def model_name(f: _File, cls: _Class) -> str:
-        if counts[cls.name] == 1:
-            return cls.name
+    # A class name shared by two entities gets the file's path in front, and a
+    # number when even that is taken (``a-b/entry.ts`` and ``a_b/entry.ts``).
+    names: dict[int, str] = {id(cls): cls.name for _, cls in entities if counts[cls.name] == 1}
+    used = set(names.values())
+    for f, cls in entities:
+        if id(cls) in names:
+            continue
         rel = f.source.path.relative_to(project.root).with_suffix("").as_posix()
-        return re.sub(r"\W+", "_", f"{rel}_{cls.name}").strip("_")
+        base = re.sub(r"\W+", "_", f"{rel}_{cls.name}").strip("_")
+        candidate, number = base, 2
+        while candidate in used:
+            candidate = f"{base}_{number}"
+            number += 1
+        names[id(cls)] = candidate
+        used.add(candidate)
 
     # Single-table inheritance: a @ChildEntity lives in its parent's table.
     owner: dict[int, tuple[_File, _Class]] = {}
@@ -960,18 +1108,22 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             continue
         decorator, options = _entity_options(project, f, cls)
         bare = options.get("name") or _snake(cls.name)
-        full = f"{options['schema']}.{bare}" if options.get("schema") else bare
+        schema = options.get("schema") or None
+        full = f"{schema}.{bare}" if schema else bare
+        meta = {"view": "true"} if decorator == "ViewEntity" else {}
+        if schema:
+            meta["schema"] = schema
         model = ParsedModel(
-            name=model_name(f, cls),
+            name=names[id(cls)],
             app_name=app_name,
             file_path=str(f.source.path),
             line_number=cls.line,
             base_classes=[cls.base] if cls.base else [],
-            meta={"view": "true"} if decorator == "ViewEntity" else {},
+            meta=meta,
             orm="typeorm",
             table_name=full,
         )
-        tables[id(cls)] = _Table(full, model)
+        tables[id(cls)] = _Table(full, model, bare, schema)
 
     relations: list[tuple[_Table, _File, _Member, _Decorator, str]] = []
     for f, cls in entities:
@@ -1000,7 +1152,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 # at run time (Vendure's ``@PrimaryGeneratedId()``).
                 if name is None and _OWN_PRIMARY_RE.fullmatch(d.name.rsplit(".", 1)[-1]):
                     name = "PrimaryColumn"
-                if name is None or (name not in _COLUMN_DECORATORS and name not in project.kinds):
+                if name is None or (name not in _COLUMN_DECORATORS and project.column_kind(g, d.name) is None):
                     continue
                 # ``@Column(() => Name)`` embeds another class's columns; not read yet.
                 first = d.args[0] if d.args else None
@@ -1045,7 +1197,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         table.model.relationships.append(
             ParsedRelationship(
                 name=member.name,
-                target=target.model.name if target else name,
+                target=target.model.name if target else (name or "").rsplit(".", 1)[-1] or None,
                 line_number=member.line,
                 lazy=None,
                 collection=kind in ("OneToMany", "ManyToMany"),
@@ -1056,20 +1208,70 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         joins = [x for x in member.decorators if project.decorator(g, x) == "JoinColumn"]
         join_tables = [x for x in member.decorators if project.decorator(g, x) == "JoinTable"]
         options = _options(src, d)
-        on_delete = _ON_DELETE.get((_string(options.get("onDelete", "")) or "").upper(), "NO_ACTION")
+        # ``createForeignKeyConstraints: false``: the columns, but no constraint
+        # and so no delete policy.
+        constrained = _bool(options.get("createForeignKeyConstraints")) is not False
+        given = _on_delete(options)
         if kind == "ManyToOne" or (kind == "OneToOne" and joins):
-            _foreign_key(table, target, member, kind, joins, options, on_delete)
+            _foreign_key(table, target, member, kind, joins, options, (given or "NO_ACTION") if constrained else None)
         elif kind == "ManyToMany" and join_tables:
-            junctions.append(_join_table(table, target, member, join_tables[0], app_name))
+            inverse = _inverse_options(project, g, d, hit)
+            junction = _join_table(table, target, member, join_tables[0], app_name)
+            _junction_policies(junction, given, inverse, constrained)
+            junctions.append(junction)
 
     models = [t.model for t in tables.values()]
-    taken = Counter(m.name for m in models)
+    taken = {m.name for m in models}
     for junction in junctions:
-        if taken[junction.name]:
-            junction.name = f"{junction.name}_join"
-        taken[junction.name] += 1
+        base, number = junction.name, 1
+        while junction.name in taken:
+            junction.name = f"{base}_join" if number == 1 else f"{base}_join_{number}"
+            number += 1
+        taken.add(junction.name)
         models.append(junction)
     return models
+
+
+def _on_delete(options: dict[str, str]) -> str | None:
+    """A relation's ``onDelete``, ``None`` when it gives none."""
+    given = (_string(options.get("onDelete", "")) or "").upper()
+    return _ON_DELETE.get(given) if given else None
+
+
+def _inverse_options(
+    project: _Project, f: _File, d: _Decorator, hit: tuple[_File, _Class] | None,
+) -> dict[str, str] | None:
+    """Options of the relation on the other side of a many-to-many, the
+    property its second argument names (``(tag) => tag.posts``), or ``None``
+    when there is no such relation."""
+    if hit is None or len(d.args) < 2:
+        return None
+    raw = f.source.raw(d.args[1])
+    m = re.search(rf"\.\s*({_IDENT})\s*$", raw) or re.fullmatch(r"""\s*['"]([^'"]+)['"]\s*""", raw)
+    if not m:
+        return None
+    prop = m.group(1)
+    for g, cls in project.ancestors(*hit):
+        for other in cls.members:
+            if other.name != prop:
+                continue
+            for x in other.decorators:
+                if project.decorator(g, x) == "ManyToMany":
+                    return _options(other.source, x)
+    return None
+
+
+def _junction_policies(
+    junction: ParsedModel, on_delete: str | None, inverse: dict[str, str] | None, constrained: bool,
+) -> None:
+    """What the join table's two keys do on delete, as TypeORM makes them: the
+    owner's key takes the relation's ``onDelete`` or CASCADE; the other key
+    takes the inverse relation's (none: NO ACTION), or CASCADE when there is
+    no inverse relation."""
+    heads = [f for f in junction.fields if f.is_relation]
+    policies = [on_delete or "CASCADE", "CASCADE" if inverse is None else (_on_delete(inverse) or "NO_ACTION")]
+    for head, policy in zip(heads, policies):
+        head.on_delete = policy if constrained else None
 
 
 def _discriminator(project: _Project, f: _File, cls: _Class, table: _Table) -> None:
@@ -1109,7 +1311,7 @@ def _join_specs(src: _Source, joins: list[_Decorator]) -> list[dict[str, str]]:
 
 def _foreign_key(
     table: _Table, target: _Table, member: _Member, kind: str,
-    joins: list[_Decorator], options: dict[str, str], on_delete: str,
+    joins: list[_Decorator], options: dict[str, str], on_delete: str | None,
 ) -> None:
     target_keys = target.primary_columns()
     specs = _join_specs(member.source, joins)
@@ -1143,6 +1345,10 @@ def _foreign_key(
             )
             table.fields[name] = row
             table.model.fields.append(row)
+        elif referenced is not None:
+            # TypeORM gives a declared join column the type of the column it
+            # points at.
+            row.type = referenced.type
         key_fields.append(row)
     free = [f for f in key_fields if not f.is_relation]
     if free:
@@ -1157,9 +1363,12 @@ def _foreign_key(
         )
         table.model.fields.append(row)
     row.is_relation = True
+    # One key column is unique when a unique key covers it alone, or when it is
+    # the whole primary key; one column of a composite primary key is not.
     single = key_fields[0] if len(key_fields) == 1 else None
+    declared = next((c for c in table.columns.values() if single is not None and c.name == single.name), None)
     unique = kind == "OneToOne" or (
-        single is not None and (single.primary_key or "UNIQUE" in single.args.split())
+        declared is not None and (declared.unique or (declared.primary and len(table.primary_columns()) == 1))
     )
     row.related_model = target.model.name
     row.relation_kind = "OneToOneField" if unique else "ForeignKey"
@@ -1174,26 +1383,45 @@ def _join_table(owner: _Table, target: _Table, member: _Member, d: _Decorator, a
     src = member.source
     spec = src.obj(d.args[0]) if d.args else None
     spec = spec or {}
-    owner_table = owner.table.rsplit(".", 1)[-1]
-    target_table = target.table.rsplit(".", 1)[-1]
     name = (_string(src.raw(spec["name"])) if "name" in spec else None) or _snake(
-        f"{owner_table}_{member.name.replace('.', '_')}_{target_table}"
+        f"{owner.bare}_{member.name.replace('.', '_')}_{target.bare}"
     )
-    schema = _string(src.raw(spec["schema"])) if "schema" in spec else None
+    # The owner's schema unless the join table names its own.
+    schema = (_string(src.raw(spec["schema"])) if "schema" in spec else None) or owner.schema
 
-    def side(key: str, table: _Table) -> list[tuple[str, _Column]]:
-        obj = src.obj(spec[key]) if key in spec else None
-        given = {k: _string(src.raw(v)) or src.raw(v) for k, v in (obj or {}).items()}
-        keys = table.primary_columns()
-        ref_name = given.get("referencedColumnName")
-        if ref_name:
-            keys = [c for c in table.columns.values() if ref_name in (c.name, c.member.name)][:1] or keys[:1]
-        bare = table.table.rsplit(".", 1)[-1]
-        name = given.get("name")
-        return [(name if name and len(keys) == 1 else _camel(f"{bare}_{ref.name}"), ref) for ref in keys]
+    def side(single: str, plural: str, table: _Table) -> list[tuple[str, _Column]]:
+        """The join table's columns for one side: ``joinColumn`` or
+        ``joinColumns``, matched to the referenced columns as TypeORM does."""
+        if single in spec:
+            spans = [spec[single]]
+        elif plural in spec and src.raw(spec[plural]).startswith("["):
+            start = src.code.index("[", spec[plural][0])
+            spans = _split(src.code, start + 1, _close(src.code, start))
+        else:
+            spans = []
+        given = [
+            {k: _string(src.raw(v)) or src.raw(v) for k, v in obj.items()}
+            for obj in (src.obj(s) for s in spans) if obj is not None
+        ]
+        if any(g.get("referencedColumnName") for g in given):
+            keys = [
+                c for g in given for c in table.columns.values()
+                if c.member.name == g.get("referencedColumnName")
+            ]
+        else:
+            keys = table.primary_columns()
+        out = []
+        for ref in keys:
+            named = next(
+                (g["name"] for g in given
+                 if g.get("name") and g.get("referencedColumnName") in (None, ref.member.name)),
+                None,
+            )
+            out.append((named or _camel(f"{table.bare}_{ref.name}"), ref))
+        return out
 
-    left = side("joinColumn", owner)
-    right = side("inverseJoinColumn", target)
+    left = side("joinColumn", "joinColumns", owner)
+    right = side("inverseJoinColumn", "inverseJoinColumns", target)
     if len(left) == 1 and len(right) == 1 and left[0][0] == right[0][0]:
         left = [(left[0][0] + "_1", left[0][1])]
         right = [(right[0][0] + "_2", right[0][1])]
@@ -1203,7 +1431,7 @@ def _join_table(owner: _Table, target: _Table, member: _Member, d: _Decorator, a
         file_path=owner.model.file_path,
         line_number=member.line,
         base_classes=[],
-        meta={"joinTable": f"{owner.model.name}.{member.name}"},
+        meta={"joinTable": f"{owner.model.name}.{member.name}", **({"schema": schema} if schema else {})},
         orm="typeorm",
         table_name=f"{schema}.{name}" if schema else name,
     )
@@ -1237,6 +1465,9 @@ def _join_table(owner: _Table, target: _Table, member: _Member, d: _Decorator, a
 
 def _depends_on_typeorm(package_json: Path) -> bool:
     try:
+        # A named pipe would block the read.
+        if not stat.S_ISREG(os.stat(package_json).st_mode):
+            return False
         data = json.loads(package_json.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
@@ -1323,6 +1554,7 @@ def scan_typeorm_models(
     root_path = Path(root).resolve()
     files: list[_File] = []
     others: dict[Path, str] = {}
+    sources: set[Path] = set()
     read = 0
     for path in iter_typeorm_sources(root_path, exclude_globs):
         try:
@@ -1330,6 +1562,7 @@ def scan_typeorm_models(
         except OSError:
             continue
         read += 1
+        sources.add(path)
         # Entities, most of their base classes and mixins, and a project's own
         # column decorators all import a decorator from TypeORM.
         if _imports_typeorm_decorators(text):
@@ -1338,23 +1571,53 @@ def scan_typeorm_models(
             others[path] = text
     if not files:
         return [], read
+    # An entity that imports only a project's own ``Entity`` wrapper
+    # (``@FeatureFlagEntity(...)``) from the module that defines it.
+    wrappers = _Project(files, root_path, sources).entity_kinds
+    for p, text in list(others.items()):
+        if "@" not in text:
+            continue
+        for m in _IMPORT_RE.finditer(text):
+            target = _module_path(p, m.group(3), sources)
+            names = {re.split(r"\s+as\s+", part.strip())[0].strip() for part in re.split(r"[{},]", m.group(1))}
+            if target is not None and any((target, name) in wrappers for name in names):
+                files.append(_parse_file(p, others.pop(p)))
+                break
     # A base class with no decorator of its own (``abstract class Source
-    # extends BaseEntity``) still passes on its base's columns.
+    # extends BaseEntity``) still passes on its base's columns. An imported
+    # base is read from the file it is imported from, whatever else is named
+    # like it; a name that isn't imported is looked for in every file.
     known = {cls.name for f in files for cls in f.classes}
     while others:
-        wanted = {cls.base for f in files for cls in f.classes if cls.base} - known
-        wanted |= {base for f in files for _, base in f.compositions.values()} - known
-        if not wanted:
-            break
-        pattern = re.compile(rf"\bclass\s+(?:{'|'.join(map(re.escape, sorted(wanted)))})\b")
-        found = [p for p, text in others.items() if pattern.search(text)]
+        found: list[Path] = []
+        wanted: set[str] = set()
+        parsed_paths = {f.source.path for f in files}
+        for f in files:
+            bases = [cls.base for cls in f.classes if cls.base] + [b for _, b in f.compositions.values()]
+            for base in bases:
+                imported = f.imports.get(base.split(".")[0])
+                if imported is not None:
+                    source = _module_path(f.source.path, imported[0], others)
+                    if source is not None:
+                        found.append(source)
+                        continue
+                    if _module_path(f.source.path, imported[0], parsed_paths) is not None:
+                        continue
+                    if imported[1] != "*":
+                        base = imported[1]
+                if base not in known:
+                    wanted.add(base)
+        if wanted:
+            pattern = re.compile(rf"\bclass\s+(?:{'|'.join(map(re.escape, sorted(wanted)))})\b")
+            found += [p for p, text in others.items() if pattern.search(text)]
         if not found:
             break
-        for p in found:
-            parsed = _parse_file(p, others.pop(p))
-            files.append(parsed)
-            known |= {cls.name for cls in parsed.classes}
-    project = _Project(files, root_path)
+        for p in dict.fromkeys(found):
+            if p in others:
+                parsed = _parse_file(p, others.pop(p))
+                files.append(parsed)
+                known |= {cls.name for cls in parsed.classes}
+    project = _Project(files, root_path, sources)
     name = "typeorm"
     number = 2
     while name in taken_names:

@@ -266,9 +266,10 @@ def test_foreign_keys(tmp_path: Path) -> None:
     assert (author.type, author.args, author.nullable) == ("uuid", "NOT NULL", False)
     assert (author.related_model, author.relation_kind, author.on_delete) == ("User", "ForeignKey", "CASCADE")
     assert (author.key_columns, author.references) == (("authorId",), ("id",))
-    # @JoinColumn names a column the class declares: the key goes on it.
+    # @JoinColumn names a column the class declares: the key goes on it, with
+    # the type of the key it points at, as TypeORM gives it.
     editor = post["editorId"]
-    assert (editor.type, editor.related_model, editor.on_delete) == ("varchar", "User", "SET_NULL")
+    assert (editor.type, editor.related_model, editor.on_delete) == ("uuid", "User", "SET_NULL")
     assert "editor" not in post
     parent = post["parent_slug"]
     assert (parent.related_model, parent.references, parent.on_delete) == ("Post", ("slug",), "NO_ACTION")
@@ -279,8 +280,9 @@ def test_foreign_keys(tmp_path: Path) -> None:
     assert "profileId" not in _fields(models["User"])
 
     join = models["posts_tags_tag"]
+    # The join table is in its owner's schema, as TypeORM makes it.
     assert (join.table_name, join.meta) == (
-        "posts_tags_tag", {"joinTable": "Post.tags", "primaryKey": "postsId, tagName"},
+        "blog.posts_tags_tag", {"joinTable": "Post.tags", "schema": "blog", "primaryKey": "postsId, tagName"},
     )
     rows = _fields(join)
     assert (rows["postsId"].type, rows["postsId"].related_model, rows["postsId"].on_delete) == ("uuid", "Post", "CASCADE")
@@ -389,7 +391,7 @@ def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
 
     assert main(["describe", "Post", "--path", str(tmp_path)]) == 0
     described = capsys.readouterr().out
-    assert '_@Entity("blog.posts") class Post_' in described
+    assert '_@Entity({ schema: "blog", name: "posts" }) class Post_' in described
     assert "| `authorId` | ForeignKey | **User** |" in described
 
     assert main(["hover", "Tag", "--path", str(tmp_path)]) == 0
@@ -411,3 +413,198 @@ def test_mcp_accepts_a_typeorm_only_workspace(tmp_path: Path) -> None:
         ("typeorm.Post", "authorId", "CASCADE"),
         ("typeorm.Profile", "userId", "CASCADE"),
     ]
+
+
+SHAPES = {
+    "api/package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+    "api/member.ts": """import { Column, Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity("us\\u0065rs")
+export class Member {
+  @PrimaryGeneratedColumn("uuid") id: string;
+  clean(s: string) { return s.replace(/\\}/g, "").split(/[}{]/).length / 2; }
+  @Column("varchar") status = "open";
+  @Column() note: string;
+}
+""",
+    "api/order.ts": """import { Column, Entity, JoinColumn, ManyToMany, ManyToOne, JoinTable, PrimaryColumn } from "typeorm";
+import * as billing from "./billing";
+import { Member } from "./member";
+import { Tag } from "./tag";
+
+@Entity("orders", { name: "legacy_orders", schema: "sales" })
+export class Order {
+  @PrimaryColumn() tenantId: string;
+  @PrimaryColumn() number: number;
+
+  @ManyToOne(() => Member)
+  @JoinColumn({ name: "tenantId" })
+  tenant: Member;
+
+  @Column({ default: "not UNIQUE here" }) ownerId: string;
+  @ManyToOne(() => Member)
+  @JoinColumn({ name: "ownerId" })
+  owner: Member;
+
+  @ManyToOne(() => Member, { createForeignKeyConstraints: false })
+  watcher: Member;
+
+  @ManyToOne(() => billing.Account)
+  account: billing.Account;
+
+  @ManyToMany(() => Tag, (tag) => tag.orders, { onDelete: "RESTRICT" })
+  @JoinTable({
+    name: "order_tags",
+    joinColumns: [
+      { name: "order_tenant", referencedColumnName: "tenantId" },
+      { name: "order_number", referencedColumnName: "number" },
+    ],
+    inverseJoinColumns: [{ name: "tag_ref", referencedColumnName: "id" }],
+  })
+  tags: Tag[];
+}
+""",
+    "api/tag.ts": """import { Entity, ManyToMany, PrimaryGeneratedColumn } from "typeorm";
+import { Order } from "./order";
+
+@Entity()
+export class Tag {
+  @PrimaryGeneratedColumn() id: number;
+  @ManyToMany(() => Order, (order) => order.tags) orders: Order[];
+}
+""",
+    "api/account.ts": """import { Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity()
+export class Account {
+  @PrimaryGeneratedColumn() id: number;
+}
+""",
+    "api/billing.ts": """import { Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity({ schema: "billing" })
+export class Account {
+  @PrimaryGeneratedColumn("uuid") id: string;
+}
+""",
+}
+
+
+def test_shapes_typeorm_reads_as_typeorm_does(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, SHAPES))
+    member = models["Member"]
+    # An escape in the name is decoded; a regular expression with a brace in a
+    # method doesn't end the class; a property with an initializer and no type
+    # is a column of the decorator's type.
+    assert member.table_name == "users"
+    assert _row(member, "status") == ("varchar", "NOT NULL", False, False)
+    assert _row(member, "note") == ("varchar", "NOT NULL", False, False)
+
+    order = models["Order"]
+    # The positional name wins over the options' ``name``.
+    assert (order.table_name, order.meta["schema"]) == ("sales.orders", "sales")
+    rows = _fields(order)
+    # One column of a composite primary key is not unique.
+    assert (rows["tenantId"].related_model, rows["tenantId"].relation_kind) == ("Member", "ForeignKey")
+    # UNIQUE inside a default is not a unique key.
+    assert rows["ownerId"].relation_kind == "ForeignKey"
+    # No constraint, no delete policy.
+    assert (rows["watcherId"].related_model, rows["watcherId"].on_delete) == ("Member", None)
+    # ``billing.Account`` is the namespace's class, not the other Account.
+    assert rows["accountId"].related_model == "api_billing_Account"
+    assert rows["accountId"].type == "uuid"
+
+    join = models["order_tags"]
+    # In the owner's schema, with the names joinColumns and inverseJoinColumns
+    # give; the owner's key takes onDelete, the other key the inverse
+    # relation's, NO ACTION as it has none.
+    assert join.table_name == "sales.order_tags"
+    keys = _fields(join)
+    assert [f.name for f in join.fields] == ["order_tenant", "order_number", "tag_ref"]
+    assert (keys["order_tenant"].on_delete, keys["order_tenant"].key_columns) == (
+        "RESTRICT", ("order_tenant", "order_number"),
+    )
+    assert (keys["tag_ref"].related_model, keys["tag_ref"].on_delete) == ("Tag", "NO_ACTION")
+
+
+def test_shapes_typeorm_display(tmp_path: Path) -> None:
+    from orm_lens.formatters import format_model
+
+    files = dict(SHAPES)
+    files["api/report.ts"] = """import { ViewEntity, ViewColumn } from "typeorm";
+
+@ViewEntity("order_report")
+export class OrderReport {
+  @ViewColumn() total: number;
+}
+"""
+    models = _models(_write(tmp_path, files))
+    assert '@Entity({ schema: "sales", name: "orders" }) class Order' in format_model(models["Order"])
+    assert '@ViewEntity("order_report") class OrderReport' in format_model(models["OrderReport"])
+
+
+def test_names_and_wrappers_follow_imports(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "api/package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+        # Two classes whose path names would be the same.
+        "api/a-b/entry.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
+                            "@Entity() export class Entry { @PrimaryColumn() id: number; }\n",
+        "api/a_b/entry.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
+                            "@Entity() export class Entry { @PrimaryColumn() id: number; }\n",
+        # A class with the junction's name, and two junctions of that name.
+        "api/links.ts": """import { Entity, JoinTable, ManyToMany, PrimaryColumn } from "typeorm";
+@Entity() export class links { @PrimaryColumn() id: number; }
+@Entity() export class Page {
+  @PrimaryColumn() id: number;
+  @ManyToMany(() => links) @JoinTable({ name: "links" }) items: links[];
+}
+@Entity() export class Book {
+  @PrimaryColumn() id: number;
+  @ManyToMany(() => links) @JoinTable({ name: "links" }) items: links[];
+}
+""",
+        # Two functions named JsonColumn: only the one that calls Column() makes columns.
+        "api/columns.ts": 'import { Column } from "typeorm";\n'
+                          'export function JsonColumn() { return Column({ type: "json" }); }\n',
+        "api/meta.ts": "export function JsonColumn() { return (target: object, key: string) => undefined; }\n",
+        "api/doc.ts": 'import { Entity, PrimaryColumn } from "typeorm";\nimport { JsonColumn } from "./meta";\n'
+                      "@Entity() export class Doc { @PrimaryColumn() id: number; @JsonColumn() extra: object; }\n",
+        # An entity that imports only the project's Entity wrapper.
+        "api/flags.ts": 'import { Entity } from "typeorm";\n'
+                        "export function FlagEntity(flag: string, name: string) { return Entity(name); }\n",
+        "api/flagged.ts": 'import { FlagEntity } from "./flags";\n'
+                          '@FlagEntity("beta", "flagged_things") export class Flagged {}\n',
+        # Order's Base is the imported one, not the other class named Base.
+        "api/core.ts": 'import { CreateDateColumn, PrimaryGeneratedColumn } from "typeorm";\n'
+                       "export abstract class Core { @PrimaryGeneratedColumn() id: number; "
+                       "@CreateDateColumn() createdAt: Date; }\n",
+        "api/order-base.ts": 'import { Core } from "./core";\nexport abstract class Base extends Core {}\n',
+        "api/legacy.ts": 'import { Column } from "typeorm";\n'
+                         "export abstract class Base { @Column() legacy: string; }\n",
+        "api/order.ts": 'import { Entity } from "typeorm";\nimport { Base } from "./order-base";\n'
+                        "@Entity() export class Order extends Base {}\n",
+    })
+    models = _models(tmp_path)
+    assert {"api_a_b_entry_Entry", "api_a_b_entry_Entry_2"} <= set(models)
+    assert sorted(n for n in models if n.startswith("links")) == ["links", "links_join", "links_join_2"]
+    assert "extra" not in _fields(models["Doc"])
+    assert models["Flagged"].table_name == "flagged_things"
+    assert [f.name for f in models["Order"].fields] == ["id", "createdAt"]
+
+
+def test_a_malformed_string_is_rejected_quickly() -> None:
+    import time
+
+    from orm_lens.typeorm_parser import _string
+
+    start = time.perf_counter()
+    assert _string('"' + "\\a" * 40) is None
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs named pipes")
+def test_a_package_json_pipe_is_skipped(tmp_path: Path) -> None:
+    import os
+
+    os.mkfifo(tmp_path / "package.json")
+    assert not has_typeorm_project(tmp_path)

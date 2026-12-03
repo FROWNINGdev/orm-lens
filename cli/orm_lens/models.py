@@ -197,7 +197,9 @@ class ParsedModel:
     it. Prisma: ``@@map``, or the model name. Drizzle: the table's name, after
     its schema when that is not the default one. Rails: the table's name.
     EF Core: ``ToTable``, after its schema when it names one. TypeORM: the
-    name ``@Entity`` gives, or the class name in snake_case."""
+    name ``@Entity`` gives, or the class name in snake_case, after its schema
+    (``auth.users``) when it names one; a join table is in its own schema or
+    its owner's, the same way. The schema is also ``meta["schema"]``."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
