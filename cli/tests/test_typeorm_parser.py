@@ -608,3 +608,95 @@ def test_a_package_json_pipe_is_skipped(tmp_path: Path) -> None:
 
     os.mkfifo(tmp_path / "package.json")
     assert not has_typeorm_project(tmp_path)
+
+
+IMPORTS = {
+    "api/package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+    # Names: a quote, a surrogate pair; ``of`` is a name, so ``of / 2`` divides.
+    "api/report.ts": """import { Column, Entity, PrimaryColumn } from "typeorm";
+@Entity('daily"report') export class Report {
+  @PrimaryColumn() id: number;
+  ratio() { const of = 8; return of / 2; } @Column() score: number = 8 / 2;
+}
+@Entity("orders_\\uD83D\\uDE00") export class Emoji { @PrimaryColumn() id: number; }
+""",
+    # A wrapper through ``import * as orm``, one re-exported by a barrel, and
+    # one imported under a built-in's name.
+    "api/columns/json.ts": 'import * as orm from "typeorm";\n'
+                           'export function JsonColumn() { return orm.Column({ type: "json" }); }\n',
+    "api/columns/index.ts": 'export * from "./json";\n',
+    # ``./helpers`` is helpers.ts, which has a JsonColumn of its own.
+    "api/helpers.ts": "export function JsonColumn() { return (target: object, key: string) => undefined; }\n",
+    "api/helpers/index.ts": 'import { Column } from "typeorm";\n'
+                            'export function JsonColumn() { return Column({ type: "json" }); }\n',
+    "api/settings.ts": """import { Entity, PrimaryColumn } from "typeorm";
+import { JsonColumn } from "./columns";
+import { JsonColumn as Column } from "./columns/json.js";
+import { JsonColumn as Other } from "./helpers";
+@Entity() export class Settings {
+  @PrimaryColumn() id: number;
+  @JsonColumn() data: object;
+  @Column() prefs: string;
+  @Other() ignored: object;
+}
+""",
+    # A key on a key: Order.profileId -> Profile.id -> User.id, read Order first.
+    "api/a_order.ts": """import { Column, Entity, JoinColumn, ManyToOne, PrimaryColumn } from "typeorm";
+import { Profile } from "./z_profile";
+@Entity() export class Order {
+  @PrimaryColumn() id: number;
+  @Column() profileId: string;
+  @ManyToOne(() => Profile) @JoinColumn({ name: "profileId" }) profile: Profile;
+}
+""",
+    "api/z_profile.ts": """import { Column, Entity, JoinColumn, OneToOne, PrimaryColumn, PrimaryGeneratedColumn } from "typeorm";
+@Entity() export class User { @PrimaryGeneratedColumn("uuid") id: string; }
+@Entity() export class Profile {
+  @PrimaryColumn("varchar") id: string;
+  @OneToOne(() => User) @JoinColumn({ name: "id" }) user: User;
+}
+""",
+    # A self-reference with a composite key, and an inverse in parentheses.
+    "api/node.ts": """import { Entity, JoinTable, ManyToMany, PrimaryColumn } from "typeorm";
+@Entity() export class Node {
+  @PrimaryColumn() tenantId: number;
+  @PrimaryColumn() id: number;
+  @ManyToMany(() => Node) @JoinTable() children: Node[];
+}
+@Entity() export class Label {
+  @PrimaryColumn() id: number;
+  @ManyToMany(() => Card, (card) => (card.labels)) @JoinTable() cards: Card[];
+}
+@Entity() export class Card {
+  @PrimaryColumn() id: number;
+  @ManyToMany(() => Label, (label) => label.cards, { onDelete: "RESTRICT" }) labels: Label[];
+}
+""",
+    # Its own package, without TypeORM: not read.
+    "api/web/package.json": '{"dependencies": {"react": "^19.0.0"}}',
+    "api/web/widget.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
+                         "@Entity() export class Widget { @PrimaryColumn() id: number; }\n",
+}
+
+
+def test_imports_and_names_as_typescript_reads_them(tmp_path: Path) -> None:
+    from orm_lens.formatters import format_model
+
+    models = _models(_write(tmp_path, IMPORTS))
+    assert "Widget" not in models
+    report = models["Report"]
+    assert [f.name for f in report.fields] == ["id", "score"]
+    assert "@Entity(\"daily\\\"report\") class Report" in format_model(report)
+    assert models["Emoji"].table_name == "orders_\U0001f600"
+
+    settings = _fields(models["Settings"])
+    assert (settings["data"].type, settings["prefs"].type) == ("json", "json")
+    assert "ignored" not in settings
+
+    assert _fields(models["Order"])["profileId"].type == "uuid"
+    assert _fields(models["Profile"])["id"].type == "uuid"
+
+    children = models["node_children_node"]
+    assert [f.name for f in children.fields] == ["nodeTenantId_1", "nodeId_1", "nodeTenantId_2", "nodeId_2"]
+    cards = _fields(models["label_cards_card"])
+    assert (cards["labelId"].on_delete, cards["cardId"].on_delete) == ("CASCADE", "RESTRICT")

@@ -78,9 +78,14 @@ def _declaration(model: ParsedModel) -> str:
         table = model.table_name or model.name
         schema = model.meta.get("schema")
         # Only the schema in front is dropped: a table name may have a dot.
+        # Names are written as string literals, quotes and backslashes escaped.
         if schema and table.startswith(f"{schema}."):
-            return f'{decorator}({{ schema: "{schema}", name: "{table[len(schema) + 1:]}" }}) class {model.name}'
-        return f'{decorator}("{table}") class {model.name}'
+            bare = table[len(schema) + 1:]
+            return (
+                f"{decorator}({{ schema: {json.dumps(schema, ensure_ascii=False)}, "
+                f"name: {json.dumps(bare, ensure_ascii=False)} }}) class {model.name}"
+            )
+        return f"{decorator}({json.dumps(table, ensure_ascii=False)}) class {model.name}"
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"

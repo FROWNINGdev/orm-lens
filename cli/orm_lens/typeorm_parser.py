@@ -89,9 +89,11 @@ _ESCAPE_RE = re.compile(r"\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 #: After these a ``/`` starts a regular expression, not a division.
 _REGEX_AFTER = frozenset("(,=:[!&|?{};+-*%<>~^")
+#: Reserved words only: ``of`` and the like are names as well (``of / 2``).
 _REGEX_KEYWORDS = frozenset(
-    {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "instanceof", "yield", "await", "else", "do"}
+    {"return", "typeof", "case", "in", "delete", "void", "throw", "new", "instanceof", "yield", "await", "else", "do"}
 )
+_CALL_RE = re.compile(rf"\b({_IDENT}(?:\s*\.\s*{_IDENT})*)\s*\(")
 _ARROW_TARGET_RE = re.compile(rf"^\(?\s*(?:{_IDENT}\s*(?::\s*[^)]*)?)?\)?\s*=>\s*\(?\s*({_IDENT}(?:\.{_IDENT})*)")
 _TEST_FILE_RE = re.compile(r"[.](?:spec|test)[.]ts$")
 _OWN_PRIMARY_RE = re.compile(r"Primary[A-Z]\w*")
@@ -246,7 +248,12 @@ def _string(raw: str) -> str | None:
     m = _STRING_RE.fullmatch(raw)
     if not m or "${" in raw:
         return None
-    return _ESCAPE_RE.sub(_unescape, m.group(2))
+    value = _ESCAPE_RE.sub(_unescape, m.group(2))
+    try:
+        # ``😀`` is one character written as two halves.
+        return value.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeDecodeError:
+        return value
 
 
 def _unescape(m: re.Match[str]) -> str:
@@ -663,19 +670,56 @@ def _module_path(path: Path, module: str, among: Collection[Path]) -> Path | Non
     if not module.startswith("."):
         return None
     base = Path(os.path.normpath(path.parent / module))
-    for candidate in (base.with_name(base.name + ".ts"), base / "index.ts", base):
+    candidates = [base.with_name(base.name + ".ts"), base / "index.ts", base]
+    # ``./order-base.js`` names ``order-base.ts`` in TypeScript.
+    for js, ts in ((".js", ".ts"), (".mjs", ".mts"), (".cjs", ".cts")):
+        if base.name.endswith(js):
+            candidates.insert(0, base.with_name(base.name[: -len(js)] + ts))
+    for candidate in candidates:
         if candidate in among:
             return candidate
     return None
 
 
+@dataclass
+class _Exports:
+    """What a file declares and passes on, for following an import."""
+
+    declared: set[str]
+    named: dict[str, tuple[str, str]]
+    """``export { A as B } from "./m"`` -> {"B": ("./m", "A")}."""
+    star: list[str]
+    """``export * from "./m"``."""
+
+
+_EXPORT_STAR_RE = re.compile(r"""\bexport\s*\*\s*from\s*['"]([^'"]+)['"]""")
+_EXPORT_NAMED_RE = re.compile(r"""\bexport\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]""")
+
+
+def _exports(text: str) -> _Exports:
+    declared = {m.group(1) for regex in (_FUNCTION_RE, _ARROW_RE) for m in regex.finditer(text)}
+    named: dict[str, tuple[str, str]] = {}
+    for m in _EXPORT_NAMED_RE.finditer(text):
+        for part in m.group(1).split(","):
+            names = re.split(r"\s+as\s+", part.strip())
+            if names[0]:
+                named[names[-1].strip()] = (m.group(2), names[0].strip())
+    return _Exports(declared, named, [m.group(1) for m in _EXPORT_STAR_RE.finditer(text)])
+
+
 class _Project:
-    def __init__(self, files: list[_File], root: Path, sources: Collection[Path] = ()) -> None:
+    def __init__(
+        self, files: list[_File], root: Path, sources: Collection[Path] = (),
+        exports: dict[Path, _Exports] | None = None,
+    ) -> None:
         self.files = files
         self.root = root
         self.by_path = {f.source.path: f for f in files}
         self.sources = set(sources) | set(self.by_path)
         """Every TypeScript file read, parsed or not."""
+        self.exports = dict(exports or {})
+        for f in files:
+            self.exports.setdefault(f.source.path, _exports(f.source.text))
         self.classes: dict[str, list[tuple[_File, _Class]]] = {}
         for f in files:
             for cls in f.classes:
@@ -699,8 +743,9 @@ class _Project:
             for name, (start, stop) in f.functions.items():
                 if name in _TYPEORM_NAMES:
                     continue
-                for m in re.finditer(rf"\b({_IDENT})\s*\(", f.source.code[start:stop]):
-                    if f.typeorm.get(m.group(1)) != "Entity":
+                # ``Entity(...)`` or ``orm.Entity(...)`` after ``import * as orm``.
+                for m in _CALL_RE.finditer(f.source.code[start:stop]):
+                    if f.typeorm.get(re.sub(r"\s+", "", m.group(1))) != "Entity":
                         continue
                     paren = start + m.end() - 1
                     args = _split(f.source.code, paren + 1, _close(f.source.code, paren))
@@ -720,8 +765,8 @@ class _Project:
                 for name, (start, stop) in f.functions.items():
                     if (f.source.path, name) in self.kinds or name in _TYPEORM_NAMES:
                         continue
-                    for m in re.finditer(rf"\b({_IDENT})\s*\(", f.source.code[start:stop]):
-                        called = m.group(1)
+                    for m in _CALL_RE.finditer(f.source.code[start:stop]):
+                        called = re.sub(r"\s+", "", m.group(1))
                         builtin = f.typeorm.get(called)
                         inner = self.column_kind(f, called) if called != name else None
                         if builtin in _COLUMN_DECORATORS:
@@ -760,15 +805,33 @@ class _Project:
             if name in f.functions:
                 return None
         if module is not None and module.startswith("."):
-            target = self.module(f, module)
-            if target is not None:
-                hit = table.get((target.source.path, name))
-                if hit is not None or name in target.functions:
-                    return hit
-            elif self.module_path(f, module) is not None:
-                # A file of the project that doesn't import TypeORM.
-                return None
+            path = self.module_path(f, module)
+            found = self.origin(path, name) if path is not None else None
+            if found is not None:
+                # The file that declares it, through ``export * from`` and
+                # ``export { X } from``: a wrapper there, or not one at all.
+                return table.get(found)
         return by_name.get(name)
+
+    def origin(self, path: Path, name: str, depth: int = 0) -> tuple[Path, str] | None:
+        """The file that declares the function ``name`` that ``path``
+        exports, and its name there, following re-exports; ``None`` when the
+        trail leaves the files read."""
+        exports = self.exports.get(path)
+        if exports is None or depth > 16:
+            return None
+        if name in exports.declared:
+            return path, name
+        if name in exports.named:
+            module, original = exports.named[name]
+            target = _module_path(path, module, self.sources)
+            return self.origin(target, original, depth + 1) if target is not None else None
+        for module in exports.star:
+            target = _module_path(path, module, self.sources)
+            found = self.origin(target, name, depth + 1) if target is not None else None
+            if found is not None:
+                return found
+        return None
 
     def column_kind(self, f: _File, local: str) -> _ColumnKind | None:
         return self._lookup(f, local, self.kinds, self.kind_names)
@@ -803,8 +866,10 @@ class _Project:
 
     def module(self, f: _File, module: str) -> _File | None:
         """The parsed file a relative import names."""
-        path = self.module_path(f, module, self.by_path)
-        return self.by_path[path] if path is not None else None
+        # Resolved among every file, as TypeScript does: ``./helpers`` is
+        # ``helpers.ts`` even when only ``helpers/index.ts`` was parsed.
+        path = self.module_path(f, module)
+        return self.by_path.get(path) if path is not None else None
 
     def module_path(self, f: _File, module: str, among: Collection[Path] | None = None) -> Path | None:
         """The file of the project a relative import names."""
@@ -954,7 +1019,8 @@ def _default(raw: str) -> str:
 def _column(project: _Project, f: _File, member: _Member, decorator: str, d: _Decorator) -> _Column:
     src = member.source
     options = _options(src, d)
-    kind = None if decorator in _COLUMN_DECORATORS else project.column_kind(f, d.name)
+    # Built in only when imported from TypeORM: ``JsonColumn as Column`` is the wrapper.
+    kind = None if d.name in f.typeorm else project.column_kind(f, d.name)
     builtin = kind.builtin if kind else decorator
     positional = [_string(src.raw(span)) for span in d.args if src.obj(span) is None]
     column_type: str | None = None
@@ -1188,6 +1254,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             t.model.meta["primaryKey"] = ", ".join(c.name for c in t.primary_columns())
 
     by_class = {id(cls): tables[id(owner[id(cls)][1])] for _, cls in entities if id(cls) in owner}
+    keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]] = []
+    for table, g, member, d, kind in relations:
+        name = _target(member.source, d)
+        hit = project.resolve(g, name) if name else None
+        target = by_class.get(id(hit[1])) if hit else None
+        joins = [x for x in member.decorators if project.decorator(g, x) == "JoinColumn"]
+        if target is not None and (kind == "ManyToOne" or (kind == "OneToOne" and joins)):
+            keys.append((table, target, member, joins))
+    _settle_types(keys)
     junctions: list[ParsedModel] = []
     for table, g, member, d, kind in relations:
         src = member.source
@@ -1247,7 +1322,8 @@ def _inverse_options(
     if hit is None or len(d.args) < 2:
         return None
     raw = f.source.raw(d.args[1])
-    m = re.search(rf"\.\s*({_IDENT})\s*$", raw) or re.fullmatch(r"""\s*['"]([^'"]+)['"]\s*""", raw)
+    # ``(tag) => tag.orders``, ``(tag) => (tag.orders)`` or ``"orders"``.
+    m = re.search(rf"\.\s*({_IDENT})[\s)]*$", raw) or re.fullmatch(r"""\s*['"]([^'"]+)['"]\s*""", raw)
     if not m:
         return None
     prop = m.group(1)
@@ -1309,10 +1385,27 @@ def _join_specs(src: _Source, joins: list[_Decorator]) -> list[dict[str, str]]:
     return specs
 
 
-def _foreign_key(
-    table: _Table, target: _Table, member: _Member, kind: str,
-    joins: list[_Decorator], options: dict[str, str], on_delete: str | None,
-) -> None:
+def _settle_types(keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]]) -> None:
+    """Give every declared join column the type of the column it points at,
+    until nothing changes, so a key on a key (``Order.profileId`` ->
+    ``Profile.id`` -> ``User.id``) gets the type at the end of the chain
+    whatever order the relations come in."""
+    for _ in range(len(keys) + 1):
+        changed = False
+        for table, target, member, joins in keys:
+            for name, referenced in _key_pairs(target, member, joins):
+                local = next((c for c in table.columns.values() if c.name == name), None)
+                if local is not None and referenced is not None and local.type != referenced.type:
+                    local.type = referenced.type
+                    if name in table.fields:
+                        table.fields[name].type = referenced.type
+                    changed = True
+        if not changed:
+            return
+
+
+def _key_pairs(target: _Table, member: _Member, joins: list[_Decorator]) -> list[tuple[str, _Column | None]]:
+    """Each column of a relation's key and the column of ``target`` it points at."""
     target_keys = target.primary_columns()
     specs = _join_specs(member.source, joins)
     if not specs or (len(specs) == 1 and not specs[0].get("referencedColumnName") and len(target_keys) > 1):
@@ -1329,7 +1422,14 @@ def _foreign_key(
             referenced = target_keys[i] if i < len(target_keys) else None
         ref_property = referenced.member.name if referenced else (ref_name or "id")
         pairs.append((spec.get("name") or _camel(f"{member.name}_{ref_property}"), referenced))
+    return pairs
 
+
+def _foreign_key(
+    table: _Table, target: _Table, member: _Member, kind: str,
+    joins: list[_Decorator], options: dict[str, str], on_delete: str | None,
+) -> None:
+    pairs = _key_pairs(target, member, joins)
     nullable = _bool(options.get("nullable"))
     key_fields: list[ParsedField] = []
     for name, referenced in pairs:
@@ -1422,9 +1522,13 @@ def _join_table(owner: _Table, target: _Table, member: _Member, d: _Decorator, a
 
     left = side("joinColumn", "joinColumns", owner)
     right = side("inverseJoinColumn", "inverseJoinColumns", target)
-    if len(left) == 1 and len(right) == 1 and left[0][0] == right[0][0]:
-        left = [(left[0][0] + "_1", left[0][1])]
-        right = [(right[0][0] + "_2", right[0][1])]
+    # A name both sides give (a self-reference) becomes ``_1`` and ``_2``, pair
+    # by pair, as TypeORM's ``changeDuplicatedColumnNames`` does.
+    for i in range(len(left)):
+        for j in range(len(right)):
+            if left[i][0] == right[j][0]:
+                left[i] = (left[i][0] + "_1", left[i][1])
+                right[j] = (right[j][0] + "_2", right[j][1])
     model = ParsedModel(
         name=name,
         app_name=app_name,
@@ -1480,12 +1584,17 @@ def _depends_on_typeorm(package_json: Path) -> bool:
     return False
 
 
-def _walk(root: Path, max_depth: int | None = None):  # type: ignore[no-untyped-def]
+def _walk(root: Path, max_depth: int | None = None, own_package: bool = False):  # type: ignore[no-untyped-def]
+    """Directories under ``root`` and their files. With ``own_package``, a
+    directory with a ``package.json`` of its own is another package and is
+    left out."""
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
         if max_depth is not None and len(here.relative_to(root).parts) >= max_depth:
             dirnames[:] = []
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d.lower() not in _SKIP_DIRS)
+        if own_package:
+            dirnames[:] = [d for d in dirnames if not os.path.isfile(os.path.join(dirpath, d, "package.json"))]
         yield here, filenames
 
 
@@ -1503,10 +1612,10 @@ def iter_typeorm_sources(root: Path, exclude_globs: Sequence[str] = ()) -> list[
     out: list[Path] = []
     packages = typeorm_packages(root)
     prefix = len(str(root)) + 1
+    # Each package is read up to the packages inside it, which are read on
+    # their own when they depend on TypeORM too.
     for package in packages:
-        if any(p != package and p in package.parents for p in packages):
-            continue
-        for here, filenames in _walk(package):
+        for here, filenames in _walk(package, own_package=True):
             directory = str(here)
             for name in filenames:
                 if not name.endswith(".ts") or name.endswith(".d.ts") or _TEST_FILE_RE.search(name):
@@ -1555,6 +1664,7 @@ def scan_typeorm_models(
     files: list[_File] = []
     others: dict[Path, str] = {}
     sources: set[Path] = set()
+    exports: dict[Path, _Exports] = {}
     read = 0
     for path in iter_typeorm_sources(root_path, exclude_globs):
         try:
@@ -1563,6 +1673,8 @@ def scan_typeorm_models(
             continue
         read += 1
         sources.add(path)
+        if "export" in text:
+            exports[path] = _exports(text)
         # Entities, most of their base classes and mixins, and a project's own
         # column decorators all import a decorator from TypeORM.
         if _imports_typeorm_decorators(text):
@@ -1572,15 +1684,16 @@ def scan_typeorm_models(
     if not files:
         return [], read
     # An entity that imports only a project's own ``Entity`` wrapper
-    # (``@FeatureFlagEntity(...)``) from the module that defines it.
-    wrappers = _Project(files, root_path, sources).entity_kinds
+    # (``@FeatureFlagEntity(...)``), from its file or through re-exports.
+    probe = _Project(files, root_path, sources, exports)
     for p, text in list(others.items()):
         if "@" not in text:
             continue
         for m in _IMPORT_RE.finditer(text):
             target = _module_path(p, m.group(3), sources)
             names = {re.split(r"\s+as\s+", part.strip())[0].strip() for part in re.split(r"[{},]", m.group(1))}
-            if target is not None and any((target, name) in wrappers for name in names):
+            origins = [probe.origin(target, name) for name in names if name] if target is not None else []
+            if any(o is not None and o in probe.entity_kinds for o in origins):
                 files.append(_parse_file(p, others.pop(p)))
                 break
     # A base class with no decorator of its own (``abstract class Source
@@ -1617,7 +1730,7 @@ def scan_typeorm_models(
                 parsed = _parse_file(p, others.pop(p))
                 files.append(parsed)
                 known |= {cls.name for cls in parsed.classes}
-    project = _Project(files, root_path, sources)
+    project = _Project(files, root_path, sources, exports)
     name = "typeorm"
     number = 2
     while name in taken_names:
