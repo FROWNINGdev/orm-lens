@@ -475,8 +475,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "List every Django app, every package holding SQLAlchemy models "
             "and every Prisma schema, Drizzle output directory (read from its "
-            "latest snapshot), Rails schema, EF Core model snapshot, TypeORM "
-            "and Sequelize project in the workspace with model counts." + _WORKSPACE_HINT
+            "latest snapshot), Rails schema and EF Core model snapshot in the "
+            "workspace, plus one app for all its TypeORM entities and one for "
+            "all its Sequelize models, with model counts." + _WORKSPACE_HINT
         ),
     },
     "list_models": {

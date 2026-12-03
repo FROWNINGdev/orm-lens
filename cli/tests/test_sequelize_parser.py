@@ -304,3 +304,153 @@ def test_cli_and_mcp(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
         ("sequelize.Document", "createdById", "CASCADE"),
         ("sequelize.Document", "updatedById", "NO_ACTION"),
     ]
+
+
+REVIEW = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/models.js": """const { DataTypes, Model } = require("sequelize");
+class AuditLog extends Model {}
+AuditLog.init({
+  externalId: { type: DataTypes.STRING, field: "externalId" },
+}, { sequelize, underscored: true, createdAt: "createdOn" });
+class Event extends Model {}
+Event.init({ createdOn: { type: DataTypes.DATE, field: "recorded_at" } }, { sequelize, createdAt: "createdOn" });
+class Account extends Model {}
+Account.init({ code: { type: DataTypes.STRING(12), unique: true, field: "account_code" } }, { sequelize });
+class Invoice extends Model {}
+Invoice.init({
+  AccountId: { type: DataTypes.INTEGER, field: "account_fk", defaultValue: "not UNIQUE here" },
+}, { sequelize });
+Invoice.belongsTo(Account, { foreignKey: { field: "account_fk", allowNull: false } });
+class Payment extends Model {}
+Payment.init({ total: DataTypes.INTEGER }, { sequelize });
+Payment.belongsTo(Account, { foreignKey: "accountCode", targetKey: "code" });
+class Receipt extends Model {}
+Receipt.init({ AccountId: { type: DataTypes.INTEGER, defaultValue: "not UNIQUE here" } }, { sequelize });
+Receipt.belongsTo(Account);
+class User extends Model {}
+User.init({ name: DataTypes.STRING }, { sequelize });
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize });
+class Membership extends Model {}
+Membership.init({ level: DataTypes.STRING }, { sequelize });
+User.belongsToMany(Role, { through: Membership });
+User.belongsToMany(Role, { through: "user_roles", as: "grants" });
+Role.belongsToMany(User, { through: "user_roles", as: "holders" });
+User.belongsToMany(Account, { through: "user_accounts", constraints: false, timestamps: false });
+featureRegistry.define("Checkout", { enabled: true });
+""",
+    # A base that is underscored and a child that is not.
+    "api/a_base.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table({ underscored: true }) export class Tenanted extends Model { @Column tenantCode: string; }
+""",
+    "api/child.ts": """import { Table } from "sequelize-typescript";
+import { Tenanted } from "./a_base";
+@Table({ underscored: false }) export class Shop extends Tenanted {}
+""",
+    "api/posts.ts": """import { BelongsToMany, Column, Model, Table } from "sequelize-typescript";
+@Table export class Post extends Model {
+  @BelongsToMany(() => Tag, () => PostTag, "postRef", "tagRef") tags: Tag[];
+}
+@Table export class Tag extends Model {}
+@Table export class PostTag extends Model { @Column postRef: number; @Column tagRef: number; }
+""",
+    # Two paths that give one name.
+    "api/a-b/User.ts": 'import { Model, Table } from "sequelize-typescript";\n@Table export class Thing extends Model {}\n',
+    "api/a_b/User.ts": 'import { Model, Table } from "sequelize-typescript";\n@Table export class Thing extends Model {}\n',
+    # billing.User is billing's, though admin's sorts first.
+    "api/admin/user.ts": """import { DataTypes, Model } from "sequelize";
+export class Member extends Model {}
+Member.init({ name: DataTypes.STRING }, { sequelize, tableName: "admin_members" });
+""",
+    "api/billing/user.ts": """import { DataTypes, Model } from "sequelize";
+export class Member extends Model {}
+Member.init({ name: DataTypes.STRING }, { sequelize, tableName: "billing_members" });
+""",
+    "api/charge.ts": """import { DataTypes, Model } from "sequelize";
+import * as billing from "./billing/user";
+export class Charge extends Model {}
+Charge.init({ amount: DataTypes.INTEGER }, { sequelize });
+Charge.belongsTo(billing.Member);
+""",
+}
+
+
+def test_names_keys_and_join_tables_as_sequelize_makes_them(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, REVIEW))
+    assert "Checkout" not in models
+
+    audit = models["AuditLog"]
+    assert audit.table_name == "audit_logs"
+    assert {"externalId", "created_on", "updated_at"} <= set(_fields(audit))
+    assert [f.name for f in models["Event"].fields] == ["id", "recorded_at", "updatedAt"]
+
+    invoice = _fields(models["Invoice"])
+    assert [f.name for f in models["Invoice"].fields] == ["id", "account_fk", "createdAt", "updatedAt"]
+    assert (invoice["account_fk"].related_model, invoice["account_fk"].relation_kind) == ("Account", "ForeignKey")
+    assert _fields(models["Receipt"])["AccountId"].relation_kind == "ForeignKey"
+    key = _fields(models["Payment"])["accountCode"]
+    assert (key.type, key.references) == ("STRING(12)", ("account_code",))
+
+    membership = models["Membership"]
+    assert [f.name for f in membership.fields if f.primary_key] == ["UserId", "RoleId"]
+    assert "id" not in _fields(membership)
+    assert membership.meta["primaryKey"] == "UserId, RoleId"
+
+    assert sorted(n for n in models if n.startswith("user_roles")) == ["user_roles"]
+    roles = models["user_roles"]
+    assert [f.name for f in roles.fields] == ["UserId", "RoleId", "createdAt", "updatedAt"]
+    accounts = _fields(models["user_accounts"])
+    assert set(accounts) == {"UserId", "AccountId"}
+    assert accounts["UserId"].on_delete is None
+
+    assert "tenant_code" in _fields(models["Tenanted"])
+    assert "tenantCode" in _fields(models["Shop"])
+
+    tags = _fields(models["PostTag"])
+    assert (tags["postRef"].related_model, tags["tagRef"].related_model) == ("Post", "Tag")
+    assert "TagId" not in tags
+
+    assert {"api_a_b_User_Thing", "api_a_b_User_Thing_2"} <= set(models)
+    charge = _fields(models["Charge"])["MemberId"]
+    assert models[charge.related_model].table_name == "billing_members"
+
+
+STAMPS = {
+    "api/package.json": '{"dependencies": {"sequelize-typescript": "^2.1.6"}}',
+    # The type arguments nest three deep, as in Outline.
+    "api/base.ts": """import { Column, CreatedAt, DataType, DeletedAt, Model, PrimaryKey, UpdatedAt } from "sequelize-typescript";
+export class IdModel<A extends {} = any, B extends {} = A> extends Model<A, B> {
+  @PrimaryKey @Column(DataType.UUID) id: string;
+  @CreatedAt createdAt: Date;
+  @UpdatedAt updatedAt: Date;
+}
+export class ParanoidModel<A extends {} = any, B extends {} = A> extends IdModel<A, B> {
+  @DeletedAt deletedAt: Date | null;
+}
+""",
+    "api/event.ts": """import { Column, Table } from "sequelize-typescript";
+import { IdModel } from "./base";
+@Table({ tableName: "events", updatedAt: false })
+export class Event extends IdModel<
+  InferAttributes<Event>,
+  Partial<InferCreationAttributes<Event>>
+> { @Column name: string; }
+""",
+    "api/doc.ts": """import { Column, Table } from "sequelize-typescript";
+import { ParanoidModel } from "./base";
+@Table({ tableName: "docs" })
+export class Doc extends ParanoidModel<Partial<InferAttributes<Doc>>> { @Column title: string; }
+""",
+}
+
+
+def test_deep_generic_bases_and_inherited_timestamps(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, STAMPS))
+    event = models["Event"]
+    assert [f.name for f in event.fields] == ["id", "name", "createdAt"]
+    assert _row(event, "id") == ("UUID", "NOT NULL", False, True)
+    assert _row(event, "createdAt") == ("DATE", "NOT NULL", False, False)
+    doc = models["Doc"]
+    assert [f.name for f in doc.fields] == ["id", "title", "createdAt", "updatedAt", "deletedAt"]
+    assert _row(doc, "deletedAt") == ("DATE", "", True, False)

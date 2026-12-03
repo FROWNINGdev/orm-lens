@@ -166,8 +166,9 @@ def _load_index(
                     "      Prisma models are read from .prisma files, Drizzle tables\n"
                     "      from drizzle-kit snapshots, Rails tables from db/schema.rb\n"
                     "      and EF Core entities from *ModelSnapshot.cs, TypeORM\n"
-                    "      entities and Sequelize models from the packages that\n"
-                    "      depend on typeorm or sequelize; none were found either.",
+                    "      entities from the packages that depend on typeorm, and\n"
+                    "      Sequelize models from the ones that depend on sequelize\n"
+                    "      or sequelize-typescript; none were found either.",
                     file=sys.stderr,
                 )
     return index
