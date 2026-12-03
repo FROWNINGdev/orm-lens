@@ -123,15 +123,21 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             )
 
             index = scan_workspace(str(root))
-            models = {
-                model.name: model
+            models_by_app = {
+                app.name: {model.name: model for model in app.models}
                 for app in index.apps
-                for model in app.models
             }
 
-            self.assertEqual(set(models), {"Config", "SampleOnly"})
-            self.assertEqual([field.name for field in models["Config"].fields], ["name"])
-            self.assertEqual([field.name for field in models["SampleOnly"].fields], ["value"])
+            self.assertEqual(set(models_by_app["shop"]), {"Config"})
+            self.assertEqual(set(models_by_app["sample_shop"]), {"Config", "SampleOnly"})
+            self.assertEqual(
+                [field.name for field in models_by_app["shop"]["Config"].fields],
+                ["name"],
+            )
+            self.assertEqual(
+                [field.name for field in models_by_app["sample_shop"]["Config"].fields],
+                ["test_only"],
+            )
 
     def test_api_testcase_named_like_model_is_not_a_model(self) -> None:
         with TemporaryDirectory() as tmp:
