@@ -130,12 +130,42 @@ def _calls(statement: str) -> list[tuple[str, str, list[str]]]:
             elif ch in ")}]":
                 depth -= 1
             i += 1
-        inner = statement[start : i - 1]
-        top = re.sub(r"\{.*\}", "", inner, flags=re.S)
-        args = [re.sub(r"\\(.)", r"\1", s) for s in _STRING_RE.findall(top)]
-        # ``(string)null`` stands for a missing schema; it is not a string.
-        out.append((m.group(1), m.group(2) or "", args if "=>" not in top else args[:1]))
+        out.append((m.group(1), m.group(2) or "", _string_args(statement[start : i - 1])))
     return out
+
+
+def _string_args(inner: str) -> list[str]:
+    """The arguments of a call that are string literals, up to the first
+    lambda: ``ToTable("Posts", "content", t => { ... })`` gives both names.
+    ``(string)null`` stands for a missing schema; it is not a string."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == '"':
+            i = _string_end(inner, i)
+            continue
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(inner[start:i])
+            start = i + 1
+        i += 1
+    parts.append(inner[start:])
+    args: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if "=>" in part:
+            break
+        # A verbatim string, ``@"..."``, too.
+        m = _STRING_RE.fullmatch(part[1:] if part.startswith('@"') else part)
+        if m:
+            args.append(re.sub(r"\\(.)", r"\1", m.group(1)))
+    return args
 
 
 def _line_at(text: str, offset: int) -> int:
@@ -316,10 +346,25 @@ def _root(entity: _Entity, entities: dict[str, _Entity]) -> _Entity:
     while entity.base and entity.base in entities and entity.name not in seen:
         seen.add(entity.name)
         base = entities[entity.base]
-        if entity.table and entity.table != _root(base, entities).table:
+        root = _root(base, entities)
+        # A table of its own (table-per-type), or one in another schema.
+        if entity.table and (
+            entity.table != root.table or (entity.schema is not None and entity.schema != root.schema)
+        ):
             return entity
         entity = base
     return entity
+
+
+def _ancestors(entity: _Entity, entities: dict[str, _Entity]) -> list[_Entity]:
+    """The base types of ``entity``, nearest first."""
+    out: list[_Entity] = []
+    seen = {entity.name}
+    while entity.base and entity.base in entities and entity.base not in seen:
+        entity = entities[entity.base]
+        seen.add(entity.name)
+        out.append(entity)
+    return out
 
 
 def _short(name: str) -> str:
@@ -359,8 +404,24 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
 
     models: dict[str, ParsedModel] = {}
     columns: dict[str, dict[str, ParsedField]] = {}
+    # By (entity, property): sibling types may map one property name to
+    # columns of their own.
+    owned: dict[str, dict[tuple[str, str], ParsedField]] = {}
+    table_keys: dict[str, tuple[str, ...]] = {}
     for table in tables:
         keys = table.key or next((e.key for e in members[table.name] if e.key), ())
+        ancestors = _ancestors(table, entities)
+        # Table-per-type: the snapshot declares the key on the base type, and
+        # the derived table has its columns too.
+        inherited: list[_Property] = []
+        if not keys:
+            keys = next((a.key for a in ancestors if a.key), ())
+        for k in keys:
+            if not any(k in e.properties for e in members[table.name]):
+                prop = next((a.properties[k] for a in ancestors if k in a.properties), None)
+                if prop is not None:
+                    inherited.append(prop)
+        table_keys[table.name] = keys
         unique = {u for e in members[table.name] for u in e.unique}
         model = ParsedModel(
             name=names[table.name],
@@ -375,10 +436,14 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
         if table.view:
             model.meta["view"] = "true"
         by_property: dict[str, ParsedField] = {}
-        for e in members[table.name]:
-            for prop in e.properties.values():
-                if prop.name in by_property:
-                    continue
+        by_entity: dict[tuple[str, str], ParsedField] = {}
+        by_column: dict[str, ParsedField] = {}
+        declared = [(table, prop) for prop in inherited] + [
+            (e, prop) for e in members[table.name] for prop in e.properties.values()
+        ]
+        for e, prop in declared:
+            f = by_column.get(prop.column)
+            if f is None:
                 # A derived type's column is empty in the other types' rows.
                 if prop.required and e is not table and prop.name not in keys:
                     prop = _Property(**{**prop.__dict__, "required": False})
@@ -391,12 +456,15 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                     nullable=not prop.required and prop.name not in keys,
                     primary_key=prop.name in keys,
                 )
-                by_property[prop.name] = f
+                by_column[prop.column] = f
                 model.fields.append(f)
+            by_entity[(e.name, prop.name)] = f
+            by_property.setdefault(prop.name, f)
         if len(keys) > 1:
             model.meta["primaryKey"] = ", ".join(by_property[k].name if k in by_property else k for k in keys)
         models[table.name] = model
         columns[table.name] = by_property
+        owned[table.name] = by_entity
 
     uses: dict[str, Counter[str]] = {}
     for rel in snapshot.relationships:
@@ -406,7 +474,13 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
         if rel.dependent not in roots or rel.target not in roots:
             continue
         source, target = roots[rel.dependent], roots[rel.target]
-        props = columns[source.name]
+        # The dependent type's own column first, then its base types'.
+        lookup = [rel.dependent, *(a.name for a in _ancestors(entities[rel.dependent], entities))]
+        props = dict(columns[source.name])
+        for p in rel.properties:
+            hit = next((owned[source.name][(n, p)] for n in lookup if (n, p) in owned[source.name]), None)
+            if hit is not None:
+                props[p] = hit
         if not all(p in props for p in rel.properties):
             continue
         key_fields = [props[p] for p in rel.properties]
@@ -424,13 +498,13 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
             )
             models[source.name].fields.append(row)
         source_unique = {u for e in members[source.name] for u in e.unique}
-        source_key = source.key or ()
+        source_key = table_keys[source.name]
         is_unique = rel.one_to_one or tuple(rel.properties) == tuple(source_key) or tuple(rel.properties) in source_unique
         row.related_model = names[target.name]
         row.relation_kind = "OneToOneField" if is_unique else "ForeignKey"
         row.on_delete = rel.on_delete
         row.key_columns = tuple(f.name for f in key_fields)
-        principal = rel.principal or target.key
+        principal = rel.principal or table_keys[target.name]
         target_columns = columns[target.name]
         if len(principal) == len(rel.properties) and all(p in target_columns for p in principal):
             row.references = tuple(target_columns[p].name for p in principal)
