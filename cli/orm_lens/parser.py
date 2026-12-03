@@ -2113,12 +2113,28 @@ def _resolve_and_filter(
             part.startswith("sample_") for part in parts
         )
 
-    production_names = {
-        model.name for model in candidates if not is_sample_test_model(model)
+    production_definitions = {
+        (Path(model.file_path).parent.name.lower(), model.name)
+        for model in candidates
+        if not is_sample_test_model(model)
     }
+
+    def duplicates_production_model(model: ParsedModel) -> bool:
+        if not is_sample_test_model(model):
+            return False
+        path = Path(model.file_path)
+        sample_app = next(
+            (
+                part.lower()[7:]
+                for part in path.parts[:-1]
+                if part.lower().startswith("sample_")
+            ),
+            "",
+        )
+        return (sample_app, model.name) in production_definitions
+
     candidates = [
-        model for model in candidates
-        if not is_sample_test_model(model) or model.name not in production_names
+        model for model in candidates if not duplicates_production_model(model)
     ]
 
     def model_identity(model: ParsedModel) -> tuple[str, str, int]:
