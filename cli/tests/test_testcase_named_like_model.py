@@ -46,6 +46,30 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             self.assertEqual(len(books), 1)
             self.assertEqual([f.name for f in books[0].fields], ["title"])
 
+
+    def test_proxy_model_keeps_identity_when_resolver_reloads_its_parent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root / "shop" / "__init__.py", "")
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\\n\\n"
+                "class Page(models.Model):\\n"
+                "    title = models.CharField(max_length=100)\\n\\n"
+                "class PageType(Page):\\n"
+                "    class Meta:\\n"
+                "        proxy = True\\n",
+            )
+
+            index = scan_workspace(str(root))
+            names = [
+                model.name
+                for app in index.apps
+                for model in app.models
+            ]
+
+            self.assertEqual(names, ["Page", "PageType"])
+
     def test_real_model_with_unresolved_abstract_base_is_not_lost_to_test_name(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
