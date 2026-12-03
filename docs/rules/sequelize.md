@@ -12,7 +12,7 @@ The other commands don't read Sequelize yet, and neither does the VS Code extens
 
 ## What is read
 
-The `.ts`, `.js`, `.mjs` and `.cjs` files of every package whose `package.json` depends on `sequelize` or `sequelize-typescript`. `node_modules`, `dist`, `build`, test directories, `*.spec.*`, `*.test.*` and `*.d.ts` are skipped, and so are links that lead outside the workspace.
+The `.ts`, `.js`, `.mjs` and `.cjs` files of every package whose `package.json` depends on `sequelize` or `sequelize-typescript`. `node_modules`, `dist`, `build`, test directories, `*.spec.*`, `*.test.*` and `*.d.ts` are skipped, and so are links that lead outside the workspace. A directory whose `package.json` lists dependencies of its own is another package, read only when it depends on Sequelize too; one that lists none (PeerTube's `server/`, which uses the root's) is read with the root.
 
 In a workspace with no Django or SQLAlchemy project, the MCP server looks for such a `package.json` at most four directories down. If yours is deeper, point `workspace_root` at a directory closer to it. The CLI has no such limit.
 
