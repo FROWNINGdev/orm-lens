@@ -817,6 +817,7 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     const parts = model.filePath.replace(/\\/g, '/').toLowerCase().split('/');
     const file = parts[parts.length - 1] ?? '';
     return (
+      file === 'tests.py' ||
       parts.slice(0, -1).some((part, index) => {
         // The repository's own test/fixtures tree contains parser fixtures,
         // not Django test modules. Still inspect nested app test directories
@@ -855,8 +856,7 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     seen.add(model);
     const abstract =
       hasAbstractAncestor ||
-      isAbstract(model) ||
-      model.name.startsWith('Abstract');
+      isAbstract(model);
     for (const base of model.baseClasses) {
       const tail = base.split('.').pop() ?? '';
       if (tail === 'object') continue;
