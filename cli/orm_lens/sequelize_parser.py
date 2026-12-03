@@ -668,8 +668,13 @@ class _Project:
             if imported not in ("default", "*"):
                 name = imported
         found = self.by_name.get(name, [])
-        concrete = [m for m in found if not m.abstract]
-        return sorted(concrete or found, key=lambda m: str(m.path))[0] if found else None
+        # A name with no import to follow (``models.Role`` in ``associate``)
+        # is looked for in the file's own package first.
+        package = self.package_of(f.path)
+        own = [m for m in found if self.package_of(m.path) == package]
+        candidates = own or found
+        concrete = [m for m in candidates if not m.abstract]
+        return sorted(concrete or candidates, key=lambda m: str(m.path))[0] if candidates else None
 
     def file_of(self, model: _Model) -> _File:
         return self.by_path[model.path]
@@ -902,6 +907,13 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     def key(holder: _Model, attr: str, target: _Model, line: int) -> _Key:
         return keys.setdefault((id(holder), attr), _Key(holder, attr, target, line))
 
+    # Every belongsToMany with its models, to find the other side of a pair.
+    many: list[tuple[_File, _Association, _Model | None, _Model | None, _Model | None]] = [
+        (f, a, project.resolve(f, a.source), project.resolve(f, a.target),
+         project.resolve(f, a.through) if a.through else None)
+        for f in project.files for a in f.associations if a.kind == "belongsToMany"
+    ]
+
     for f in project.files:
         for assoc in f.associations:
             source = project.resolve(f, assoc.source)
@@ -933,19 +945,19 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                     if assoc.through:
                         junctions.append((source, target, assoc))
                     continue
-                # The key named in the options, else the through model's one
-                # @ForeignKey to that side (sequelize-typescript), else Sequelize's.
+                # The other side of a pair through the same model: an omitted
+                # otherKey is its foreignKey (``paired`` in belongs-to-many.js).
+                paired = next((p[1] for p in many if p[1] is not assoc and p[2] is target and p[3] is source
+                               and p[4] is through), None)
                 sides: list[tuple[str, _Model, _GivenKey, str | None]] = []
                 for option, other, ref_option in (("foreignKey", source, "sourceKey"), ("otherKey", target, "targetKey")):
                     given = _given_key(assoc.options.get(option))
                     ref = _string(assoc.options.get(ref_option, "")) or None
-                    pointing = [a for a, t in through.foreign_keys.items()
-                                if project.resolve(project.file_of(through), t) is other]
-                    name = (
-                        given.name
-                        or (pointing[0] if len(pointing) == 1 else None)
-                        or _camelize(f"{other.model_name}_{ref or other.key_name()}")
-                    )
+                    if option == "otherKey" and not given.name and paired is not None:
+                        # The pair's source is this target, and its target this source.
+                        name = _through_key(project, paired, target, source, through, "foreignKey")
+                    else:
+                        name = _through_key(project, assoc, source, target, through, option)
                     sides.append((name, other, given, ref))
                 for name, other, given, ref in sides:
                     k = key(through, name, other, assoc.line)
@@ -1084,12 +1096,58 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     return out
 
 
+def _through_key(project: _Project, assoc: _Association, source: _Model, target: _Model, through: _Model,
+                 option: str) -> str:
+    """The attribute a ``belongsToMany`` keys its through model on, for its
+    ``foreignKey`` or ``otherKey``: the one the options name, else the
+    through model's one ``@ForeignKey`` to that side (sequelize-typescript),
+    else Sequelize's default."""
+    other = source if option == "foreignKey" else target
+    given = _given_key(assoc.options.get(option))
+    if given.name:
+        return given.name
+    pointing = [a for a, t in through.foreign_keys.items() if project.resolve(project.file_of(through), t) is other]
+    if len(pointing) == 1:
+        return pointing[0]
+    ref = _string(assoc.options.get("sourceKey" if option == "foreignKey" else "targetKey", "")) or None
+    return _camelize(f"{_key_stem(source, target, assoc, option == 'otherKey')}_{ref or other.key_name()}")
+
+
+def singularize(word: str) -> str:
+    """The singular of a plural ``as``: ``Friends`` -> ``Friend``."""
+    lower = word.lower()
+    for single, plural in _IRREGULAR.items():
+        if lower.endswith(plural):
+            start = len(word) - len(plural)
+            return word[:start] + word[start] + single[1:]
+    if lower.endswith(_UNCOUNTABLE):
+        return word
+    for pattern, replacement in ((r"ies$", "y"), (r"(x|ch|ss|sh)es$", r"\1"), (r"([^s])s$", r"\1")):
+        if re.search(pattern, word, re.I):
+            return re.sub(pattern, replacement, word, count=1, flags=re.I)
+    return word
+
+
+def _key_stem(source: _Model, target: _Model, assoc: _Association, other_side: bool) -> str:
+    """What a join key's default name starts with: the model name, or for the
+    target side of a self association the singular of ``as``
+    (``belongs-to-many.js``: ``User`` with ``as: "Friends"`` -> ``FriendId``)."""
+    model = target if other_side else source
+    alias = _string(assoc.options.get("as", ""))
+    if other_side and source is target and alias:
+        return singularize(alias)
+    return model.model_name
+
+
 def _through_options(source: _Model, assoc: _Association) -> dict[str, str]:
     """The options the implicit through model is defined with: the
     association's, with the source model's laid over them (``mixin.js``)."""
     passed = {k: v for k, v in source.options.items()
               if k not in ("hooks", "timestamps", "scopes", "defaultScope", "tableName", "modelName", "name")}
-    return {**assoc.options, **passed, "paranoid": "false"}
+    # The join model is paranoid only when ``through: { paranoid: true }`` says so.
+    through = assoc.options.get("through", "")
+    paranoid = re.search(r"\bparanoid\s*:\s*(true|false)\b", through) if through.lstrip().startswith("{") else None
+    return {**assoc.options, **passed, "paranoid": paranoid.group(1) if paranoid else "false"}
 
 
 def _junction(table: str, source: _Model, target: _Model, assoc: _Association, options: dict[str, str],
@@ -1127,7 +1185,7 @@ def _junction_keys(model: ParsedModel, source: _Model, target: _Model, assoc: _A
         given = _given_key(options.get(option))
         keys = other.primary()
         ref = _string(assoc.options.get(ref_option, "")) or (keys[0].name if keys else "id")
-        name = given.name or _camelize(f"{other.model_name}_{ref}")
+        name = given.name or _camelize(f"{_key_stem(source, target, assoc, not own_wins)}_{ref}")
         # Named by the options the join table was defined with.
         column = given.field or (_snake(name) if underscored else name)
         referenced = other.attrs.get(ref)

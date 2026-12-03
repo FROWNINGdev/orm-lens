@@ -551,3 +551,42 @@ def test_pairs_packages_and_ordering(tmp_path: Path) -> None:
     assert models[charge.related_model].table_name == "billing_members"
     thing = _fields(models["Thing"])
     assert {"code", "updatedOn", "modifiedAt"} <= set(thing)
+
+
+SELF = {
+    "a/package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+    "a/models.js": """const { DataTypes, Model } = require("sequelize");
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize, tableName: "a_roles" });
+""",
+    "b/package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+    "b/models.js": """const { DataTypes, Model } = require("sequelize");
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize, tableName: "b_roles" });
+""",
+    "b/user.js": """const { DataTypes, Model } = require("sequelize");
+class User extends Model {
+  static associate(models) {
+    this.belongsTo(models.Role);
+  }
+}
+User.init({ name: DataTypes.STRING }, { sequelize });
+User.belongsToMany(User, { as: "Friends", through: "friendships" });
+User.belongsToMany(Role, { through: { model: "user_roles", paranoid: true } });
+// Two self associations through one model pair up, as Open Collective's
+// Collective.belongsToMany(Collective, { through: Member }) twice do.
+class Link extends Model {}
+Link.init({ kind: DataTypes.STRING }, { sequelize });
+User.belongsToMany(User, { as: "followers", through: Link });
+User.belongsToMany(User, { as: "following", through: Link });
+""",
+}
+
+
+def test_self_pairs_paranoid_joins_and_own_package(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, SELF))
+    assert [f.name for f in models["friendships"].fields if f.is_relation] == ["UserId", "FriendId"]
+    assert "deletedAt" in _fields(models["user_roles"])
+    assert [f.name for f in models["Link"].fields if f.is_relation] == ["UserId"]
+    role = _fields(models["User"])["RoleId"]
+    assert models[role.related_model].table_name == "b_roles"
