@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folded into their base table, as the database has them. Checked on 11
   snapshots of 7 projects (491 tables, 621 foreign keys). See
   [EF Core schemas](docs/rules/efcore.md).
+- **TypeORM entities (preview).** The same commands and MCP tools read the
+  `@Entity()` classes of the packages that depend on `typeorm`, with no Node
+  or compiler: columns with the names and types TypeORM gives them, the
+  columns of base classes and mixins, a project's own column decorators,
+  keys of `@ManyToOne` and owning `@OneToOne` (the `authorId` TypeORM adds
+  included) with `onDelete`, `@JoinTable` join tables and single-table
+  inheritance. Checked on n8n, Twenty, ToolJet, Vendure and Medusa (544
+  tables, 79 join tables, 785 foreign keys). See
+  [TypeORM entities](docs/rules/typeorm.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

@@ -71,6 +71,10 @@ def _declaration(model: ParsedModel) -> str:
         return f'{function}("{table}")'
     if model.orm == "efcore":
         return f"modelBuilder.Entity<{model.name}>()"
+    if model.orm == "typeorm":
+        if "joinTable" in model.meta:
+            return f"@JoinTable() {model.meta['joinTable']}"
+        return f'@Entity("{model.table_name or model.name}") class {model.name}'
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"

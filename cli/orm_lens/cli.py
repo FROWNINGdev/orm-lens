@@ -165,8 +165,9 @@ def _load_index(
                 print(
                     "      Prisma models are read from .prisma files, Drizzle tables\n"
                     "      from drizzle-kit snapshots, Rails tables from db/schema.rb\n"
-                    "      and EF Core entities from *ModelSnapshot.cs; none were\n"
-                    "      found either.",
+                    "      and EF Core entities from *ModelSnapshot.cs, TypeORM\n"
+                    "      entities from the packages that depend on typeorm; none\n"
+                    "      were found either.",
                     file=sys.stderr,
                 )
     return index
@@ -807,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     p.set_defaults(func=_cmd_hello)
 
-    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle, Rails and EF Core models")
+    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle, Rails, EF Core and TypeORM models")
     _add_scan_flags(scan)
     scan.add_argument(
         "--format", "-f", choices=("json", "markdown", "table"), default="json"

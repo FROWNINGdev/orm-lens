@@ -47,6 +47,7 @@ from .sqlalchemy_parser import (
     is_sqlalchemy_only_source,
     scan_sqlalchemy_models,
 )
+from .typeorm_parser import scan_typeorm_models
 
 RELATION_TYPES: tuple[str, ...] = ("ForeignKey", "ManyToManyField", "OneToOneField")
 
@@ -2732,7 +2733,8 @@ def scan_workspace(
     ``include_other_orms`` adds the models of every other supported ORM:
     SQLAlchemy as above, Prisma schemas (``orm = "prisma"``), the tables of
     drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
-    files (``orm = "rails"``) and of EF Core model snapshots (``orm = "efcore"``).
+    files (``orm = "rails"``), of EF Core model snapshots (``orm = "efcore"``)
+    and TypeORM entities (``orm = "typeorm"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2792,7 +2794,10 @@ def scan_workspace(
     if include_other_orms:
         # ``app.Model`` has to name one model, so a schema never shares its
         # app name with another schema or with a Python app.
-        for scan in (scan_prisma_models, scan_drizzle_models, scan_rails_models, scan_efcore_models):
+        for scan in (
+            scan_prisma_models, scan_drizzle_models, scan_rails_models, scan_efcore_models,
+            scan_typeorm_models,
+        ):
             schema_models, schema_files = scan(
                 root_path, exclude_globs, {a.name for a in apps.values()}
             )

@@ -31,6 +31,9 @@ Rails (preview): the same commands read `db/schema.rb`, with no Ruby — see
 EF Core (preview): the same commands read `*ModelSnapshot.cs`, with no .NET —
 see [EF Core schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/efcore.md).
 
+TypeORM (preview): the same commands read `@Entity()` classes, with no Node —
+see [TypeORM entities](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/typeorm.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).

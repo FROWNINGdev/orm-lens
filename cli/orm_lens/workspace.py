@@ -54,6 +54,7 @@ from .models import WorkspaceIndex
 from .parser import DEFAULT_EXCLUDES, scan_workspace
 from .prisma_parser import has_prisma_schema
 from .rails_schema_parser import has_rails_schema
+from .typeorm_parser import has_typeorm_project
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -342,6 +343,7 @@ def harden_path(raw: str) -> Path | WorkspaceError:
         or has_drizzle_snapshot(resolved)
         or has_rails_schema(resolved)
         or has_efcore_snapshot(resolved)
+        or has_typeorm_project(resolved)
     ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
@@ -350,15 +352,17 @@ def harden_path(raw: str) -> Path | WorkspaceError:
                 f"pyproject.toml, or models.py), SQLAlchemy markers "
                 f"(alembic.ini, sqlalchemy/sqlmodel dep), Prisma schema "
                 f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb), EF Core "
-                f"model snapshot (*ModelSnapshot.cs) or SQL migrations (Prisma, "
+                f"model snapshot (*ModelSnapshot.cs), TypeORM package (typeorm "
+                f"in package.json) or SQL migrations (Prisma, "
                 f"Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
                 "containing manage.py, alembic.ini, pyproject.toml, prisma/, "
-                "drizzle/, db/schema.rb, Migrations/ or the migrations. Prisma, "
-                "Drizzle and Rails schemas and SQL migrations are looked for at most "
-                "four directories down, EF Core snapshots at most five."
+                "drizzle/, db/schema.rb, Migrations/, a package.json or the migrations. "
+                "Prisma, Drizzle and Rails schemas, TypeORM packages and SQL "
+                "migrations are looked for at most four directories down, EF Core "
+                "snapshots at most five."
             ),
             path=str(resolved),
         )
