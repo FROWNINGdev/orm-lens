@@ -106,10 +106,16 @@ def download_project(repo: str, branch: str, label: str) -> Path:
     return root
 
 
-def model_set(project: Path, cli_root: Path) -> set[tuple[str, str]]:
+def model_set(project: Path, cli_root: Path) -> set[tuple[str, str, str]]:
+    # Keep source identity: (app, class name) collapses a test class and the
+    # production model when both deliberately share a name (the bug in #379).
     code = (
-        "import sys; from orm_lens.cli import main; "
-        "raise SystemExit(main(['list', '--path', sys.argv[1], '--format', 'json']))"
+        "import json, sys; from pathlib import Path; "
+        "from orm_lens.parser import scan_workspace; "
+        "root=Path(sys.argv[1]).resolve(); index=scan_workspace(str(root)); "
+        "print(json.dumps([{'app': app.name, 'model': model.name, "
+        "'file': str(Path(model.file_path).resolve().relative_to(root))} "
+        "for app in index.apps for model in app.models]))"
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(cli_root) + os.pathsep + env.get("PYTHONPATH", "")
@@ -130,7 +136,7 @@ def model_set(project: Path, cli_root: Path) -> set[tuple[str, str]]:
         raise RuntimeError(
             f"Parser did not return JSON for {project}: {result.stdout[:1000]}"
         ) from exc
-    return {(item["app"], item["model"]) for item in payload}
+    return {(item["app"], item["model"], item["file"]) for item in payload}
 
 
 def baseline_cli(repo_root: Path, baseline_ref: str, destination: Path) -> Path:
@@ -180,7 +186,7 @@ def main() -> int:
                 after = model_set(project, current_cli)
 
                 if label == "OpenWISP":
-                    names = {model for _, model in after}
+                    names = {model for _, model, _ in after}
                     missing = OPENWISP_REQUIRED - names
                     passed = len(after) == 50 and not missing
                     detail = f"{len(after)} models (expected 50)"
