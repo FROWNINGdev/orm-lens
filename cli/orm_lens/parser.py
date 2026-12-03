@@ -1973,18 +1973,30 @@ def _attach_inherited_index_options(
 
 
 def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
-    """Whether a scanned model source is a test module.
+    """Identify test-only model fixtures without excluding legitimate test apps.
 
-    Test app fixtures often live in a singular ``test/`` package (notably
-    Wagtail), so only plural test package directories are excluded here.
+    Some projects deliberately define reusable Django models in a test package
+    (for example Saleor’s tests/models.py). Exclude conventional test modules
+    by filename, and exclude model-like fixtures in test packages only when
+    their class name explicitly marks them as test scaffolding.
     """
     path = Path(model.file_path)
     file_name = path.name.lower()
-    return (
+    if (
         file_name == "tests.py"
         or file_name.startswith("test_")
         or file_name.endswith("_test.py")
-        or any(part.lower() in {"tests", "testing"} for part in path.parts[:-1])
+    ):
+        return True
+
+    in_test_package = any(
+        part.lower() in {"tests", "testing"} for part in path.parts[:-1]
+    )
+    name = model.name.lower()
+    return in_test_package and (
+        name.startswith("test")
+        or "testmodel" in name
+        or name.endswith("fixture")
     )
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
@@ -2011,13 +2023,23 @@ def _has_unresolved_external_abstract_ancestry(
             ):
                 return True
             continue
+        # These are known abstract Django model roots supplied by external
+        # packages. They cannot be resolved from the scanned workspace, but a
+        # local abstract class inheriting from one is still a valid model base.
+        # Keep this list explicit: broad "unknown external base" inference
+        # incorrectly promotes non-model mixins such as Wagtail's
+        # ClusterableModel.
+        external_abstract_roots = {
+            "TimeStampedEditableModel",  # openwisp-utils
+            "UUIDModel",  # openwisp-utils
+            "TagBase",  # django-taggit
+            "GenericUUIDTaggedItemBase",  # django-taggit
+            "TaggedItemBase",  # django-taggit
+        }
+        if abstract_ancestor and base.split('.')[-1] in external_abstract_roots:
+            return True
         if known:
             continue
-        # OpenWISP's abstract model hierarchy terminates at the external
-        # openwisp-utils TimeStampedEditableModel root. Requiring that
-        # signal avoids treating Wagtail's ClusterableModel as a model.
-        if base.split(".")[-1] == "TimeStampedEditableModel" and abstract_ancestor:
-            return True
     return False
 
 
