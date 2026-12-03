@@ -2121,6 +2121,43 @@ def _resolve_and_filter(
         )
     }
 
+    # Django registers classes from modules explicitly star-imported by
+    # models.py. Keep those classes when a base is an unresolved get_model()
+    # binding but the importing models.py defines a same-named local model.
+    # This preserves #341's Oscar proxies without using workspace-wide name
+    # matching, which can confuse unrelated same-named classes (#379).
+    if resolver is not None:
+        imported_by_models: dict[Path, _ModuleEntry] = {}
+        for source in candidates:
+            source_path = resolver._resolved(Path(source.file_path))
+            if source_path.name != "models.py" or source_path in imported_by_models:
+                continue
+            entry = resolver.load(source_path)
+            if entry is not None:
+                imported_by_models[source_path] = entry
+
+        for source_path, entry in imported_by_models.items():
+            try:
+                content = source_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for _, module in _star_imports(str(source_path), content):
+                for imported_path in _module_files(module, str(source_path), resolver.root):
+                    imported_path = resolver._resolved(imported_path)
+                    for imported in candidates:
+                        if resolver._resolved(Path(imported.file_path)) != imported_path:
+                            continue
+                        for base in imported.base_classes:
+                            known, parent = resolver.lookup(Path(imported.file_path), base)
+                            if (
+                                parent is None
+                                and not known
+                                and base.split(".")[-1] in entry.defs
+                            ):
+                                is_model_ids.add(model_identity(imported))
+                    if imported_path.is_file():
+                        break
+
     by_name: dict[str, list[ParsedModel]] = {}
     for definition in candidates:
         by_name.setdefault(definition.name, []).append(definition)
