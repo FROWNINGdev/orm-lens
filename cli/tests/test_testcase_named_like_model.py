@@ -109,22 +109,29 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             root = Path(tmp)
             _write(
                 root / "shop" / "models.py",
-                "from django.db import models\\n\\n"
-                "class Config(models.Model):\\n"
-                "    name = models.CharField(max_length=100)\\n",
+                "from django.db import models\n\n"
+                "class Config(models.Model):\n"
+                "    name = models.CharField(max_length=100)\n",
             )
             _write(
                 root / "tests" / "sample_shop" / "models.py",
-                "from django.db import models\\n\\n"
-                "class Config(models.Model):\\n"
-                "    test_only = models.BooleanField()\\n",
+                "from django.db import models\n\n"
+                "class Config(models.Model):\n"
+                "    test_only = models.BooleanField()\n\n"
+                "class SampleOnly(models.Model):\n"
+                "    value = models.CharField(max_length=100)\n",
             )
 
             index = scan_workspace(str(root))
-            configs = [m for app in index.apps for m in app.models if m.name == "Config"]
+            models = {
+                model.name: model
+                for app in index.apps
+                for model in app.models
+            }
 
-            self.assertEqual(len(configs), 1)
-            self.assertEqual([field.name for field in configs[0].fields], ["name"])
+            self.assertEqual(set(models), {"Config", "SampleOnly"})
+            self.assertEqual([field.name for field in models["Config"].fields], ["name"])
+            self.assertEqual([field.name for field in models["SampleOnly"].fields], ["value"])
 
     def test_api_testcase_named_like_model_is_not_a_model(self) -> None:
         with TemporaryDirectory() as tmp:
