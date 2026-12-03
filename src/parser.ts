@@ -856,6 +856,14 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
   };
 
+  const externalAbstractModelRoots = new Set([
+    'TimeStampedEditableModel', // openwisp-utils
+    'UUIDModel', // openwisp-utils
+    'TagBase', // django-taggit
+    'GenericUUIDTaggedItemBase', // django-taggit
+    'TaggedItemBase' // django-taggit
+  ]);
+
   const hasUnresolvedAbstractAncestry = (
     model: ParsedModel,
     seen: Set<ParsedModel> = new Set(),
@@ -863,16 +871,23 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   ): boolean => {
     if (seen.has(model)) return false;
     seen.add(model);
-    const abstract =
-      hasAbstractAncestor ||
-      isAbstract(model);
+    const abstract = hasAbstractAncestor || isAbstract(model);
     for (const base of model.baseClasses) {
       const tail = base.split('.').pop() ?? '';
       if (tail === 'object') continue;
       const parent = resolveParent(model, base);
       if (parent) {
         if (hasUnresolvedAbstractAncestry(parent, seen, abstract)) return true;
-      } else if (abstract || tail.startsWith('Abstract')) {
+        continue;
+      }
+
+      // Match the Python CLI's conservative external-base heuristic: only
+      // accept known Django model roots or Base-suffixed roots, and only when
+      // the inheritance chain contains a local abstract model.
+      if (
+        abstract &&
+        (externalAbstractModelRoots.has(tail) || tail.endsWith('Base'))
+      ) {
         return true;
       }
     }
