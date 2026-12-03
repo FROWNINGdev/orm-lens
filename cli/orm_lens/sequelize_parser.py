@@ -208,6 +208,8 @@ class _Model:
     names: set[str] = field(default_factory=set)
     """Identifiers that refer to the model: its class, aliases, variables."""
     foreign_keys: dict[str, str] = field(default_factory=dict)
+    fk_files: dict[str, Path] = field(default_factory=dict)
+    """The file an inherited ``@ForeignKey`` is declared in, where its target is read."""
     """``@ForeignKey(() => Target)`` attributes: attribute -> target identifier."""
     abstract: bool = False
     decorated: bool = False
@@ -705,7 +707,9 @@ def _complete(project: _Project, model: _Model) -> None:
                         "field": attr.field if attr.field_given else attr.name,
                     })
             for name, target in base.foreign_keys.items():
-                model.foreign_keys.setdefault(name, target)
+                if name not in model.foreign_keys:
+                    model.foreign_keys[name] = target
+                    model.fk_files[name] = base.fk_files.get(name, base.path)
             # sequelize-typescript merges a base's options into its
             # subclass's, which override them (``@Table({ updatedAt: false })``).
             if model.decorated and base.decorated:
@@ -785,18 +789,26 @@ def _key_attribute(project: _Project, assoc: _Association, holder: _Model, other
     if given.name:
         return given
     # sequelize-typescript: the one @ForeignKey attribute that points at ``other``.
-    pointing = [
-        attr for attr, target in holder.foreign_keys.items()
-        if project.resolve(project.file_of(holder), target) is other
-    ]
+    pointing = [attr for attr in holder.foreign_keys if _fk_target(project, holder, attr) is other]
     if len(pointing) == 1:
         given.name = pointing[0]
     elif assoc.kind == "belongsTo":
         alias = _string(assoc.options.get("as", "")) or other.model_name
         given.name = _camelize(f"{alias}_{key}")
+    elif assoc.kind == "hasOne":
+        # ``singularize(as || source.name)`` (has-one.js): ``billingProfileId``.
+        given.name = _camelize(f"{_singular_alias(assoc.options.get('as')) or other.model_name}_{key}")
     else:
         given.name = _camelize(f"{other.model_name}_{key}")
     return given
+
+
+def _fk_target(project: _Project, holder: _Model, attr: str) -> _Model | None:
+    """The model a ``@ForeignKey(() => X)`` points at, ``X`` read in the file
+    that declares it, an inherited one in its base's file."""
+    path = holder.fk_files.get(attr, holder.path)
+    f = project.by_path.get(path) or project.file_of(holder)
+    return project.resolve(f, holder.foreign_keys[attr])
 
 
 @dataclass
@@ -963,6 +975,8 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                     k = key(through, name, other, assoc.line)
                     k.field = k.field or given.field
                     k.ref = k.ref or ref
+                    if k.allow_null is None:
+                        k.allow_null = given.allow_null
                     k.rules.append(("belongsToMany", on_delete or "CASCADE", constraints))
                 through_keys.setdefault(id(through), (through, []))[1].extend(s[0] for s in sides)
                 continue
@@ -1082,9 +1096,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                      and e[0] is target and e[1] is source), None)
         options = _through_options(source, assoc)
         if pair is not None:
-            for mine, theirs in (("otherKey", "foreignKey"), ("foreignKey", "otherKey")):
-                if mine not in assoc.options and theirs in pair[2].options:
-                    options[mine] = pair[2].options[theirs]
+            # ``paired`` in belongs-to-many.js: an omitted otherKey is the
+            # pair's foreignKey, given or derived, and an omitted targetKey
+            # its sourceKey.
+            if "otherKey" not in assoc.options:
+                options["otherKey"] = pair[2].options.get("foreignKey") or json.dumps(
+                    _camelize(f"{pair[0].model_name}_{_string(pair[2].options.get('sourceKey', '')) or pair[0].key_name()}")
+                )
+            if "targetKey" not in assoc.options and "sourceKey" in pair[2].options:
+                options["targetKey"] = pair[2].options["sourceKey"]
         if group(entry) not in tables:
             tables[group(entry)] = _junction(group(entry)[1], source, target, assoc, options, names, app_name, taken)
             defined[group(entry)] = options
@@ -1106,7 +1126,7 @@ def _through_key(project: _Project, assoc: _Association, source: _Model, target:
     given = _given_key(assoc.options.get(option))
     if given.name:
         return given.name
-    pointing = [a for a, t in through.foreign_keys.items() if project.resolve(project.file_of(through), t) is other]
+    pointing = [a for a in through.foreign_keys if _fk_target(project, through, a) is other]
     if len(pointing) == 1:
         return pointing[0]
     ref = _string(assoc.options.get("sourceKey" if option == "foreignKey" else "targetKey", "")) or None
@@ -1122,7 +1142,11 @@ def singularize(word: str) -> str:
             return word[:start] + word[start] + single[1:]
     if lower.endswith(_UNCOUNTABLE):
         return word
-    for pattern, replacement in ((r"ies$", "y"), (r"(x|ch|ss|sh)es$", r"\1"), (r"([^s])s$", r"\1")):
+    rules = (
+        (r"(quiz)zes$", r"\1"), (r"(alias|status)es$", r"\1"), (r"(bu)ses$", r"\1s"), (r"ies$", "y"),
+        (r"(x|ch|ss|sh)es$", r"\1"), (r"([^s])s$", r"\1"),
+    )
+    for pattern, replacement in rules:
         if re.search(pattern, word, re.I):
             return re.sub(pattern, replacement, word, count=1, flags=re.I)
     return word
@@ -1133,10 +1157,22 @@ def _key_stem(source: _Model, target: _Model, assoc: _Association, other_side: b
     target side of a self association the singular of ``as``
     (``belongs-to-many.js``: ``User`` with ``as: "Friends"`` -> ``FriendId``)."""
     model = target if other_side else source
-    alias = _string(assoc.options.get("as", ""))
-    if other_side and source is target and alias:
-        return singularize(alias)
+    singular = _singular_alias(assoc.options.get("as"))
+    if other_side and source is target and singular:
+        return singular
     return model.model_name
+
+
+def _singular_alias(raw: str | None) -> str | None:
+    """The singular of ``as``: ``"Friends"`` -> ``Friend``, and
+    ``{ singular: "Friend", plural: "Friends" }`` -> ``Friend``."""
+    if not raw:
+        return None
+    if raw.lstrip().startswith("{"):
+        m = re.search(r"""['"]?singular['"]?\s*:\s*(['"`])([^'"`]+)\1""", raw)
+        return m.group(2) if m else None
+    alias = _string(raw)
+    return singularize(alias) if alias else None
 
 
 def _through_options(source: _Model, assoc: _Association) -> dict[str, str]:
@@ -1184,7 +1220,8 @@ def _junction_keys(model: ParsedModel, source: _Model, target: _Model, assoc: _A
     for option, ref_option, other, own_wins in sides:
         given = _given_key(options.get(option))
         keys = other.primary()
-        ref = _string(assoc.options.get(ref_option, "")) or (keys[0].name if keys else "id")
+        # ``options``: a pair's sourceKey may have become this side's targetKey.
+        ref = _string(options.get(ref_option, "")) or (keys[0].name if keys else "id")
         name = given.name or _camelize(f"{_key_stem(source, target, assoc, not own_wins)}_{ref}")
         # Named by the options the join table was defined with.
         column = given.field or (_snake(name) if underscored else name)

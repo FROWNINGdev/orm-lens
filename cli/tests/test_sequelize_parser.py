@@ -590,3 +590,53 @@ def test_self_pairs_paranoid_joins_and_own_package(tmp_path: Path) -> None:
     assert [f.name for f in models["Link"].fields if f.is_relation] == ["UserId"]
     role = _fields(models["User"])["RoleId"]
     assert models[role.related_model].table_name == "b_roles"
+
+
+ROUND4 = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/models.js": """const { DataTypes, Model } = require("sequelize");
+class User extends Model {}
+User.init({ code: { type: DataTypes.UUID, unique: true } }, { sequelize });
+class Profile extends Model {}
+Profile.init({ bio: DataTypes.STRING }, { sequelize });
+User.hasOne(Profile, { as: "billingProfile" });
+User.belongsToMany(User, { as: "Followers", through: "links" });
+User.belongsToMany(User, { as: "Following", through: "links" });
+User.belongsToMany(User, { as: "Statuses", through: "status_links" });
+User.belongsToMany(User, { as: { singular: "Friend", plural: "Friends" }, through: "friend_links" });
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize });
+Role.belongsToMany(User, { through: "grants", foreignKey: "roleId", otherKey: "userCode" });
+User.belongsToMany(Role, { through: "grants", foreignKey: "userCode", sourceKey: "code" });
+class Seat extends Model {}
+Seat.init({ seatNo: { type: DataTypes.INTEGER, primaryKey: true } }, { sequelize });
+User.belongsToMany(Role, { through: Seat, foreignKey: { name: "userId", allowNull: false } });
+""",
+    # The base reads the target under an alias the child doesn't import.
+    "api/account.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table export class Account extends Model { @Column name: string; }
+""",
+    "api/owned.ts": """import { Column, ForeignKey, Model } from "sequelize-typescript";
+import { Account as Owner } from "./account";
+export class Owned extends Model { @ForeignKey(() => Owner) @Column ownerId: number; }
+""",
+    "api/doc.ts": """import { BelongsTo, Table } from "sequelize-typescript";
+import { Account } from "./account";
+import { Owned } from "./owned";
+@Table export class Doc extends Owned { @BelongsTo(() => Account) account: Account; }
+""",
+}
+
+
+def test_aliases_pairs_and_inherited_keys(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND4))
+    assert "billingProfileId" in _fields(models["Profile"])
+    assert [f.name for f in models["links"].fields if f.is_relation] == ["UserId"]
+    assert [f.name for f in models["status_links"].fields if f.is_relation] == ["UserId", "StatusId"]
+    assert [f.name for f in models["friend_links"].fields if f.is_relation] == ["UserId", "FriendId"]
+    code = _fields(models["grants"])["userCode"]
+    assert (code.type, code.references) == ("UUID", ("code",))
+    assert _fields(models["Seat"])["userId"].nullable is False
+    doc = _fields(models["Doc"])
+    assert doc["ownerId"].related_model == "Account"
+    assert "accountId" not in doc
