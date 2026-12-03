@@ -705,3 +705,59 @@ def test_imports_and_names_as_typescript_reads_them(tmp_path: Path) -> None:
     assert [f.name for f in children.fields] == ["nodeTenantId_1", "nodeId_1", "nodeTenantId_2", "nodeId_2"]
     cards = _fields(models["label_cards_card"])
     assert (cards["labelId"].on_delete, cards["cardId"].on_delete) == ("CASCADE", "RESTRICT")
+
+
+BARRELS = {
+    "api/package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+    "api/columns.ts": 'import { Column } from "typeorm";\n'
+                      'export function JsonColumn() { return Column({ type: "json" }); }\n',
+    # A commented-out re-export is no export: Audit is the constant below.
+    "api/helpers.ts": '// export { JsonColumn as Audit } from "./columns";\n'
+                      "/* export * from \"./columns\"; */\n"
+                      "export const Audit = makeAudit();\n",
+    # Five barrels that re-export each other, and a name none declares.
+    **{
+        f"api/barrels/b{i}.ts": "".join(f'export * from "./b{j}";\n' for j in range(5) if j != i)
+        for i in range(5)
+    },
+    "api/note.ts": """import { Entity, PrimaryColumn } from "typeorm";
+import { Audit } from "./helpers";
+import { Stamp } from "./barrels/b0";
+@Entity() export class Note {
+  @PrimaryColumn() id: number;
+  @Audit() audit: object;
+  @Stamp() stamp: Date;
+}
+""",
+    # The join column TypeORM makes for Profile.user is registered under the
+    # property "user", so referencedColumnName "user" names it.
+    "api/user.ts": 'import { Entity, PrimaryColumn } from "typeorm";\n'
+                   '@Entity() export class User { @PrimaryColumn("uuid") id: string; }\n',
+    "api/profile.ts": """import { Entity, JoinColumn, OneToOne, PrimaryGeneratedColumn } from "typeorm";
+import { User } from "./user";
+@Entity() export class Profile {
+  @PrimaryGeneratedColumn() id: number;
+  @OneToOne(() => User) @JoinColumn() user: User;
+}
+""",
+    "api/order.ts": """import { Column, Entity, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from "typeorm";
+import { Profile } from "./profile";
+@Entity() export class Order {
+  @PrimaryGeneratedColumn() id: number;
+  @Column() profileUser: string;
+  @ManyToOne(() => Profile) @JoinColumn({ name: "profileUser", referencedColumnName: "user" }) profile: Profile;
+}
+""",
+}
+
+
+def test_re_exports_and_generated_join_columns(tmp_path: Path) -> None:
+    import time
+
+    started = time.monotonic()
+    models = _models(_write(tmp_path, BARRELS))
+    assert time.monotonic() - started < 10
+    assert set(_fields(models["Note"])) == {"id"}
+    key = _fields(models["Order"])["profileUser"]
+    assert (key.type, key.references, key.related_model) == ("uuid", ("userId",), "Profile")
+    assert _fields(models["Profile"])["userId"].type == "uuid"

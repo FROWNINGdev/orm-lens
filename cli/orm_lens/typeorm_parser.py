@@ -697,14 +697,19 @@ _EXPORT_NAMED_RE = re.compile(r"""\bexport\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['
 
 
 def _exports(text: str) -> _Exports:
-    declared = {m.group(1) for regex in (_FUNCTION_RE, _ARROW_RE) for m in regex.finditer(text)}
+    # Matched on the masked text, so a commented-out export counts for
+    # nothing; module names are read at the same offsets of ``text``.
+    code = _mask(text)
+    declared = {m.group(1) for regex in (_FUNCTION_RE, _ARROW_RE) for m in regex.finditer(code)}
     named: dict[str, tuple[str, str]] = {}
-    for m in _EXPORT_NAMED_RE.finditer(text):
+    for m in _EXPORT_NAMED_RE.finditer(code):
+        module = text[m.start(2):m.end(2)]
         for part in m.group(1).split(","):
             names = re.split(r"\s+as\s+", part.strip())
             if names[0]:
-                named[names[-1].strip()] = (m.group(2), names[0].strip())
-    return _Exports(declared, named, [m.group(1) for m in _EXPORT_STAR_RE.finditer(text)])
+                named[names[-1].strip()] = (module, names[0].strip())
+    star = [text[m.start(1):m.end(1)] for m in _EXPORT_STAR_RE.finditer(code)]
+    return _Exports(declared, named, star)
 
 
 class _Project:
@@ -813,22 +818,27 @@ class _Project:
                 return table.get(found)
         return by_name.get(name)
 
-    def origin(self, path: Path, name: str, depth: int = 0) -> tuple[Path, str] | None:
+    def origin(
+        self, path: Path, name: str, seen: set[tuple[Path, str]] | None = None,
+    ) -> tuple[Path, str] | None:
         """The file that declares the function ``name`` that ``path``
         exports, and its name there, following re-exports; ``None`` when the
-        trail leaves the files read."""
+        trail leaves the files read. Each binding is visited once per lookup,
+        so barrels that re-export each other cost no more than their count."""
+        seen = set() if seen is None else seen
         exports = self.exports.get(path)
-        if exports is None or depth > 16:
+        if exports is None or (path, name) in seen:
             return None
+        seen.add((path, name))
         if name in exports.declared:
             return path, name
         if name in exports.named:
             module, original = exports.named[name]
             target = _module_path(path, module, self.sources)
-            return self.origin(target, original, depth + 1) if target is not None else None
+            return self.origin(target, original, seen) if target is not None else None
         for module in exports.star:
             target = _module_path(path, module, self.sources)
-            found = self.origin(target, name, depth + 1) if target is not None else None
+            found = self.origin(target, name, seen) if target is not None else None
             if found is not None:
                 return found
         return None
@@ -1262,6 +1272,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         joins = [x for x in member.decorators if project.decorator(g, x) == "JoinColumn"]
         if target is not None and (kind == "ManyToOne" or (kind == "OneToOne" and joins)):
             keys.append((table, target, member, joins))
+    _generated_keys(keys)
     _settle_types(keys)
     junctions: list[ParsedModel] = []
     for table, g, member, d, kind in relations:
@@ -1383,6 +1394,29 @@ def _join_specs(src: _Source, joins: list[_Decorator]) -> list[dict[str, str]]:
                 if obj is not None:
                     specs.append({k: _string(src.raw(v)) or src.raw(v) for k, v in obj.items()})
     return specs
+
+
+def _generated_keys(keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]]) -> None:
+    """Add the join column TypeORM makes for a one-column key the class
+    doesn't declare (``Profile.user`` -> ``userId``) to the table's columns,
+    under the relation's property, as TypeORM registers it, so that another
+    key's ``referencedColumnName: "user"`` finds it and takes its type."""
+    for table, target, member, joins in keys:
+        pairs = _key_pairs(target, member, joins)
+        if len(pairs) != 1 or member.name in table.columns:
+            continue
+        name, referenced = pairs[0]
+        if any(c.name == name for c in table.columns.values()):
+            continue
+        table.columns[member.name] = _Column(
+            member=member,
+            name=name,
+            type=referenced.type if referenced else "unknown",
+            nullable=True,
+            primary=False,
+            unique=False,
+            default=None,
+        )
 
 
 def _settle_types(keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]]) -> None:
