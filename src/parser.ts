@@ -817,9 +817,13 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     const parts = model.filePath.replace(/\\/g, '/').toLowerCase().split('/');
     const file = parts[parts.length - 1] ?? '';
     return (
-      parts.slice(0, -1).some((part) =>
-        part === 'test' || part === 'tests' || part === 'testing'
-      ) ||
+      parts.slice(0, -1).some((part, index) => {
+        // The repository's own test/fixtures tree contains parser fixtures,
+        // not Django test modules. Still inspect nested app test directories
+        // inside those fixtures (for example tests/test_config.py).
+        if (part === 'test' && parts[index + 1] === 'fixtures') return false;
+        return part === 'test' || part === 'tests' || part === 'testing';
+      }) ||
       /^test_.*\.py$/.test(file) ||
       /_test\.py$/.test(file)
     );
