@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""External regression corpus for ORM Lens issue #379.
+
+Run from the repository root on fix/379-model-detection:
+    python scripts/test_issue_379_corpus.py
+
+Downloads Python source files only (no git clones), caches them under
+~/.cache/orm-lens/issue-379, and compares this branch with origin/main.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from io import BytesIO
+from pathlib import Path
+
+BRANCH = "fix/379-model-detection"
+REPOS = [
+    ("openwisp/openwisp-controller", "master", "OpenWISP"),
+    ("bookwyrm-social/bookwyrm", "main", "BookWyrm"),
+    ("saleor/saleor", "main", "Saleor"),
+    ("wagtail/wagtail", "main", "Wagtail"),
+    ("HumanSignal/label-studio", "develop", "Label Studio"),
+    ("inventree/InvenTree", "master", "InvenTree"),
+    ("nautobot/nautobot", "develop", "Nautobot"),
+]
+OPENWISP_REQUIRED = {
+    "Config", "OrganizationConfigSettings", "TaggedTemplate",
+    "TemplateTag", "WHOISInfo", "DeviceConnection",
+}
+CACHE = Path.home() / ".cache" / "orm-lens" / "issue-379"
+WORKERS = 20
+
+
+def request(url: str, *, api: bool = False) -> bytes:
+    headers = {"User-Agent": "orm-lens-issue-379-corpus-test"}
+    if api:
+        headers["Accept"] = "application/vnd.github+json"
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers), timeout=45
+            ) as response:
+                return response.read()
+        except (OSError, urllib.error.URLError) as exc:
+            if attempt == 4:
+                raise RuntimeError(f"Download failed: {url}: {exc}") from exc
+            time.sleep(1.5 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def download_project(repo: str, branch: str, label: str) -> Path:
+    owner, name = repo.split("/", 1)
+    commit = json.loads(request(
+        f"https://api.github.com/repos/{repo}/commits/{branch}", api=True
+    ))
+    sha = commit["sha"]
+    tree = json.loads(request(
+        f"https://api.github.com/repos/{repo}/git/trees/{sha}?recursive=1",
+        api=True,
+    ))
+    if tree.get("truncated"):
+        raise RuntimeError(f"{label}: GitHub returned a truncated source tree")
+
+    root = CACHE / f"{owner}__{name}__{sha}"
+    marker = root / ".orm-lens-download-complete"
+    if marker.is_file():
+        print(f"  {label}: using cached {sha[:8]}")
+        return root
+
+    files = [
+        item["path"] for item in tree.get("tree", [])
+        if item.get("type") == "blob" and item["path"].endswith(".py")
+    ]
+    root.mkdir(parents=True, exist_ok=True)
+    print(f"  {label}: downloading {len(files)} Python files ({sha[:8]})")
+
+    def fetch_one(path: str) -> None:
+        target = root / path
+        if target.is_file():
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        encoded = urllib.parse.quote(path, safe="/")
+        data = request(
+            f"https://raw.githubusercontent.com/{repo}/{sha}/{encoded}"
+        )
+        target.write_bytes(data)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [pool.submit(fetch_one, path) for path in files]
+        for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            future.result()
+            if index % 500 == 0:
+                print(f"    {label}: {index}/{len(files)} files")
+
+    marker.write_text(sha + "\n", encoding="utf-8")
+    return root
+
+
+def model_set(project: Path, cli_root: Path) -> set[tuple[str, str]]:
+    code = (
+        "import sys; from orm_lens.cli import main; "
+        "raise SystemExit(main(['list', '--path', sys.argv[1], '--format', 'json']))"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(cli_root) + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(project)],
+        cwd=project,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"Parser failed for {project}:\n{result.stderr[-4000:]}"
+        )
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Parser did not return JSON for {project}: {result.stdout[:1000]}"
+        ) from exc
+    return {(item["app"], item["model"]) for item in payload}
+
+
+def baseline_cli(repo_root: Path, baseline_ref: str, destination: Path) -> Path:
+    archive = subprocess.check_output(
+        ["git", "archive", "--format=tar", baseline_ref, "cli"],
+        cwd=repo_root,
+    )
+    with tarfile.open(fileobj=BytesIO(archive), mode="r:") as bundle:
+        bundle.extractall(destination)
+    return destination / "cli"
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parents[1]
+    branch = subprocess.check_output(
+        ["git", "branch", "--show-current"], cwd=repo_root, text=True
+    ).strip()
+    if branch != BRANCH:
+        print(f"ERROR: switch to {BRANCH!r} first (currently {branch!r}).")
+        return 2
+
+    try:
+        subprocess.check_output(
+            ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+            cwd=repo_root, stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        print("ERROR: origin/main is missing. Run: git fetch origin main")
+        return 2
+
+    current_cli = repo_root / "cli"
+    CACHE.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="orm-lens-379-baseline-") as temp:
+        baseline_root = Path(temp)
+        baseline_cli_path = baseline_cli(repo_root, "origin/main", baseline_root)
+
+        print("Issue #379 external corpus check")
+        print("Baseline: origin/main | Candidate: fix/379-model-detection")
+        print("")
+
+        for repo, default_branch, label in REPOS:
+            try:
+                project = download_project(repo, default_branch, label)
+                before = model_set(project, baseline_cli_path)
+                after = model_set(project, current_cli)
+
+                if label == "OpenWISP":
+                    names = {model for _, model in after}
+                    missing = OPENWISP_REQUIRED - names
+                    passed = len(after) == 50 and not missing
+                    detail = f"{len(after)} models (expected 50)"
+                    if missing:
+                        detail += f"; missing: {', '.join(sorted(missing))}"
+                elif label == "BookWyrm":
+                    removed = before - after
+                    added = after - before
+                    passed = len(removed) == 15 and not added
+                    detail = f"{len(removed)} test models removed (expected 15)"
+                    if added:
+                        detail += f"; unexpected additions: {len(added)}"
+                else:
+                    passed = before == after
+                    detail = (
+                        f"{len(after)} models; unchanged from origin/main"
+                        if passed else
+                        f"model set changed: -{len(before - after)} +{len(after - before)}"
+                    )
+
+                status = "PASS" if passed else "FAIL"
+                print(f"[{status}] {label}: {detail}")
+                if not passed:
+                    failures.append(label)
+            except Exception as exc:
+                print(f"[ERROR] {label}: {exc}")
+                failures.append(label)
+
+    print("")
+    if failures:
+        print(f"FAILED: {', '.join(failures)}")
+        return 1
+    print("ALL 7 PROJECT CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
