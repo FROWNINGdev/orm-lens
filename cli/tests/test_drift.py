@@ -14,6 +14,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from orm_lens.drift import (
     ADVISORY_MARK,
@@ -25,7 +26,11 @@ from orm_lens.drift import (
     format_drift,
     replay_app,
 )
-from orm_lens.migrations_parser import analyze_migration_risks, describe_migration_dependency
+from orm_lens.migrations_parser import (
+    _read_migration_tree,
+    analyze_migration_risks,
+    describe_migration_dependency,
+)
 from orm_lens.parser import scan_workspace
 from tests.test_nested_abstract_bases import write_project
 
@@ -192,6 +197,218 @@ class ReplayTest(unittest.TestCase):
         report = detect_drift(self.root, declared={"blog": {"post": {"slug"}}})
         self.assertEqual(report.migrations_replayed, 2)
         self.assertEqual(report.drifted, [])
+
+    # --- operation subclasses imported from a helper module (#463) --------
+
+    ADD_FIELD_IF_MISSING = (
+        "class AddFieldIfMissing(migrations.AddField):\n"
+        "    def database_forwards(self, app_label, schema_editor, from_state, to_state):\n"
+        "        pass\n"
+    )
+
+    def _drift_with_helper(
+        self, helper: str | None, imports: str, call: str, module: str = "helpers/ops.py"
+    ) -> DriftReport:
+        """``post.note`` is added only by ``call``, a class from ``module``.
+
+        The shape of PostHog's ``AddFieldIfMissing``: the model declares
+        ``note``, and the one migration that adds it imports the operation.
+        With ``helper=None`` the test has already put the module in place.
+        """
+        if helper is not None:
+            path = self.root / module
+            path.parent.mkdir(parents=True, exist_ok=True)
+            (path.parent / "__init__.py").touch()
+            path.write_text(HEADER + helper, encoding="utf-8")
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = _migration(
+            f'        {call}(model_name="post", name="note", field=models.TextField(null=True)),\n',
+            '[("blog", "0001_initial")]',
+        )
+        (self.migrations / "0002_note.py").write_text(
+            migration.replace(HEADER, HEADER + imports + "\n\n\n", 1), encoding="utf-8"
+        )
+        return detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+
+    def test_drift_replays_an_operation_subclass_imported_from_a_helper(self) -> None:
+        forms = [
+            ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing", "helpers/ops.py"),
+            ("from helpers.ops import AddFieldIfMissing as AddNote", "AddNote", "helpers/ops.py"),
+            ("import helpers.ops", "helpers.ops.AddFieldIfMissing", "helpers/ops.py"),
+            ("import helpers.ops as ops", "ops.AddFieldIfMissing", "helpers/ops.py"),
+            ("from helpers import ops", "ops.AddFieldIfMissing", "helpers/ops.py"),
+            # A relative import of a module in the app's own package.
+            ("from ..ops import AddFieldIfMissing", "AddFieldIfMissing", "blog/ops.py"),
+        ]
+        for imports, call, module in forms:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call, module)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual(report.drifted, [])
+
+    def test_imported_subclass_that_changes_the_state_is_still_ignored(self) -> None:
+        for method in ("state_forwards(self, app_label, state)", "__init__(self, *args, **kwargs)"):
+            helper = (
+                "class AddFieldIfMissing(migrations.AddField):\n"
+                f"    def {method}:\n"
+                "        pass\n"
+            )
+            for imports, call in (
+                ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+                ("import helpers.ops", "helpers.ops.AddFieldIfMissing"),
+            ):
+                with self.subTest(method=method, imports=imports):
+                    report = self._drift_with_helper(helper, imports, call)
+                    self.assertEqual(
+                        [d.missing_in_migrations for d in report.drifted], [["note"]]
+                    )
+
+    def test_imported_class_that_does_not_extend_add_field_is_ignored(self) -> None:
+        for helper in (
+            "class AddFieldIfMissing:\n    pass\n",
+            "class AddFieldIfMissing(migrations.RunPython):\n    pass\n",
+        ):
+            with self.subTest(helper=helper):
+                report = self._drift_with_helper(
+                    helper, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+                )
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_imported_operation_that_cannot_be_found_or_read_is_ignored(self) -> None:
+        add = self.ADD_FIELD_IF_MISSING
+        broken = add + "def broken(:\n"
+        cases = [
+            # helpers/ops.py defines a matching class, but it is not the
+            # module imported: nothing is guessed from the class name.
+            (add, "from vendor.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+            (add, "import vendor.ops", "vendor.ops.AddFieldIfMissing"),
+            # The module is there, but defines no such class.
+            (add, "from helpers.ops import AddNote", "AddNote"),
+            # The module is there, but does not parse.
+            (broken, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+        ]
+        for helper, imports, call in cases:
+            with self.subTest(imports=imports, call=call):
+                report = self._drift_with_helper(helper, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_imported_name_replaced_later_in_the_migration_is_ignored(self) -> None:
+        # Python calls whatever the name is bound to last, so once the
+        # imported class is replaced the call no longer adds the field.
+        imported = "from helpers.ops import AddFieldIfMissing as AddIf\n"
+        cases = [
+            (imported + "def AddIf(**kwargs):\n    return migrations.RunPython(print)", "AddIf"),
+            (imported + "AddIf = migrations.RunPython", "AddIf"),
+            (imported + "AddIf: type = migrations.RunPython", "AddIf"),
+            (imported + "AddIf += ()", "AddIf"),
+            (imported + "Other, AddIf = None, migrations.RunPython", "AddIf"),
+            (imported + "class AddIf(migrations.RunPython):\n    pass", "AddIf"),
+            (imported + "from vendor.ops import AddIf", "AddIf"),
+            ("import helpers.ops as ops\nops = None", "ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_latest_binding_of_an_imported_name_wins(self) -> None:
+        cases = [
+            # Imported again after being replaced: the import is in effect.
+            (
+                "AddIf = migrations.RunPython\n"
+                "from helpers.ops import AddFieldIfMissing as AddIf",
+                "AddIf",
+            ),
+            # An annotation without a value does not rebind the name.
+            (
+                "from helpers.ops import AddFieldIfMissing as AddIf\nAddIf: type",
+                "AddIf",
+            ),
+            # Setting an attribute does not rebind the name.
+            ("import helpers.ops\nhelpers.ops.flag = True", "helpers.ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.drifted, [])
+
+    def _link(self, link: Path, target: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are not supported here: {exc}")
+
+    def test_helper_symlinked_from_outside_the_root_is_not_read(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        outside = Path(td.name) / "helpers"
+        outside.mkdir()
+        (outside / "__init__.py").touch()
+        (outside / "ops.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (outside / "more.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        # A linked file inside a real package, and a linked package.
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", outside / "ops.py")
+        self._link(self.root / "vendor", outside)
+        for imports, call in (
+            ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+            ("from vendor.more import AddFieldIfMissing", "AddFieldIfMissing"),
+        ):
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(None, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_helper_symlinked_inside_the_root_is_read_once(self) -> None:
+        shared = self.root / "shared" / "ops.py"
+        shared.parent.mkdir()
+        shared.write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", shared)
+        self._link(self.root / "helpers" / "more.py", shared)
+        report = self._drift_with_helper(
+            None, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+        )
+        self.assertEqual(report.drifted, [])
+        # A second link to the same file is not parsed again.
+        note = (self.migrations / "0002_note.py").read_text(encoding="utf-8")
+        (self.migrations / "0003_more.py").write_text(
+            note.replace("helpers.ops", "helpers.more").replace(
+                '("blog", "0001_initial")', '("blog", "0002_note")'
+            ),
+            encoding="utf-8",
+        )
+        with patch("orm_lens.drift._read_migration_tree", wraps=_read_migration_tree) as read:
+            report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+        self.assertEqual(report.drifted, [])
+        self.assertEqual([c.args[0] for c in read.call_args_list].count(shared.resolve()), 1)
+
+    def test_each_helper_module_is_parsed_once_per_run(self) -> None:
+        self._drift_with_helper(
+            self.ADD_FIELD_IF_MISSING, "import helpers.ops", "helpers.ops.AddFieldIfMissing"
+        )
+        note = (self.migrations / "0002_note.py").read_text(encoding="utf-8")
+        (self.migrations / "0003_note_again.py").write_text(
+            note.replace('("blog", "0001_initial")', '("blog", "0002_note")'), encoding="utf-8"
+        )
+        shop = self.root / "shop" / "migrations"
+        shop.mkdir(parents=True)
+        (shop / "0001_note.py").write_text(note, encoding="utf-8")
+
+        with patch("orm_lens.drift._read_migration_tree", wraps=_read_migration_tree) as read:
+            report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+
+        self.assertEqual(report.migrations_replayed, 4)
+        helper = (self.root / "helpers" / "ops.py").resolve()
+        self.assertEqual([c.args[0] for c in read.call_args_list].count(helper), 1)
 
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(
