@@ -186,13 +186,17 @@ def main() -> int:
                     detail = f"{len(after)} models (expected 50)"
                     if missing:
                         detail += f"; missing: {', '.join(sorted(missing))}"
+                    if len(after) != 50:
+                        detail += f"; model set: {', '.join(sorted(f'{app}.{model}' for app, model in after))}"
                 elif label == "BookWyrm":
                     removed = before - after
                     added = after - before
                     passed = len(removed) == 15 and not added
                     detail = f"{len(removed)} test models removed (expected 15)"
                     if added:
-                        detail += f"; unexpected additions: {len(added)}"
+                        detail += f"; unexpected additions: {', '.join(sorted(f'{app}.{model}' for app, model in added))}"
+                    if removed:
+                        detail += f"; removed: {', '.join(sorted(f'{app}.{model}' for app, model in removed))}"
                 else:
                     passed = before == after
                     detail = (
@@ -200,6 +204,9 @@ def main() -> int:
                         if passed else
                         f"model set changed: -{len(before - after)} +{len(after - before)}"
                     )
+                    if before != after:
+                        detail += f"; removed: {', '.join(sorted(f'{app}.{model}' for app, model in before - after))}"
+                        detail += f"; added: {', '.join(sorted(f'{app}.{model}' for app, model in after - before))}"
 
                 status = "PASS" if passed else "FAIL"
                 print(f"[{status}] {label}: {detail}")
