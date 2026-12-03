@@ -1989,6 +1989,7 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
     # AppConfig; don't mistake the package name for a test fixture directory.
     is_app_models_module = (
         file_name == "models.py"
+        and path.parent.name.lower() in {"test", "tests", "testing"}
         and (
             (source_path.parent / "apps.py").is_file()
             or (source_path.parent / "migrations" / "__init__.py").is_file()
@@ -1998,7 +1999,8 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
         return False
 
     return (
-        file_name.startswith("test_")
+        file_name == "tests.py"
+        or file_name.startswith("test_")
         or file_name.endswith("_test.py")
         or any(
             part.lower() in {"test", "tests", "testing"}
@@ -2021,7 +2023,7 @@ def _has_unresolved_external_abstract_ancestry(
         return False
     seen = seen | {key}
     abstract_ancestor = (
-        abstract_ancestor or _is_abstract(model) or model.name.startswith("Abstract")
+        abstract_ancestor or _is_abstract(model)
     )
     for base in model.base_classes:
         if base == "object":
