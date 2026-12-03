@@ -399,6 +399,14 @@ namespace App.Data.Migrations
                         .HasColumnType("jsonb")
                         .HasDefaultValueSql("'{}'::jsonb");
 
+                    b.Property<TimeSpan>("Ttl")
+                        .HasColumnType("interval")
+                        .HasDefaultValueSql("make_interval(days => 1)");
+
+                    b.Property<string>("Dir")
+                        .HasColumnType("nvarchar(max)")
+                        .HasDefaultValueSql(@"N'C:\\temp ""x""'");
+
                     b.HasKey("Id");
 
                     b.ToTable("Posts", "content", t =>
@@ -461,6 +469,9 @@ namespace App.Data.Migrations
                     b.Property<string>("Url")
                         .HasColumnType("text")
                         .HasColumnName("LinkUrl");
+
+                    b.HasIndex("Url")
+                        .IsUnique();
                 });
 
             modelBuilder.Entity("App.FeedItem", b =>
@@ -492,6 +503,9 @@ def test_shapes_of_newer_snapshots(tmp_path: Path) -> None:
     # A table-builder lambda keeps the schema; braces in a string stay.
     assert post.table_name == "content.Posts"
     assert _fields(post)["Meta"].args == "NOT NULL DEFAULT '{}'::jsonb"
+    # ``=>`` in SQL is no lambda; a verbatim string keeps its backslash.
+    assert _fields(post)["Ttl"].args == "NOT NULL DEFAULT make_interval(days => 1)"
+    assert _fields(post)["Dir"].args == "DEFAULT N'C:\\temp \"x\"'"
     # Table-per-type: the derived table has the key, pointing at the base table.
     rss = _fields(models["RssBlog"])
     assert list(rss) == ["BlogId", "RssUrl"]
@@ -501,5 +515,21 @@ def test_shapes_of_newer_snapshots(tmp_path: Path) -> None:
     )
     # Same table name in another schema is another table.
     assert (models["Record"].table_name, models["AuditRecord"].table_name) == ("core.Records", "audit.Records")
-    # Sibling types that map one property name to two columns keep both.
-    assert list(_fields(models["Item"])) == ["Id", "LinkUrl", "FeedUrl"]
+    # Sibling types that map one property name to two columns keep both, and
+    # a unique index on one of them is that column's alone.
+    items = _fields(models["Item"])
+    assert list(items) == ["Id", "LinkUrl", "FeedUrl"]
+    assert (items["LinkUrl"].args, items["FeedUrl"].args) == ("UNIQUE", "")
+
+
+def test_a_long_hierarchy_is_read_quickly(tmp_path: Path) -> None:
+    blocks = ['modelBuilder.Entity("App.T0", b => { b.Property<int>("Id"); b.HasKey("Id"); b.ToTable("Ts"); });']
+    blocks += [
+        f'modelBuilder.Entity("App.T{i}", b => {{ b.HasBaseType("App.T{i - 1}"); b.ToTable("Ts"); }});'
+        for i in range(1, 40)
+    ]
+    text = "partial class AModelSnapshot : ModelSnapshot { void BuildModel(ModelBuilder modelBuilder) {\n"
+    text += "\n".join(blocks) + "\n} }\n"
+    models = _models(_write(tmp_path, {"src/App.Data/Migrations/AModelSnapshot.cs": text}))
+    # Every type shares the base table.
+    assert list(models) == ["T0"]

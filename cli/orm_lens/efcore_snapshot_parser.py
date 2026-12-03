@@ -75,16 +75,30 @@ def _closing(text: str, start: int) -> int:
 
 
 def _string_end(text: str, start: int) -> int:
-    """Index just past the string literal that starts at ``start``."""
+    """Index just past the string literal whose quote is at ``start``. In a
+    verbatim string (``@"..."``) a backslash is a character and ``""`` a quote."""
+    verbatim = start > 0 and text[start - 1] == "@"
     i = start + 1
     while i < len(text):
-        if text[i] == "\\":
+        if text[i] == "\\" and not verbatim:
             i += 2
             continue
         if text[i] == '"':
+            if verbatim and text[i + 1 : i + 2] == '"':
+                i += 2
+                continue
             return i + 1
         i += 1
     return len(text)
+
+
+def _literal(part: str) -> str | None:
+    """The value of ``part`` when it is one string literal, else ``None``."""
+    if part.startswith('@"') and len(part) > 2 and _string_end(part, 1) == len(part):
+        return part[2:-1].replace('""', '"')
+    if part.startswith('"') and _string_end(part, 0) == len(part):
+        return re.sub(r"\\(.)", r"\1", part[1:-1])
+    return None
 
 
 def _statements(body: str, base: int) -> list[tuple[int, str]]:
@@ -138,9 +152,10 @@ def _string_args(inner: str) -> list[str]:
     """The arguments of a call that are string literals, up to the first
     lambda: ``ToTable("Posts", "content", t => { ... })`` gives both names.
     ``(string)null`` stands for a missing schema; it is not a string."""
-    parts: list[str] = []
+    parts: list[tuple[str, bool]] = []
     depth = 0
     start = 0
+    lambda_ = False
     i = 0
     while i < len(inner):
         ch = inner[i]
@@ -151,20 +166,22 @@ def _string_args(inner: str) -> list[str]:
             depth += 1
         elif ch in ")}]":
             depth -= 1
+        elif ch == "=" and inner[i + 1 : i + 2] == ">":
+            # Outside a string: ``days => 1`` in a SQL default is no lambda.
+            lambda_ = True
         elif ch == "," and depth == 0:
-            parts.append(inner[start:i])
+            parts.append((inner[start:i], lambda_))
             start = i + 1
+            lambda_ = False
         i += 1
-    parts.append(inner[start:])
+    parts.append((inner[start:], lambda_))
     args: list[str] = []
-    for part in parts:
-        part = part.strip()
-        if "=>" in part:
+    for part, is_lambda in parts:
+        if is_lambda:
             break
-        # A verbatim string, ``@"..."``, too.
-        m = _STRING_RE.fullmatch(part[1:] if part.startswith('@"') else part)
-        if m:
-            args.append(re.sub(r"\\(.)", r"\1", m.group(1)))
+        value = _literal(part.strip())
+        if value is not None:
+            args.append(value)
     return args
 
 
@@ -342,18 +359,14 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
 def _root(entity: _Entity, entities: dict[str, _Entity]) -> _Entity:
     """The entity whose table ``entity`` lives in: itself, or the base it
     shares a table with (table-per-hierarchy)."""
-    seen = set()
-    while entity.base and entity.base in entities and entity.name not in seen:
-        seen.add(entity.name)
-        base = entities[entity.base]
-        root = _root(base, entities)
+    # Base first, so each type is compared with its base's table once.
+    chain = [entity, *_ancestors(entity, entities)]
+    root = chain[-1]
+    for e in reversed(chain[:-1]):
         # A table of its own (table-per-type), or one in another schema.
-        if entity.table and (
-            entity.table != root.table or (entity.schema is not None and entity.schema != root.schema)
-        ):
-            return entity
-        entity = base
-    return entity
+        if e.table and (e.table != root.table or (e.schema is not None and e.schema != root.schema)):
+            root = e
+    return root
 
 
 def _ancestors(entity: _Entity, entities: dict[str, _Entity]) -> list[_Entity]:
@@ -365,6 +378,14 @@ def _ancestors(entity: _Entity, entities: dict[str, _Entity]) -> list[_Entity]:
         seen.add(entity.name)
         out.append(entity)
     return out
+
+
+def _column_of(entity: _Entity, prop: str, entities: dict[str, _Entity]) -> str:
+    """Column of property ``prop`` of ``entity``, declared there or on a base type."""
+    for e in (entity, *_ancestors(entity, entities)):
+        if prop in e.properties:
+            return e.properties[prop].column
+    return prop
 
 
 def _short(name: str) -> str:
@@ -408,6 +429,7 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
     # columns of their own.
     owned: dict[str, dict[tuple[str, str], ParsedField]] = {}
     table_keys: dict[str, tuple[str, ...]] = {}
+    unique_columns: dict[str, set[tuple[str, ...]]] = {}
     for table in tables:
         keys = table.key or next((e.key for e in members[table.name] if e.key), ())
         ancestors = _ancestors(table, entities)
@@ -422,7 +444,11 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                 if prop is not None:
                     inherited.append(prop)
         table_keys[table.name] = keys
-        unique = {u for e in members[table.name] for u in e.unique}
+        # Columns, not property names: siblings may share a property name.
+        unique = {
+            tuple(_column_of(e, p, entities) for p in u) for e in members[table.name] for u in e.unique
+        }
+        unique_columns[table.name] = unique
         model = ParsedModel(
             name=names[table.name],
             app_name=app_name,
@@ -450,7 +476,7 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                 f = ParsedField(
                     name=prop.column,
                     type=prop.column_type,
-                    args=_args(prop, (prop.name,) in unique),
+                    args=_args(prop, (prop.column,) in unique),
                     is_relation=False,
                     line_number=prop.line,
                     nullable=not prop.required and prop.name not in keys,
@@ -497,9 +523,12 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                 line_number=rel.line,
             )
             models[source.name].fields.append(row)
-        source_unique = {u for e in members[source.name] for u in e.unique}
         source_key = table_keys[source.name]
-        is_unique = rel.one_to_one or tuple(rel.properties) == tuple(source_key) or tuple(rel.properties) in source_unique
+        is_unique = (
+            rel.one_to_one
+            or tuple(rel.properties) == tuple(source_key)
+            or tuple(f.name for f in key_fields) in unique_columns[source.name]
+        )
         row.related_model = names[target.name]
         row.relation_kind = "OneToOneField" if is_unique else "ForeignKey"
         row.on_delete = rel.on_delete
