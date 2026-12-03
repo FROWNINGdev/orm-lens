@@ -223,3 +223,38 @@ def test_mcp_accepts_a_rails_only_workspace(tmp_path: Path) -> None:
         ("rails.profiles", "account_id", "CASCADE"),
         ("rails.statuses", "account_id", "CASCADE"),
     ]
+
+
+DUMP_FORMS = '''ActiveRecord::Schema[8.0].define(version: 2025_01_01_000000) do
+  create_table "admin_people", force: :cascade do |t|
+    t.string "name"
+  end
+
+  create_table "codes", id: { type: :string, limit: 32, default: -> { "gen_code()" } }, force: :cascade do |t|
+    t.column "state", "enum('draft','published')", null: false
+  end
+
+  create_table "memberships", force: :cascade do |t|
+    t.bigint "admin_person_id"
+    t.string "code_id", limit: 32
+  end
+
+  add_foreign_key "memberships", "admin_people"
+  add_foreign_key "memberships", "codes"
+end
+'''
+
+
+def test_forms_the_dumper_writes(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {"db/schema.rb": DUMP_FORMS}))
+    # An irregular plural at the end of a name keeps its prefix.
+    assert singular_forms("admin_people")[0] == "admin_person"
+    memberships = _fields(models["memberships"])
+    assert memberships["admin_person_id"].related_model == "admin_people"
+    assert memberships["code_id"].related_model == "codes"
+    # A key with more attributes comes as a hash; a type with no method, through t.column.
+    codes = _fields(models["codes"])
+    assert (codes["id"].type, codes["id"].primary_key, codes["id"].args) == (
+        "string(32)", True, "NOT NULL DEFAULT gen_code()",
+    )
+    assert (codes["state"].type, codes["state"].args) == ("enum('draft','published')", "NOT NULL")

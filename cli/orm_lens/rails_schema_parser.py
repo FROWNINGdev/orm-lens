@@ -105,6 +105,8 @@ def _value(text: str) -> Any:
         return _string(text[1:]) or text[1:]
     if text.startswith("[") and text.endswith("]"):
         return [_value(part) for part in _split_args(text[1:-1])]
+    if text.startswith("{") and text.endswith("}"):
+        return _call(text[1:-1])[1]
     if text.startswith("->"):
         body = text[2:].strip().removeprefix("{").removesuffix("}").strip()
         inner = _string(body)
@@ -143,6 +145,12 @@ def singular_forms(word: str) -> list[str]:
     if lower in _IRREGULAR:
         return [_IRREGULAR[lower], word]
     out: list[str] = []
+    # Active Support matches an irregular plural at the end of the word too:
+    # ``admin_people`` is ``admin_person``.
+    for plural in sorted(_IRREGULAR, key=len, reverse=True):
+        if lower.endswith(plural):
+            out.append(word[: -len(plural)] + _IRREGULAR[plural])
+            break
     if word.endswith("ies") and len(word) > 3:
         out.append(word[:-3] + "y")
     if word.endswith("ves"):
@@ -219,11 +227,15 @@ def _column_type(kind: str, options: dict[str, Any]) -> str:
 def _id_column(name: str, options: dict[str, Any], line: int) -> _Column:
     """The primary key ``create_table`` adds when the block does not list it."""
     kind = options.get("id")
+    # A key with more attributes is dumped as ``id: { type: :string, limit: 32 }``.
+    spec = kind if isinstance(kind, dict) else {}
+    if spec:
+        kind = spec.get("type", "bigint")
     return _Column(
         name=name,
-        type=kind if isinstance(kind, str) else "bigint",
+        type=_column_type(kind, spec) if isinstance(kind, str) else "bigint",
         not_null=True,
-        default=_default(options.get("default")),
+        default=_default(spec.get("default", options.get("default"))),
         line=line,
         primary_key=True,
     )
@@ -290,6 +302,9 @@ def _table_line(table: _Table, block: str, line: str, number: int) -> None:
     if not positional or not isinstance(positional[0], str):
         return
     name = positional[0]
+    # A type Rails has no method for is dumped as ``t.column "state", "enum('a','b')"``.
+    if kind == "column" and len(positional) > 1 and isinstance(positional[1], str):
+        kind = positional[1]
     table.columns[name] = _Column(
         name=name,
         type=_column_type(kind, options),
