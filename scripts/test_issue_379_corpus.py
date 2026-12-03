@@ -193,16 +193,16 @@ def main() -> int:
                     if missing:
                         detail += f"; missing: {', '.join(sorted(missing))}"
                     if len(after) != 50:
-                        detail += f"; model set: {', '.join(sorted(f'{app}.{model}' for app, model in after))}"
+                        detail += f"; model set: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in after))}"
                 elif label == "BookWyrm":
                     removed = before - after
                     added = after - before
                     passed = len(removed) == 15 and not added
                     detail = f"{len(removed)} test models removed (expected 15)"
                     if added:
-                        detail += f"; unexpected additions: {', '.join(sorted(f'{app}.{model}' for app, model in added))}"
+                        detail += f"; unexpected additions: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in added))}"
                     if removed:
-                        detail += f"; removed: {', '.join(sorted(f'{app}.{model}' for app, model in removed))}"
+                        detail += f"; removed: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in removed))}"
                 else:
                     passed = before == after
                     detail = (
@@ -211,8 +211,8 @@ def main() -> int:
                         f"model set changed: -{len(before - after)} +{len(after - before)}"
                     )
                     if before != after:
-                        detail += f"; removed: {', '.join(sorted(f'{app}.{model}' for app, model in before - after))}"
-                        detail += f"; added: {', '.join(sorted(f'{app}.{model}' for app, model in after - before))}"
+                        detail += f"; removed: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in before - after))}"
+                        detail += f"; added: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in after - before))}"
 
                 status = "PASS" if passed else "FAIL"
                 print(f"[{status}] {label}: {detail}")
