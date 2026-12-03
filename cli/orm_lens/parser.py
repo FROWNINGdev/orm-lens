@@ -1975,17 +1975,17 @@ def _attach_inherited_index_options(
 def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
     """Whether a scanned model source is a test module.
 
-    Only classify explicit test filenames as tests. Directory names are not
-    reliable: Wagtail and OpenWISP contain real Django apps beneath tests/
-    directories, and those app models must remain visible.
+    Test app fixtures often live in a singular ``test/`` package (notably
+    Wagtail), so only plural test package directories are excluded here.
     """
-    file_name = Path(model.file_path).name.lower()
+    path = Path(model.file_path)
+    file_name = path.name.lower()
     return (
         file_name == "tests.py"
         or file_name.startswith("test_")
         or file_name.endswith("_test.py")
+        or any(part.lower() in {"tests", "testing"} for part in path.parts[:-1])
     )
-
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
     resolver: _WorkspaceResolver,
@@ -2013,7 +2013,10 @@ def _has_unresolved_external_abstract_ancestry(
             continue
         if known:
             continue
-        if abstract_ancestor or base.split(".")[-1].startswith("Abstract"):
+        # OpenWISP's abstract model hierarchy terminates at the external
+        # openwisp-utils TimeStampedEditableModel root. Requiring that
+        # signal avoids treating Wagtail's ClusterableModel as a model.
+        if base.split(".")[-1] == "TimeStampedEditableModel" and abstract_ancestor:
             return True
     return False
 
