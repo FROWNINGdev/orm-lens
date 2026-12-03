@@ -1989,14 +1989,22 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
     ):
         return True
 
-    in_test_package = any(
-        part.lower() in {"tests", "testing"} for part in path.parts[:-1]
-    )
+    parts = [part.lower() for part in path.parts[:-1]]
+    in_test_package = any(part in {"tests", "testing"} for part in parts)
     name = model.name.lower()
-    return in_test_package and (
-        name.startswith("test")
-        or "testmodel" in name
-        or name.endswith("fixture")
+    # Some projects ship complete sample Django apps under tests/ (for
+    # example OpenWISP's tests/openwisp2/sample_config). These are fixtures,
+    # not production apps, even when their model names are ordinary names.
+    in_sample_app = in_test_package and any(
+        part.startswith("sample_") for part in parts
+    )
+    return in_sample_app or (
+        in_test_package
+        and (
+            name.startswith("test")
+            or "testmodel" in name
+            or name.endswith("fixture")
+        )
     )
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
