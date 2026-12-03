@@ -124,6 +124,7 @@ def model_set(project: Path, cli_root: Path) -> set[tuple[str, str, str]]:
     result = subprocess.run(
         [sys.executable, "-c", code, str(project)],
         cwd=project,
+        check=False,
         env=env,
         text=True,
         capture_output=True,
@@ -179,7 +180,7 @@ def main() -> int:
 
         print("Issue #379 external corpus check")
         print("Baseline: origin/main | Candidate: fix/379-model-detection")
-        print("")
+        print()
 
         for repo, revision, label in REPOS:
             try:
@@ -227,11 +228,11 @@ def main() -> int:
                 print(f"[{status}] {label}: {detail}")
                 if not passed:
                     failures.append(label)
-            except Exception as exc:
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, tarfile.TarError) as exc:
                 print(f"[ERROR] {label}: {exc}")
                 failures.append(label)
 
-    print("")
+    print()
     if failures:
         print(f"FAILED: {', '.join(failures)}")
         return 1
