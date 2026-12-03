@@ -261,9 +261,10 @@ def test_init_keys(tmp_path: Path) -> None:
         "INTEGER", "Coupon", "SET_NULL", True,
     )
     join = models["order_categories"]
-    assert join.meta == {"through": "Order.Category", "primaryKey": "OrderId, CategoryId"}
+    # Order is underscored, and the through model it defines is too (``mixin.js``).
+    assert join.meta == {"through": "Order.Category", "primaryKey": "order_id, category_id"}
     rows = _fields(join)
-    assert (rows["OrderId"].type, rows["OrderId"].related_model, rows["OrderId"].on_delete) == (
+    assert (rows["order_id"].type, rows["order_id"].related_model, rows["order_id"].on_delete) == (
         "BIGINT", "Order", "CASCADE",
     )
 
@@ -388,6 +389,8 @@ def test_names_keys_and_join_tables_as_sequelize_makes_them(tmp_path: Path) -> N
     invoice = _fields(models["Invoice"])
     assert [f.name for f in models["Invoice"].fields] == ["id", "account_fk", "createdAt", "updatedAt"]
     assert (invoice["account_fk"].related_model, invoice["account_fk"].relation_kind) == ("Account", "ForeignKey")
+    # The declared key takes foreignKey's allowNull; its delete policy is the declaration's.
+    assert (invoice["account_fk"].nullable, invoice["account_fk"].on_delete) == (False, "NO_ACTION")
     assert _fields(models["Receipt"])["AccountId"].relation_kind == "ForeignKey"
     key = _fields(models["Payment"])["accountCode"]
     assert (key.type, key.references) == ("STRING(12)", ("account_code",))
@@ -397,7 +400,8 @@ def test_names_keys_and_join_tables_as_sequelize_makes_them(tmp_path: Path) -> N
     assert "id" not in _fields(membership)
     assert membership.meta["primaryKey"] == "UserId, RoleId"
 
-    assert sorted(n for n in models if n.startswith("user_roles")) == ["user_roles"]
+    scanned = [m.name for _, m in scan_sequelize_models(tmp_path)[0]]
+    assert [n for n in scanned if n.startswith("user_roles")] == ["user_roles"]
     roles = models["user_roles"]
     assert [f.name for f in roles.fields] == ["UserId", "RoleId", "createdAt", "updatedAt"]
     accounts = _fields(models["user_accounts"])
@@ -454,3 +458,96 @@ def test_deep_generic_bases_and_inherited_timestamps(tmp_path: Path) -> None:
     doc = models["Doc"]
     assert [f.name for f in doc.fields] == ["id", "title", "createdAt", "updatedAt", "deletedAt"]
     assert _row(doc, "deletedAt") == ("DATE", "", True, False)
+
+
+PAIRS = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/models.js": """const { DataTypes, Model } = require("sequelize");
+class User extends Model {}
+User.init({ name: DataTypes.STRING }, { sequelize });
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize });
+User.belongsToMany(Role, { through: "grants", foreignKey: "userRef" });
+Role.belongsToMany(User, { through: "grants", foreignKey: "roleRef" });
+class Shopper extends Model {}
+Shopper.init({ name: DataTypes.STRING }, { sequelize, underscored: true });
+Shopper.belongsToMany(Role, { through: "shopper_roles" });
+User.belongsToMany(Shopper, { through: "user_shoppers", constraints: false });
+Shopper.belongsToMany(User, { through: "user_shoppers" });
+User.belongsToMany(Role, { through: "memberships" });
+class Tenant extends Model {}
+Tenant.init({ name: DataTypes.STRING }, { sequelize });
+class Seat extends Model {}
+Seat.init({ UserId: { type: DataTypes.UUID, unique: true }, level: DataTypes.STRING }, { sequelize });
+User.belongsToMany(Tenant, { through: Seat });
+Seat.belongsTo(User, { foreignKey: "id" });
+class Audit extends Model {}
+Audit.init({ note: DataTypes.STRING }, { sequelize });
+Audit.belongsTo(Seat, { foreignKey: "seatRef" });
+class Invoice extends Model {}
+Invoice.init({ total: DataTypes.INTEGER }, { sequelize });
+Invoice.belongsTo(User, { foreignKey: { "name": "payerRef" } });
+""",
+    # A second package with its own connection and a join table of the same name.
+    "web/package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+    "web/models.js": """const { DataTypes, Model } = require("sequelize");
+class Team extends Model {}
+Team.init({ name: DataTypes.STRING }, { sequelize });
+class Player extends Model {}
+Player.init({ name: DataTypes.STRING }, { sequelize });
+Team.belongsToMany(Player, { through: "memberships" });
+""",
+    # billing.Member through a barrel that only re-exports.
+    "api/admin/member.ts": """import { DataTypes, Model } from "sequelize";
+export class Member extends Model {}
+Member.init({ name: DataTypes.STRING }, { sequelize, tableName: "admin_members" });
+""",
+    "api/billing/customer.ts": """import { DataTypes, Model } from "sequelize";
+export class Member extends Model {}
+Member.init({ name: DataTypes.STRING }, { sequelize, tableName: "billing_members" });
+""",
+    "api/billing/index.ts": 'export { Member } from "./customer";\n',
+    "api/charge.ts": """import { DataTypes, Model } from "sequelize";
+import * as billing from "./billing";
+export class Charge extends Model {}
+Charge.init({ amount: DataTypes.INTEGER }, { sequelize });
+Charge.belongsTo(billing.Member);
+""",
+    # A base with a function type argument, and a timestamp renamed in the child.
+    "api/base.ts": """import { Column, DataType, Model, UpdatedAt } from "sequelize-typescript";
+export class Stamped<T = () => string> extends Model {
+  @Column code: string;
+  @UpdatedAt @Column(DataType.DATE) updatedOn: Date;
+}
+""",
+    "api/thing.ts": """import { Table } from "sequelize-typescript";
+import { Stamped } from "./base";
+@Table({ tableName: "things", updatedAt: "modifiedAt" })
+export class Thing extends Stamped<() => string> {}
+""",
+}
+
+
+def test_pairs_packages_and_ordering(tmp_path: Path) -> None:
+    scanned = [m for _, m in scan_sequelize_models(_write(tmp_path, PAIRS))[0]]
+    models = {m.name: m for m in scanned}
+    # The pair's foreignKeys are each other's otherKey.
+    assert [f.name for f in models["grants"].fields if f.is_relation] == ["userRef", "roleRef"]
+    # The source's underscored names the implicit through model's columns.
+    assert [f.name for f in models["shopper_roles"].fields] == ["shopper_id", "role_id", "created_at", "updated_at"]
+    # A constrained side gives a reused key its default policy.
+    assert {f.name: f.on_delete for f in models["user_shoppers"].fields if f.is_relation} == {
+        "UserId": "CASCADE", "ShopperId": "CASCADE",
+    }
+    # One join table per package.
+    assert sorted(m.name for m in scanned if m.table_name == "memberships") == ["memberships", "memberships_join"]
+    # The through model loses its generated id before other keys are added.
+    seat = _fields(models["Seat"])
+    assert (seat["id"].primary_key, seat["id"].related_model) == (False, "User")
+    audit = _fields(models["Audit"])["seatRef"]
+    assert (audit.type, audit.references) == ("UUID", ("UserId",))
+    assert "payerRef" in _fields(models["Invoice"])
+    charge = _fields(models["Charge"])["MemberId"]
+    assert models[charge.related_model].table_name == "billing_members"
+    thing = _fields(models["Thing"])
+    assert {"code", "updatedOn", "modifiedAt"} <= set(thing)

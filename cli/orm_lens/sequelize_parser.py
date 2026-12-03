@@ -298,6 +298,27 @@ def _imports(text: str) -> dict[str, tuple[str, str]]:
     return out
 
 
+_REEXPORT_RE = re.compile(r"""\bexport\s*(?:type\s*)?(?:\{([^}]*)\}|\*)\s*from\s*['"]([^'"]+)['"]""")
+
+
+def _reexports(text: str) -> list[tuple[dict[str, str] | None, str]]:
+    """A barrel's ``export { A as B } from "./m"`` ({"B": "A"}) and
+    ``export * from "./m"`` (``None``), outside comments."""
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+    out: list[tuple[dict[str, str] | None, str]] = []
+    for m in _REEXPORT_RE.finditer(code):
+        if m.group(1) is None:
+            out.append((None, m.group(2)))
+            continue
+        names: dict[str, str] = {}
+        for part in m.group(1).split(","):
+            original, _, exported = part.strip().partition(" as ")
+            if original.strip():
+                names[(exported or original).strip()] = original.strip()
+        out.append((names, m.group(2)))
+    return out
+
+
 def _exports(code: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for m in _EXPORT_LIST_RE.finditer(code):
@@ -542,9 +563,13 @@ def _parse_file(path: Path, text: str) -> _File:
 
 
 class _Project:
-    def __init__(self, files: list[_File], root: Path) -> None:
+    def __init__(self, files: list[_File], root: Path, packages: Sequence[Path] = (),
+                 reexports: dict[Path, list[tuple[dict[str, str] | None, str]]] | None = None) -> None:
         self.files = files
         self.root = root
+        self.packages = sorted(packages, key=lambda p: len(p.parts), reverse=True)
+        self.reexports = reexports or {}
+        """``export { A as B } from "./m"`` -> ({"B": "A"}, "./m"); ``None`` for ``export *``."""
         self.by_path = {f.path: f for f in files}
         self.models = [m for f in files for m in f.models]
         self.by_name: dict[str, list[_Model]] = {}
@@ -555,6 +580,45 @@ class _Project:
                         model.names.add(exported)
                 for name in model.names | {model.model_name}:
                     self.by_name.setdefault(name, []).append(model)
+
+    def package_of(self, path: Path) -> Path | None:
+        return next((p for p in self.packages if path.is_relative_to(p)), None)
+
+    def _module_path(self, origin: Path, module: str) -> Path | None:
+        if not module.startswith("."):
+            return None
+        base = Path(os.path.normpath(origin.parent / module))
+        stem = base.with_suffix("") if base.suffix in _SOURCE_SUFFIXES else base
+        candidates = [stem.with_name(stem.name + s) for s in _SOURCE_SUFFIXES]
+        candidates += [stem / f"index{s}" for s in _SOURCE_SUFFIXES]
+        known = self.by_path.keys() | self.reexports.keys()
+        return next((c for c in candidates if c in known), None)
+
+    def exported(self, path: Path, name: str, seen: set[tuple[Path, str]] | None = None) -> _Model | None:
+        """The model a module exports as ``name``, followed through
+        ``export { ... } from`` and ``export * from`` barrels."""
+        stack = [(path, name)]
+        seen = set() if seen is None else seen
+        while stack:
+            here, wanted = stack.pop()
+            if (here, wanted) in seen:
+                continue
+            seen.add((here, wanted))
+            f = self.by_path.get(here)
+            if f is not None:
+                local = f.exports.get(wanted, wanted)
+                hit = next((m for m in f.models if local in m.names), None)
+                if hit is not None:
+                    return hit
+            for names, module in reversed(self.reexports.get(here, [])):
+                target = self._module_path(here, module)
+                if target is None:
+                    continue
+                if names is None:
+                    stack.append((target, wanted))
+                elif wanted in names:
+                    stack.append((target, names[wanted]))
+        return None
 
     def module(self, f: _File, module: str) -> _File | None:
         """The file a relative import names."""
@@ -573,15 +637,18 @@ class _Project:
         if "." in name:
             head, last = name.split(".", 1)[0], name.rsplit(".", 1)[-1]
             binding = f.imports.get(head)
-            namespace = self.module(f, binding[0]) if binding and binding[1] in ("*", "default") else None
+            namespace = (
+                self._module_path(f.path, binding[0]) if binding and binding[1] in ("*", "default") else None
+            )
             if namespace is not None:
-                hit = next((m for m in namespace.models if last in m.names), None)
+                # The module, or what a barrel (``billing/index.ts``) re-exports.
+                hit = self.exported(namespace, last)
                 if hit is None:
-                    # A barrel (``billing/index.ts``): a model of that name
-                    # below the barrel's directory.
+                    # A barrel that sets up its models some other way: a
+                    # model of that name below its directory.
                     below = [
                         m for m in self.by_name.get(last, [])
-                        if m.path.is_relative_to(namespace.path.parent) and not m.abstract
+                        if m.path.is_relative_to(namespace.parent) and not m.abstract
                     ]
                     hit = sorted(below, key=lambda m: str(m.path))[0] if below else None
                 if hit is not None:
@@ -667,7 +734,7 @@ def _timestamps(model: _Model, options: dict[str, str], line: int) -> None:
     stamps = ["createdAt", "updatedAt"] + (["deletedAt"] if _bool(options.get("paranoid")) else [])
     for key in stamps:
         raw = options.get(key)
-        if _bool(raw) is False or any(a.stamp == key[0].upper() + key[1:] for a in model.attrs.values()):
+        if _bool(raw) is False:
             continue
         name = _string(raw or "") or key
         if name in model.attrs:
@@ -695,7 +762,7 @@ def _given_key(raw: str | None) -> _GivenKey:
     literal = _string(raw)
     if literal:
         return _GivenKey(literal)
-    obj = dict(re.findall(rf"({_IDENT})\s*:\s*([^,}}]+)", raw))
+    obj = dict(re.findall(rf"['\"]?({_IDENT})['\"]?\s*:\s*([^,}}]+)", raw))
     return _GivenKey(
         _string(obj.get("name", "")) or _string(obj.get("fieldName", "")) or None,
         _string(obj.get("field", "")) or None,
@@ -743,6 +810,8 @@ class _Key:
     ref: str | None = None
     """The attribute of ``target`` it points at: ``targetKey`` / ``sourceKey``,
     else the primary key."""
+    declared_null: bool | None = None
+    """A declared attribute's own ``allowNull``, before ``foreignKey``'s fills it."""
 
 
 def _policy(key: _Key, attr: _Attr) -> str | None:
@@ -756,7 +825,7 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
             return on_delete
     # A declared attribute is nullable only with ``allowNull: true``; one the
     # association adds is nullable unless its ``foreignKey`` says otherwise.
-    nullable = attr.allow_null is True if attr.declared else attr.allow_null is not False
+    nullable = key.declared_null is True if attr.declared else attr.allow_null is not False
     if nullable:
         return "SET_NULL"
     return "NO_ACTION" if any(kind == "belongsTo" for kind, _, _ in key.rules) else "CASCADE"
@@ -903,20 +972,31 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 k.target = target
                 k.own = attr.on_delete or "NO_ACTION"
 
-    # The keys a model doesn't declare are added, with the type of the
-    # attribute they point at.
-    for (_, attr_name), k in keys.items():
+    def materialize(k: _Key) -> None:
+        """Add the key when the model doesn't declare it, with the type of the
+        attribute it points at; a declared one takes the ``allowNull`` of
+        ``foreignKey`` when it has none (the delete policy was already set
+        from the declaration, as Sequelize sets it before merging)."""
         holder = k.holder
-        if attr_name not in holder.attrs:
+        attr = holder.attrs.get(k.attr)
+        if attr is None:
             _, referenced = _referenced(k, None)
-            holder.attrs[attr_name] = _Attr(
-                attr_name, k.field or _column(holder, attr_name),
+            holder.attrs[k.attr] = _Attr(
+                k.attr, k.field or _column(holder, k.attr),
                 referenced.type if referenced else "INTEGER", k.line,
                 allow_null=k.allow_null, declared=False, field_given=bool(k.field),
             )
+            return
+        k.declared_null = attr.allow_null
+        if attr.allow_null is None and k.allow_null is not None:
+            attr.allow_null = k.allow_null
 
-    # A through model whose primary key Sequelize generated loses it: its
-    # two keys are the primary key instead (``belongs-to-many.js``).
+    # The join keys come first: a through model whose primary key Sequelize
+    # generated loses it for them (``belongs-to-many.js``), before any other
+    # key is typed by it or added to it.
+    joining = [k for k in keys.values() if any(kind == "belongsToMany" for kind, _, _ in k.rules)]
+    for k in joining:
+        materialize(k)
     for through, key_names in through_keys.values():
         generated = through.primary()
         if not generated or any(a.declared for a in generated):
@@ -929,6 +1009,9 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         for name in key_names:
             through.attrs[name].primary = True
             through.attrs[name].allow_null = False
+    for k in keys.values():
+        if not any(k is j for j in joining):
+            materialize(k)
 
     out: list[ParsedModel] = []
     for model in concrete:
@@ -971,21 +1054,46 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
 
     # ``belongsToMany(..., { through: "name" })`` defines that model once, so
     # the two sides of a pair share one table.
+    # Each package has its own connection, so a name is one table per package.
     taken = {m.name for m in out}
-    tables: dict[str, ParsedModel] = {}
-    for source, target, assoc in junctions:
-        table = assoc.through or "through"
-        if table not in tables:
-            tables[table] = _junction(table, source, target, assoc, names, app_name, taken)
-            out.append(tables[table])
-        _junction_keys(tables[table], source, target, assoc, names)
+    tables: dict[tuple[Path | None, str], ParsedModel] = {}
+    defined: dict[tuple[Path | None, str], dict[str, str]] = {}
+    """The options each join table was defined with, by its first association."""
+
+    def group(entry: tuple[_Model, _Model, _Association]) -> tuple[Path | None, str]:
+        return project.package_of(entry[2].path), entry[2].through or "through"
+
+    for entry in junctions:
+        source, target, assoc = entry
+        # The other side of a pair: its foreignKey is this side's otherKey.
+        pair = next((e for e in junctions if e is not entry and group(e) == group(entry)
+                     and e[0] is target and e[1] is source), None)
+        options = _through_options(source, assoc)
+        if pair is not None:
+            for mine, theirs in (("otherKey", "foreignKey"), ("foreignKey", "otherKey")):
+                if mine not in assoc.options and theirs in pair[2].options:
+                    options[mine] = pair[2].options[theirs]
+        if group(entry) not in tables:
+            tables[group(entry)] = _junction(group(entry)[1], source, target, assoc, options, names, app_name, taken)
+            defined[group(entry)] = options
+            out.append(tables[group(entry)])
+        _junction_keys(tables[group(entry)], source, target, assoc, options,
+                       _bool(defined[group(entry)].get("underscored")) is True, names)
     for junction in tables.values():
         junction.meta["primaryKey"] = ", ".join(f.name for f in junction.fields if f.primary_key)
     return out
 
 
-def _junction(table: str, source: _Model, target: _Model, assoc: _Association, names: dict[int, str],
-              app_name: str, taken: set[str]) -> ParsedModel:
+def _through_options(source: _Model, assoc: _Association) -> dict[str, str]:
+    """The options the implicit through model is defined with: the
+    association's, with the source model's laid over them (``mixin.js``)."""
+    passed = {k: v for k, v in source.options.items()
+              if k not in ("hooks", "timestamps", "scopes", "defaultScope", "tableName", "modelName", "name")}
+    return {**assoc.options, **passed, "paranoid": "false"}
+
+
+def _junction(table: str, source: _Model, target: _Model, assoc: _Association, options: dict[str, str],
+              names: dict[int, str], app_name: str, taken: set[str]) -> ParsedModel:
     """The model ``belongsToMany(..., { through: "name" })`` defines, with the
     timestamps Sequelize gives it unless the association's options say otherwise."""
     model = ParsedModel(
@@ -999,15 +1107,14 @@ def _junction(table: str, source: _Model, target: _Model, assoc: _Association, n
         table_name=table,
     )
     taken.add(model.name)
-    # The through model is defined with the association's options.
-    stamped = _Model(table, assoc.path, assoc.line, assoc.options)
-    _timestamps(stamped, assoc.options, assoc.line)
+    stamped = _Model(table, assoc.path, assoc.line, options)
+    _timestamps(stamped, options, assoc.line)
     model.fields.extend(_row(a) for a in stamped.attrs.values())
     return model
 
 
 def _junction_keys(model: ParsedModel, source: _Model, target: _Model, assoc: _Association,
-                   names: dict[int, str]) -> None:
+                   options: dict[str, str], underscored: bool, names: dict[int, str]) -> None:
     """The two keys one ``belongsToMany`` adds to its join table. A key the
     other side of the pair added already keeps its column; for the source
     side the association's ``onDelete`` wins, for the target side the one
@@ -1017,16 +1124,20 @@ def _junction_keys(model: ParsedModel, source: _Model, target: _Model, assoc: _A
     sides = (("foreignKey", "sourceKey", source, True), ("otherKey", "targetKey", target, False))
     position = sum(1 for f in model.fields if f.is_relation)
     for option, ref_option, other, own_wins in sides:
-        given = _given_key(assoc.options.get(option))
+        given = _given_key(options.get(option))
         keys = other.primary()
         ref = _string(assoc.options.get(ref_option, "")) or (keys[0].name if keys else "id")
         name = given.name or _camelize(f"{other.model_name}_{ref}")
-        column = given.field or name
+        # Named by the options the join table was defined with.
+        column = given.field or (_snake(name) if underscored else name)
         referenced = other.attrs.get(ref)
         existing = next((f for f in model.fields if f.name == column), None)
         if existing is not None:
-            if constraints and own_wins and on_delete:
-                existing.on_delete = on_delete
+            # The source side's own action wins, the target side keeps the one
+            # set; either way a constrained key deletes on cascade by default.
+            if constraints:
+                first, second = (on_delete, existing.on_delete) if own_wins else (existing.on_delete, on_delete)
+                existing.on_delete = first or second or "CASCADE"
             continue
         row = ParsedField(
             name=column, type=referenced.type if referenced else "INTEGER", args="NOT NULL", is_relation=True,
@@ -1116,6 +1227,7 @@ def scan_sequelize_models(
     """
     root_path = Path(root).resolve()
     files: list[_File] = []
+    reexports: dict[Path, list[tuple[dict[str, str] | None, str]]] = {}
     read = 0
     for path in iter_sequelize_sources(root_path, exclude_globs):
         try:
@@ -1123,13 +1235,17 @@ def scan_sequelize_models(
         except OSError:
             continue
         read += 1
+        if "export" in text and "from" in text:
+            found = _reexports(text)
+            if found:
+                reexports[path] = found
         if _RELEVANT_RE.search(text):
             parsed = _parse_file(path, text)
             if parsed.models or parsed.associations:
                 files.append(parsed)
     if not any(f.models for f in files):
         return [], read
-    project = _Project(files, root_path)
+    project = _Project(files, root_path, sequelize_packages(root_path), reexports)
     name = "sequelize"
     number = 2
     while name in taken_names:

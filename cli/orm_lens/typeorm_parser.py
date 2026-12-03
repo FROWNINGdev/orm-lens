@@ -503,14 +503,15 @@ def _class_at(src: _Source, depths: list[int], m: re.Match[str], ends: dict[int,
     if extends_at >= 0:
         stop = implements_at if implements_at > extends_at else body
         # Type arguments go innermost first, however deep:
-        # ``IdModel<A<X>, Partial<B<X>>>`` -> ``IdModel``.
-        expr = src.text[extends_at:stop]
+        # ``IdModel<A<X>, Partial<B<X>>>`` -> ``IdModel``. The ``>`` of an
+        # arrow (``Base<() => string>``) closes nothing.
+        expr = src.text[extends_at:stop].replace("=>", "\0")
         while True:
             stripped = re.sub(r"<[^<>]*>", "", expr)
             if stripped == expr:
                 break
             expr = stripped
-        base, mixins = _composition(expr)
+        base, mixins = _composition(expr.replace("\0", "=>"))
     # The decorators right before ``class`` (or ``export``).
     decorators: list[_Decorator] = []
     p = m.start()
