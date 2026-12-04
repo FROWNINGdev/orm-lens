@@ -26,6 +26,12 @@ const TREE_FIELD_ALIASES: Record<string, RelationKind> = {
   TreeManyToManyField: 'ManyToManyField',
   // django-sortedm2m: a ManyToManyField with an ordered through table.
   SortedManyToManyField: 'ManyToManyField',
+  // django-modelcluster (Wagtail): subclasses of ForeignKey / ManyToManyField.
+  ParentalKey: 'ForeignKey',
+  ParentalManyToManyField: 'ManyToManyField',
+  // django-annoying: a OneToOneField that creates the related row on first
+  // access. Baserow ships its own field of the same name.
+  AutoOneToOneField: 'OneToOneField',
 };
 
 const USER_BASE_MARKERS = new Set(['AbstractUser', 'AbstractBaseUser']);
@@ -175,6 +181,9 @@ const BARE_FIELD_TYPES = [
   'IntegerRangeField', 'BigIntegerRangeField', 'DecimalRangeField',
   'DateRangeField', 'DateTimeRangeField',
   'CICharField', 'CIEmailField', 'CITextField',
+  'GeometryField', 'PointField', 'LineStringField', 'PolygonField',
+  'MultiPointField', 'MultiLineStringField', 'MultiPolygonField',
+  'GeometryCollectionField', 'RasterField',
   'FileField', 'ImageField', 'FilePathField',
   'GenericIPAddressField',
   'AutoField', 'BigAutoField', 'SmallAutoField',
@@ -187,9 +196,14 @@ const BARE_FIELD_TYPES = [
   // known here. Mirrors BARE_FIELD_TYPES in cli/orm_lens/parser.py.
   'I18nCharField', 'I18nTextField', // django-i18nfield
   'SortedManyToManyField', // django-sortedm2m
+  'ParentalKey', 'ParentalManyToManyField', // django-modelcluster (Wagtail)
+  'AutoOneToOneField', // django-annoying
   'PhoneNumberField', // django-phonenumber-field
   'CountryField', // django-countries
   'VectorField', 'HalfVectorField', 'SparseVectorField', // pgvector
+  'ColorField', // django-colorfield
+  'MultiSelectField', // django-multiselectfield
+  'AutoSlugField', // django-autoslug, django-extensions
 ].join('|');
 
 const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));
@@ -325,6 +339,50 @@ function extractOnDelete(
   if (p) return p[1];
   if (/^\s*[^,=()[\]]+,\s*(?:[\w.]+\.)?SET\s*\(/.test(argsBlock)) return 'SET';
   return undefined;
+}
+
+/** True when the call passes `on_delete`, by keyword or in positional slot 1.
+ * Presence is separate from readability: `on_delete=policies["x"]` is present
+ * even though `extractOnDelete` cannot name it. */
+function hasOnDeleteArg(argsBlock: string, positional = true): boolean {
+  if (/\bon_delete\s*=/.test(argsBlock)) return true;
+  if (!positional) return false;
+  // Split on top-level commas, dropping comments but keeping quoted text.
+  const parts = [''];
+  let depth = 0;
+  let quote = '';
+  for (let k = 0; k < argsBlock.length; ) {
+    const ch = argsBlock[k];
+    let step = 1;
+    if (quote) {
+      if (ch === '\\') step = 2;
+      else if (argsBlock.startsWith(quote, k)) {
+        step = quote.length;
+        quote = '';
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = argsBlock.startsWith(ch.repeat(3), k) ? ch.repeat(3) : ch;
+      step = quote.length;
+    } else if (ch === '#') {
+      const eol = argsBlock.indexOf('\n', k);
+      k = eol === -1 ? argsBlock.length : eol;
+      continue;
+    } else if ('([{'.includes(ch)) {
+      depth++;
+    } else if (')]}'.includes(ch)) {
+      depth--;
+    } else if (ch === ',' && depth === 0) {
+      parts.push('');
+      k++;
+      continue;
+    }
+    parts[parts.length - 1] += argsBlock.slice(k, k + step);
+    k += step;
+  }
+  const positionalArgs = parts.filter(
+    (part) => part.trim() && !/^\s*(?:\*|\w+\s*=(?!=))/.test(part)
+  );
+  return positionalArgs.length >= 2;
 }
 
 function extractRelatedName(argsBlock: string): string | undefined {
@@ -551,10 +609,13 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
             fieldType === 'TaggableManager'
               ? 'taggit.Tag'
               : extractRelated(argsInner);
-          const onDelete = extractOnDelete(
-            argsInner,
-            relationKind !== 'ManyToManyField'
-          );
+          const positionalOnDelete = relationKind !== 'ManyToManyField';
+          const onDelete =
+            extractOnDelete(argsInner, positionalOnDelete) ||
+            (fieldType === 'ParentalKey' &&
+            !hasOnDeleteArg(argsInner, positionalOnDelete)
+              ? 'CASCADE'
+              : undefined);
           if (onDelete) field.onDelete = onDelete;
           const relatedName = extractRelatedName(argsInner);
           if (relatedName) field.relatedName = relatedName;

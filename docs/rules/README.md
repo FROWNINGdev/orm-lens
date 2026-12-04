@@ -60,5 +60,13 @@ Ruff-style bulk selection is also available: `djangoOrmLens.rulesSelect` (e.g. `
 These run from the Python CLI, not the editor. Both exit non-zero on findings (see each page for exact semantics) and emit `--format sarif` (SARIF 2.1.0 for GitHub Code Scanning) or `--format github` (workflow commands for zero-setup PR annotations).
 
 - **[Migration risk rules](migrations.md)** — 16 rules over `<app>/migrations/*.py` flagging operations that are dangerous on production databases. Run with `orm-lens migration-risk`.
+- **[Alembic rules](alembic.md)** (preview) — the same review for Alembic revisions.
+- **[SQL migration rules](sql-migrations.md)** (preview) — the same review for migrations kept as plain SQL: Prisma, Drizzle, Supabase, Flyway, golang-migrate, goose and dbmate.
 - **[Static N+1 detector](nplusone.md)** — flags FK / O2O / M2M / reverse-manager access inside for-loops when the source queryset has no matching `select_related` / `prefetch_related`. Run with `orm-lens nplusone`.
 - **[SQLAlchemy models](sqlalchemy.md)** (preview) — `scan`, `er` and `nplusone` also read SQLAlchemy 2.0 / 1.x, Flask-SQLAlchemy and SQLModel models; `nplusone` flags lazy `relationship()` reads in loops without `selectinload` / `joinedload`.
+- **[Prisma schemas](prisma.md)** (preview) — `scan`, `list`, `describe`, `hover` and `er` also read `.prisma` files.
+- **[Drizzle schemas](drizzle.md)** (preview) — the same commands read the snapshots `drizzle-kit generate` writes.
+- **[Rails schemas](rails.md)** (preview) — the same commands read `db/schema.rb`.
+- **[EF Core schemas](efcore.md)** (preview) — the same commands read `*ModelSnapshot.cs`.
+- **[TypeORM entities](typeorm.md)** (preview) — the same commands read `@Entity()` classes.
+- **[Sequelize models](sequelize.md)** (preview) — the same commands read `init`, `define` and sequelize-typescript models.

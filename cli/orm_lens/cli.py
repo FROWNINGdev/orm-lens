@@ -42,7 +42,7 @@ from .ci_formats import (
 from .diff import diff_schemas, format_diff
 from .drift import LEGEND_LINES as DRIFT_LEGEND_LINES
 from .drift import detect_drift, format_drift
-from .er_formats import ER_BUILDERS
+from .er_formats import ER_BUILDERS, relation_targets
 from .er_formats import _columns as _er_columns
 from .er_formats import _is_column as _er_is_column
 from .formatters import format_hover, format_index, format_model
@@ -54,12 +54,15 @@ from .models import (
     cascade_preview,
     find_model,
     find_user_model,
+    is_schema_model,
     related_model_app,
     resolve_related_tail,
+    schema_model_names,
 )
 from .parser import DEFAULT_EXCLUDES, _iter_python_files, scan_workspace
 from .query_analyzer import suggest_indexes
 from .signals_parser import signal_graph, skipped_delete_receivers
+from .sql_migration_risk import analyze_sql_migration_risks
 from .sqlalchemy_nplusone import scan_all_nplusone
 from .stats import STATS_QUERY, ProductionStats, StatsError
 
@@ -98,7 +101,9 @@ def _resolve_excludes(cli_excludes: Sequence[str] | None) -> Sequence[str]:
 
 
 def _load_index(
-    args: argparse.Namespace, include_sqlalchemy: bool = False
+    args: argparse.Namespace,
+    include_sqlalchemy: bool = False,
+    include_other_orms: bool = False,
 ) -> WorkspaceIndex:
     """Validate ``--path`` exists before scanning. Silent-empty result on a
     typo'd path is a common confusion — surface it as an error.
@@ -109,9 +114,9 @@ def _load_index(
     stderr in that case, unless ``--quiet`` was passed. Exit code is
     untouched — an empty result is valid, not an error.
 
-    ``include_sqlalchemy`` is for the commands that work on any ORM's models
-    (scan, describe, hover, list, er, nplusone); the Django analyses leave it
-    off.
+    ``include_other_orms`` is for the commands that work on any ORM's models
+    (scan, describe, hover, list, er), ``include_sqlalchemy`` for nplusone.
+    The Django analyses leave both off.
     """
     import os
     if not os.path.isdir(args.path):
@@ -125,7 +130,12 @@ def _load_index(
     verbose = getattr(args, "verbose", False)
 
     start = time.perf_counter() if verbose else 0.0
-    index = scan_workspace(args.path, excludes, include_sqlalchemy=include_sqlalchemy)
+    index = scan_workspace(
+        args.path,
+        excludes,
+        include_sqlalchemy=include_sqlalchemy,
+        include_other_orms=include_other_orms,
+    )
     if verbose:
         elapsed_ms = (time.perf_counter() - start) * 1000
         # Read the count that scan_workspace already computed rather than
@@ -144,11 +154,21 @@ def _load_index(
                 "      --exclude to whitelist non-standard layouts.",
                 file=sys.stderr,
             )
-            if include_sqlalchemy:
+            if include_sqlalchemy or include_other_orms:
                 print(
                     "      SQLAlchemy models are read from any .py file that maps a\n"
                     "      class (DeclarativeBase, declarative_base(), db.Model or\n"
                     "      SQLModel with table=True); none were found either.",
+                    file=sys.stderr,
+                )
+            if include_other_orms:
+                print(
+                    "      Prisma models are read from .prisma files, Drizzle tables\n"
+                    "      from drizzle-kit snapshots, Rails tables from db/schema.rb\n"
+                    "      and EF Core entities from *ModelSnapshot.cs, TypeORM\n"
+                    "      entities from the packages that depend on typeorm, and\n"
+                    "      Sequelize models from the ones that depend on sequelize\n"
+                    "      or sequelize-typescript; none were found either.",
                     file=sys.stderr,
                 )
     return index
@@ -161,13 +181,13 @@ def _find_model(index: WorkspaceIndex, ref: str) -> ParsedModel | None:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     print(format_index(idx, args.format))
     return 0
 
 
 def _cmd_describe(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     model = _find_model(idx, args.model)
     if model is None:
         print(f"error: model {args.model!r} not found", file=sys.stderr)
@@ -177,7 +197,7 @@ def _cmd_describe(args: argparse.Namespace) -> int:
 
 
 def _cmd_hover(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     model = _find_model(idx, args.model)
     if model is None:
         print(f"error: model {args.model!r} not found", file=sys.stderr)
@@ -187,7 +207,7 @@ def _cmd_hover(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     fmt = args.format.lower()
     if fmt == "json":
         payload = [{"app": app.name, "model": m.name} for app in idx.apps for m in app.models]
@@ -202,7 +222,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_er(args: argparse.Namespace) -> int:
-    idx = _load_index(args, include_sqlalchemy=True)
+    idx = _load_index(args, include_other_orms=True)
     diagram = (
         _build_mermaid(idx)
         if args.format == "mermaid"
@@ -310,8 +330,12 @@ def _only_paths(paths: Sequence[str], root: str) -> set[str] | None:
 
 
 def _cmd_migration_risk(args: argparse.Namespace) -> int:
-    """Analyze Django migrations and Alembic revisions for operations dangerous in production."""
-    findings = analyze_migration_risks(args.path) + analyze_alembic_risks(args.path)
+    """Analyze Django, Alembic and plain-SQL migrations for operations dangerous in production."""
+    findings = (
+        analyze_migration_risks(args.path)
+        + analyze_alembic_risks(args.path)
+        + analyze_sql_migration_risks(args.path)
+    )
     # Every migration is analyzed (leaf conflicts and earlier RunPython need
     # the whole history); only the report is narrowed to the given files.
     only = _only_paths([*args.only, *args.files], args.path)
@@ -693,6 +717,7 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
     for app in index.apps:
         for m in app.models:
             apps_by_name.setdefault(m.name, []).append(app.name)
+    targets = relation_targets(index)
     user_model = find_user_model(index)
     user_model_name = user_model.name if user_model else None
 
@@ -711,9 +736,9 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
         for model in app.models:
             lines.append(f"  {entity(app.name, model.name)} {{")
             for f in _er_columns(model):
-                # A SQLAlchemy foreign key is a typed column of the table
+                # Outside Django a foreign key is a typed column of the table
                 # (often part of its primary key); only Django relation
-                # fields and relationship() attributes are edges alone.
+                # fields and ``relationship`` rows are edges alone.
                 if not _er_is_column(model, f):
                     continue
                 type_safe = "".join(ch for ch in f.type if ch.isalnum())
@@ -724,21 +749,27 @@ def _build_mermaid(index: WorkspaceIndex) -> str:
     def sanitize_label(s: str) -> str:
         return "".join(ch if (ch.isalnum() or ch in "_.- ") else "_" for ch in s)
 
+    schema_names = schema_model_names(index)
+
     for app in index.apps:
         for model in app.models:
             for f in _er_columns(model):
                 if not f.is_relation or not f.related_model:
                     continue
-                if f.related_model == "self":
+                if is_schema_model(model):
+                    # A schema's keys name a model of the same schema, literally.
+                    if f.related_model not in schema_names.get(app.name, ()):
+                        continue
+                    target = entity(app.name, f.related_model)
+                elif f.related_model == "self":
                     target = entity(app.name, model.name)
                 else:
                     tail = resolve_related_tail(f.related_model, user_model_name)
-                    if tail is None or tail not in apps_by_name:
+                    target_apps = targets.get((is_schema_model(model), tail or ""))
+                    if tail is None or not target_apps:
                         continue
                     target = entity(
-                        related_model_app(
-                            f.related_model, tail, app.name, apps_by_name[tail]
-                        ),
+                        related_model_app(f.related_model, tail, app.name, target_apps),
                         tail,
                     )
                 if f.relation_kind == "ManyToManyField":
@@ -778,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     p.set_defaults(func=_cmd_hello)
 
-    scan = sub.add_parser("scan", help="Scan a workspace for Django and SQLAlchemy models")
+    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle, Rails, EF Core, TypeORM and Sequelize models")
     _add_scan_flags(scan)
     scan.add_argument(
         "--format", "-f", choices=("json", "markdown", "table"), default="json"
@@ -891,8 +922,10 @@ def build_parser() -> argparse.ArgumentParser:
     mrisk = sub.add_parser(
         "migration-risk",
         help=(
-            "Flag risky migration operations in Django migrations and Alembic "
-            "revisions (NOT NULL without default, missing CONCURRENTLY, etc.)"
+            "Flag risky migration operations in Django migrations, Alembic "
+            "revisions and SQL migrations (Prisma, Drizzle, Supabase, Flyway, "
+            "golang-migrate, goose, dbmate): NOT NULL without default, missing "
+            "CONCURRENTLY, etc."
         ),
     )
     _add_scan_flags(mrisk)

@@ -21,8 +21,11 @@ Django field type.
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from orm_lens.parser import parse_models_file
+from orm_lens.models import cascade_preview
+from orm_lens.parser import DEFAULT_EXCLUDES, parse_models_file, scan_workspace
 
 
 class AliasedModelsModuleTest(unittest.TestCase):
@@ -153,6 +156,30 @@ class ThirdPartyFieldClassesTest(unittest.TestCase):
             ],
         )
 
+    def test_color_multiselect_and_autoslug_fields_are_fields(self) -> None:
+        # Issue #459.
+        src = (
+            "from autoslug import AutoSlugField\n"
+            "from colorfield.fields import ColorField\n"
+            "from django.db import models\n"
+            "from multiselectfield import MultiSelectField\n\n"
+            "class Category(models.Model):\n"
+            "    name = models.TextField()\n"
+            "    slug = AutoSlugField(populate_from='name')\n"
+            "    color = ColorField(default='#ffffff')\n"
+            "    days = MultiSelectField(choices=[('mon', 'Mon'), ('tue', 'Tue')], max_length=20)\n"
+        )
+        fields = parse_models_file("shop/models.py", src)[0].fields
+        self.assertEqual(
+            [(f.name, f.type, f.is_relation) for f in fields],
+            [
+                ("name", "TextField", False),
+                ("slug", "AutoSlugField", False),
+                ("color", "ColorField", False),
+                ("days", "MultiSelectField", False),
+            ],
+        )
+
     def test_sorted_many_to_many_is_a_many_to_many_relation(self) -> None:
         src = (
             "from django.db import models\n"
@@ -170,6 +197,73 @@ class ThirdPartyFieldClassesTest(unittest.TestCase):
         self.assertEqual(templates.related_model, "Template")
         self.assertEqual(templates.related_name, "configs")
         self.assertIsNone(templates.on_delete)
+
+    def test_auto_one_to_one_is_a_one_to_one_relation(self) -> None:
+        src = (
+            "from annoying.fields import AutoOneToOneField\n"
+            "from django.db import models\n\n"
+            "class Customer(models.Model):\n"
+            "    name = models.TextField()\n\n"
+            "class Settings(models.Model):\n"
+            "    customer = AutoOneToOneField(\n"
+            "        Customer, on_delete=models.CASCADE, primary_key=True, related_name='settings'\n"
+            "    )\n"
+        )
+        settings = parse_models_file("shop/models.py", src)[1]
+        self.assertEqual([f.name for f in settings.fields], ["customer"])
+        customer = settings.fields[0]
+        self.assertTrue(customer.is_relation)
+        self.assertEqual(customer.relation_kind, "OneToOneField")
+        self.assertEqual(customer.related_model, "Customer")
+        self.assertEqual(customer.related_name, "settings")
+        self.assertEqual(customer.on_delete, "CASCADE")
+
+    def test_auto_one_to_one_is_listed_by_cascade(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "shop"
+            app.mkdir()
+            (app / "models.py").write_text(
+                "from annoying.fields import AutoOneToOneField\n"
+                "from django.db import models\n\n"
+                "class Customer(models.Model):\n"
+                "    name = models.TextField()\n\n"
+                "class Settings(models.Model):\n"
+                "    customer = AutoOneToOneField(\n"
+                "        Customer, on_delete=models.CASCADE, primary_key=True\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            out = cascade_preview(scan_workspace(tmp, DEFAULT_EXCLUDES), "shop.Customer")
+        self.assertEqual(
+            [(e["model"], e["via_field"]) for e in out["cascade_kills"]],
+            [("shop.Settings", "customer")],
+        )
+
+
+class GeoDjangoFieldClassesTest(unittest.TestCase):
+    def test_directly_imported_fields_are_detected(self) -> None:
+        field_types = (
+            "GeometryField", "PointField", "LineStringField", "PolygonField",
+            "MultiPointField", "MultiLineStringField", "MultiPolygonField",
+            "GeometryCollectionField", "RasterField",
+        )
+        assignments = "".join(
+            f"    spatial_{i} = {field_type}(null=True)\n"
+            for i, field_type in enumerate(field_types)
+        )
+        src = (
+            "from django.db import models\n"
+            f"from django.contrib.gis.db.models import {', '.join(field_types)}\n\n"
+            "class Place(models.Model):\n"
+            "    name = models.TextField()\n"
+            f"{assignments}"
+        )
+        fields = parse_models_file("shop/models.py", src)[0].fields
+        self.assertEqual(
+            [(field.name, field.type) for field in fields],
+            [("name", "TextField")]
+            + [(f"spatial_{i}", field_type) for i, field_type in enumerate(field_types)],
+        )
 
 
 if __name__ == "__main__":
