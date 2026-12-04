@@ -41,6 +41,7 @@ The key column takes the type of the column it points at, as GORM gives it (`Com
 - Settings that come from configuration at run time (`SingularTable: cfg.Singular`) are not read; a project that sets them that way has other names in the database.
 - A struct with a `gorm` tag and a primary key that is never migrated (a request form that carries GORM tags) is taken for a table.
 - The columns of a struct embedded from another module (go-admin's `models.ControlBy`) can't be read, so its fields are missing; the struct is listed among the model's bases.
+- When both sides of a `many2many` name the same single join column (`joinForeignKey:TenantID;joinReferences:TenantID` on two tables keyed by `TenantID` alone), the join table has that one column and shows the owner's key only, since a column holds one relation here.
 - A program is read from `require` and imports, not from what is linked: a module that requires two applications without building them together (a tools module) makes their settings count for both.
 - A struct passed to `AutoMigrate` through a variable (`db.AutoMigrate(&u)`) is not seen as migrated; it is listed only when it has another sign of a table, or a relation points at it.
 - A `TableName()` that computes the name is not followed, and neither are `db.Table(...)`, scopes or a project's own `Namer`.

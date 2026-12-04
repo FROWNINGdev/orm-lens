@@ -598,6 +598,7 @@ ROUND3 = {
 type Gauge struct {
 \tID    uint   `gorm:"primaryKey"`
 \tLabel string `gorm:"size:00000000000000000000100"`
+\tNote  string `gorm:"size:""" + "0" * 50000 + """x"`
 }
 
 type Mail struct {
@@ -626,8 +627,9 @@ type Grant struct {
 
 def test_tag_values_and_names_as_go_reads_them(tmp_path: Path) -> None:
     models = _models(_write(tmp_path, ROUND3))
-    # ``Atoi`` reads past leading zeros.
+    # ``Atoi`` reads past leading zeros, and a long run of them is no slower to reject.
     assert _row(models["Gauge"], "label")[0] == "string(100)"
+    assert _row(models["Gauge"], "note")[0] == "string"
     # ``StructTag.Get`` unquotes the value of a backquoted tag too.
     assert [f.name for f in models["Mail"].fields] == ["id", "email"]
     # ``inflection.Singular("Branches")`` is ``Branch``.

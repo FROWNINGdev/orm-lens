@@ -276,11 +276,14 @@ def _settings(text: str) -> dict[str, str]:
 def _int(value: str) -> int | None:
     """``strconv.Atoi`` on 64 bits: ``None`` for what it rejects, superscript
     digits and numbers out of range included."""
-    m = re.fullmatch(r"([+-]?)0*([0-9]+)", value)
-    # Leading zeros don't count: ``Atoi`` reads ``000100`` as 100.
-    if not m or len(m.group(2)) > 19:
+    if not re.fullmatch(r"[+-]?[0-9]+", value):
         return None
-    number = int(m.group(1) + m.group(2))
+    sign = value[0] if value[0] in "+-" else ""
+    # Leading zeros don't count: ``Atoi`` reads ``000100`` as 100.
+    digits = value[len(sign):].lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    number = int(sign + digits)
     return number if -(2**63) <= number < 2**63 else None
 
 
