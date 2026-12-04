@@ -773,6 +773,9 @@ def _looks_like_model(
     ``class TimeStampMixin(models.Model)`` is still seeded through its
     ``models.Model`` base.
     """
+    # An excluded name only beats the Mixin / Abstract* guesses; it must not
+    # beat a real model base such as ``models.Model``.
+    excluded = any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes)
     for b in base_classes:
         tail = b.split(".")[-1]
         if NON_MODEL_TAIL.match(tail):
@@ -794,11 +797,13 @@ def _looks_like_model(
             # subclasses into models (#249 follow-up).
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            if not excluded:
+                return True
         if re.search(r"Mixin$", tail):
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            if not excluded:
+                return True
     return False
 
 
@@ -2561,10 +2566,15 @@ def _iter_python_files(root: Path, excludes: Sequence[str]) -> Iterable[Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
+            # Big apps split models/ into sub-packages: PostHog keeps Team in
+            # models/team/team.py, Plane in db/models/integration/. Any .py
+            # below a models/ folder is a model source, not just its children.
+            # Include the root's own name: a workspace opened at the models/
+            # folder keeps its direct files as model sources.
+            parts = (root.name,) + Path(dirpath).relative_to(root).parts
+            under_models = "models" in parts
             if name in MODEL_SOURCE_FILES or (
-                os.path.basename(dirpath) == "models"
-                and name.endswith(".py")
-                and name != "__init__.py"
+                under_models and name.endswith(".py") and name != "__init__.py"
             ):
                 full = Path(dirpath) / name
                 rel_posix = full.relative_to(root).as_posix()

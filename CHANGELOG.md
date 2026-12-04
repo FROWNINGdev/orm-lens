@@ -139,6 +139,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does. The Wagtail golden snapshot gains the one `ParentalKey` it was missing.
   Fixes #458 (#471).
 
+- Parser (`cli/orm_lens/_paths.py`, `src/parser.ts`): stop the search for an
+  enclosing `models/` package at the first directory that is not a package.
+  Apps under an unrelated folder named `models` keep their own labels instead
+  of merging into one (#399).
+
 ## [0.22.8] - 2026-12-01
 
 > More third-party and GeoDjango fields are recognised.
