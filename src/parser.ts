@@ -945,8 +945,9 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         results.push(full);
         continue;
       }
-      // models/<something>.py — the split-package layout.
-      if (path.basename(dir) === 'models' && entry.name.endsWith('.py')) {
+      // models/<something>.py or models/<subpackage>/<something>.py —
+      // the split-package layout. Any file below a `models` folder counts.
+      if (rel.split('/').includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }

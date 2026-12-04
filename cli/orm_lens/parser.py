@@ -2561,7 +2561,7 @@ def _iter_python_files(root: Path, excludes: Sequence[str]) -> Iterable[Path]:
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
             if name in MODEL_SOURCE_FILES or (
-                os.path.basename(dirpath) == "models"
+                "models" in Path(dirpath).relative_to(root).parts
                 and name.endswith(".py")
                 and name != "__init__.py"
             ):
