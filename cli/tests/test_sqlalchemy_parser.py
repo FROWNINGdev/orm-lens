@@ -596,8 +596,10 @@ def test_composite_constraint_resolves_explicit_column_keys() -> None:
 def test_composite_constraint_preserves_dbml_column_types_and_primary_keys() -> None:
     models = list(_models(("app/models.py", COMPOSITE_FK)).values())
     dbml = build_dbml(WorkspaceIndex(apps=[ParsedApp(name="app", path="app", models=models)]))
-    assert "  order_id Integer [pk]" in dbml
-    assert dbml.count("  tenant_id Integer [pk]") == 2
+    # A composite key is one ``[pk]`` index, not a marker on each column.
+    assert "  order_id Integer\n  tenant_id Integer\n  indexes {\n    (order_id, tenant_id) [pk]\n  }" in dbml
+    assert "    (id, tenant_id) [pk]" in dbml
+    assert "Integer [pk]" not in dbml
     assert "  order_id ForeignKey" not in dbml
 
 

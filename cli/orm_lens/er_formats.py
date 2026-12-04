@@ -129,7 +129,7 @@ def _pk_field(model: ParsedModel) -> ParsedField | None:
 
 
 def _is_unique(model: ParsedModel, f: ParsedField) -> bool:
-    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize"):
+    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm"):
         return is_unique_column(f)
     return bool(re.search(r"(?<!@)@unique\b", f.args))
 
@@ -249,6 +249,14 @@ _DBML_ON_DELETE = {
 }
 
 
+def _dbml_type(column_type: str) -> str:
+    """A column type as DBML reads it: in double quotes when it has a space
+    outside brackets (``double precision``); ``varchar(255)`` stays as is."""
+    if re.search(r"\s", re.sub(r"\([^()]*\)", "", column_type)):
+        return '"' + column_type.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return column_type
+
+
 def build_dbml(index: WorkspaceIndex) -> str:
     """DBML document — paste into https://dbdiagram.io/d."""
     lines: list[str] = [
@@ -263,14 +271,21 @@ def build_dbml(index: WorkspaceIndex) -> str:
             if pk is None:
                 lines.append(f"  id {_implicit_pk_type(model)} [pk]")
             pk_columns = _primary_key_columns(model)
+            # A composite key is one index (https://dbml.dbdiagram.io/docs/#index-definition),
+            # not a [pk] on each column, which reads as several keys.
+            composite = len(pk_columns) > 1
             for f in _columns(model):
                 if not _is_column(model, f):
                     continue
-                marker = " [pk]" if f in pk_columns else ""
-                lines.append(f"  {f.name} {f.type}{marker}")
+                marker = " [pk]" if f in pk_columns and not composite else ""
+                lines.append(f"  {f.name} {_dbml_type(f.type)}{marker}")
             for f in _columns(model):
                 if not _is_column(model, f):
                     lines.append(f"  {f.name} {f.relation_kind or 'ForeignKey'}")
+            if composite:
+                lines.append("  indexes {")
+                lines.append(f"    ({', '.join(f.name for f in pk_columns)}) [pk]")
+                lines.append("  }")
             src = _short_source(app.path, app.name, model).replace("'", "\\'")
             # ParsedModel.line_number is zero-based; DBML notes are shown to
             # users, so keep them consistent with the other human-facing
