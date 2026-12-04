@@ -178,7 +178,59 @@ class AuthUserResolutionTest(unittest.TestCase):
     def test_rel_no_match_wrong_target(self):
         user = _StubModel("User", ["AbstractUser"])
         self.assertFalse(_rel_matches_target("blog.Post", "User", user))
+class RemovedFieldCastNoneTest(unittest.TestCase):
+    def test_cast_any_none_removes_inherited_field(self):
+        src = """
+from typing import Any, cast
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class User(AbstractUser):
+    username = cast(Any, None)
+    email = models.EmailField(unique=True)
+    USERNAME_FIELD = "email"
+"""
+        models = parse_models_file("accounts/models.py", src)
+        user = next(m for m in models if m.name == "User")
+        field_names = [f.name for f in user.fields]
+        self.assertNotIn("username", field_names)
+        self.assertIn("email", field_names)
+
+    def test_string_type_and_typing_prefix_cast_none(self):
+        src = """
+import typing
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class User(AbstractUser):
+    username = typing.cast(typing.Any, None)
+    first_name = typing.cast("Any", None)
+    email = models.EmailField(unique=True)
+"""
+        models = parse_models_file("accounts/models.py", src)
+        user = next(m for m in models if m.name == "User")
+        field_names = [f.name for f in user.fields]
+        self.assertNotIn("username", field_names)
+        self.assertNotIn("first_name", field_names)
+        self.assertIn("email", field_names)
+
+    def test_cast_with_non_none_value_does_not_remove_field(self):
+        src = """
+from typing import Any, cast
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class User(AbstractUser):
+    username = cast(Any, "default_user")
+    email = models.EmailField(unique=True)
+"""
+        models = parse_models_file("accounts/models.py", src)
+        user = next(m for m in models if m.name == "User")
+        field_names = [f.name for f in user.fields]
+        self.assertIn("username", field_names)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
