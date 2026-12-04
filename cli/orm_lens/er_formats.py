@@ -249,6 +249,14 @@ _DBML_ON_DELETE = {
 }
 
 
+def _dbml_type(column_type: str) -> str:
+    """A column type as DBML reads it: in double quotes when it has a space
+    outside brackets (``double precision``); ``varchar(255)`` stays as is."""
+    if re.search(r"\s", re.sub(r"\([^()]*\)", "", column_type)):
+        return '"' + column_type.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return column_type
+
+
 def build_dbml(index: WorkspaceIndex) -> str:
     """DBML document — paste into https://dbdiagram.io/d."""
     lines: list[str] = [
@@ -267,7 +275,7 @@ def build_dbml(index: WorkspaceIndex) -> str:
                 if not _is_column(model, f):
                     continue
                 marker = " [pk]" if f in pk_columns else ""
-                lines.append(f"  {f.name} {f.type}{marker}")
+                lines.append(f"  {f.name} {_dbml_type(f.type)}{marker}")
             for f in _columns(model):
                 if not _is_column(model, f):
                     lines.append(f"  {f.name} {f.relation_kind or 'ForeignKey'}")

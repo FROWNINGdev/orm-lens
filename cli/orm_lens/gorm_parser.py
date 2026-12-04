@@ -34,7 +34,7 @@ _MAX_BYTES = 2 * 1024 * 1024
 _SKIP_DIRS = {"vendor", "testdata", "node_modules", "third_party"}
 _IDENT = r"[A-Za-z_]\w*"
 _GORM = "gorm.io/gorm"
-_REQUIRES_GORM_RE = re.compile(r"(?m)^\s*(?:require\s+)?gorm\.io/gorm\s+v")
+_REQUIRE_RE = re.compile(r"(?m)^[ \t]*require\b[ \t]*(\([^)]*\)|[^\n]*)")
 _MODULE_RE = re.compile(r"(?m)^\s*module\s+(\S+)")
 _ON_DELETE = {
     "CASCADE": "CASCADE",
@@ -209,6 +209,43 @@ def _split(code: str, start: int, end: int, separators: str) -> list[tuple[int, 
     return [(a, b) for a, b in spans if code[a:b].strip()]
 
 
+_ESCAPE_RE = re.compile(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{3}|.)", re.S)
+_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _unquote(body: str) -> str:
+    """The value of an interpreted Go string literal with contents ``body``."""
+
+    def one(m: re.Match[str]) -> str:
+        s = m.group(1)
+        try:
+            if len(s) > 1 and s[0] in "xuU":
+                return chr(int(s[1:], 16))
+            if len(s) == 3:
+                return chr(int(s, 8))
+        except ValueError:
+            return s
+        return _ESCAPES.get(s, s)
+
+    return _ESCAPE_RE.sub(one, body)
+
+
+def _settings(text: str) -> dict[str, str]:
+    """``ParseTagSetting(text, ",")``, as the options of an index are read."""
+    out: dict[str, str] = {}
+    for part in text.split(","):
+        key, sep, value = part.partition(":")
+        key = key.strip().upper()
+        if key:
+            out[key] = value if sep else key
+    return out
+
+
+def _int(value: str) -> int | None:
+    """``strconv.Atoi``: ``None`` for what it rejects, superscript digits included."""
+    return int(value) if re.fullmatch(r"[+-]?[0-9]+", value) else None
+
+
 def _tag_settings(tag: str) -> dict[str, str]:
     """GORM's ``ParseTagSetting`` of the ``gorm:"..."`` part of a struct tag:
     keys upper-cased and trimmed, the value after the first ``:``."""
@@ -267,6 +304,8 @@ class _File:
     ``GormDataType`` and ``Value``."""
     migrated: list[str]
     """Types passed to ``AutoMigrate``: ``model.User``, ``User``."""
+    module: Path | None = None
+    """The directory of the Go module the file is in."""
 
 
 _IMPORT_SPEC_RE = re.compile(r'^\s*(?:(' + _IDENT + r'|\.|_)\s+)?"([^"]+)"', re.M)
@@ -274,7 +313,8 @@ _TYPE_KEYWORD_RE = re.compile(r"\btype\b")
 _METHOD_RE = re.compile(
     rf"\bfunc\s*\(\s*(?:{_IDENT}\s+)?\*?\s*({_IDENT})(?:\[[^\]]*\])?\s*\)\s*(TableName|GormDataType|Value)\s*\("
 )
-_RETURN_RE = re.compile(r'^\s*return\s+("(?:\\.|[^"\\])*"|`[^`]*`)\s*$', re.M)
+# Matched on masked code, so a comment after the literal is blank there.
+_RETURN_RE = re.compile(r'^\s*return\s+("[^"\n]*"|`[^`]*`)\s*$', re.M)
 _MIGRATE_RE = re.compile(r"\b(?:AutoMigrate|CreateTable)\s*\(")
 _MIGRATED_ARG_RE = re.compile(
     rf"^\s*(?:&\s*({_IDENT}(?:\.{_IDENT})?)\s*\{{|new\s*\(\s*({_IDENT}(?:\.{_IDENT})?)\s*\)|({_IDENT}(?:\.{_IDENT})?)\s*\{{)"
@@ -317,6 +357,9 @@ def _struct_fields(text: str, code: str, start: int, end: int) -> list[_Field]:
             opening = entry.rfind(entry[-1], 0, len(entry) - 1)
             if opening > 0:
                 tag = text[a + opening + 1:b - 1]
+                if entry[-1] == '"':
+                    # ``Email string "gorm:\"column:email_address\""``
+                    tag = _unquote(tag)
                 entry = entry[:opening].rstrip()
         line = text.count("\n", 0, a + len(entry) - len(entry.lstrip()))
         head = entry.strip()
@@ -372,10 +415,15 @@ def _parse_file(path: Path, text: str) -> _File:
         if brace < 0:
             continue
         close = _close(code, brace)
-        returns = _RETURN_RE.findall(text[brace + 1:close])
+        returns = list(_RETURN_RE.finditer(code[brace + 1:close]))
         # Only a method that returns one literal, whatever happens, is read.
-        plain = len(returns) == 1 and not re.search(r"\b(?:if|switch)\b", code[brace:close])
-        methods[(m.group(1), m.group(2))] = returns[0][1:-1] if plain else None
+        literal: str | None = None
+        if len(returns) == 1 and not re.search(r"\b(?:if|switch)\b", code[brace:close]):
+            start, end = brace + 1 + returns[0].start(1), brace + 1 + returns[0].end(1)
+            literal = text[start + 1:end - 1]
+            if text[start] == '"':
+                literal = _unquote(literal)
+        methods[(m.group(1), m.group(2))] = literal
 
     migrated: list[str] = []
     for m in _MIGRATE_RE.finditer(code):
@@ -436,6 +484,9 @@ class _Kind:
     gorm_model: bool = False
     shown: str | None = None
     """A column type GORM learns from the type's own methods, shown by its Go name."""
+    keeps: bool = False
+    """GORM sets this type after a ``serializer:`` has made it ``string``:
+    ``time.Time`` (by the Go kind) or a ``GormDataType()``."""
 
 
 class _Project:
@@ -483,14 +534,14 @@ class _Project:
         directory, import_path, name = self.lookup(f, base)
         if directory is None:
             if (import_path, name) in _EXTERNAL:
-                return _Kind(*_EXTERNAL[(import_path, name)])
+                return _Kind(*_EXTERNAL[(import_path, name)], keeps=(import_path, name) == ("time", "Time"))
             if (import_path, name) == (_GORM, "Model"):
                 return _Kind(gorm_model=True)
             # A type of another module: a column GORM stores through its methods.
             return _Kind(shown=t)
         literal = self.methods.get((directory, name, "GormDataType"))
         if literal:
-            return _Kind(literal)
+            return _Kind(literal, keeps=True)
         valuer = (directory, name, "Value") in self.methods
         if (directory, name) in self.structs:
             return _Kind(shown=name) if valuer else _Kind(struct=self.structs[(directory, name)])
@@ -522,6 +573,9 @@ class _Column:
     default: str | None = None
     inherited_from: str | None = None
     declaration_file: str | None = None
+    depth: int = 0
+    """How many embedded structs down the field is: GORM keeps the shallowest
+    of the fields that share a column name (``schema.go``)."""
 
 
 @dataclass
@@ -550,14 +604,15 @@ def _shown_type(data_type: str, size: int, tags: dict[str, str]) -> str:
         return explicit
     if explicit:
         data_type = explicit.lower()
-    given = tags.get("SIZE", "")
-    size = int(given) if given.isdigit() else size
+    given = _int(tags.get("SIZE", ""))
+    if given is not None and given >= 0:
+        size = given
     if data_type in ("int", "uint"):
         return f"{data_type}{size or 64}"
     if data_type == "float":
-        precision, scale = tags.get("PRECISION", ""), tags.get("SCALE", "")
-        if precision.isdigit():
-            return f"decimal({precision}, {scale})" if scale.isdigit() and int(scale) else f"decimal({precision})"
+        precision, scale = _int(tags.get("PRECISION", "")), _int(tags.get("SCALE", ""))
+        if precision is not None and precision >= 0:
+            return f"decimal({precision}, {scale})" if scale is not None and scale > 0 else f"decimal({precision})"
         return f"float{size or 64}"
     if data_type in ("string", "bytes") and size:
         return f"{data_type}({size})"
@@ -588,11 +643,12 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
             continue
         kind = project.kind(f, fld.type)
         if fld.embedded or "EMBEDDED" in tags:
+            inner_prefix = prefix + tags.get("EMBEDDEDPREFIX", "")
             if kind.gorm_model:
                 bases.append("gorm.Model")
                 for name, data_type, size, model_tags in _MODEL_FIELDS:
-                    columns.append(_Column(name, prefix + to_db_name(name), _shown_type(data_type, size, {}),
-                                           fld.line, dict(model_tags), inherited_from="gorm.Model"))
+                    columns.append(_Column(name, inner_prefix + to_db_name(name), _shown_type(data_type, size, {}),
+                                           fld.line, dict(model_tags), inherited_from="gorm.Model", depth=1))
                 continue
             if kind.shown and "." in kind.shown and "TYPE" not in tags and "SERIALIZER" not in tags:
                 # A struct of another module: its columns can't be read.
@@ -600,11 +656,11 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 continue
             if kind.struct is not None and not kind.slice and id(kind.struct) not in seen:
                 inner, inner_relations, inner_bases = _columns(
-                    project, kind.struct, prefix + tags.get("EMBEDDEDPREFIX", ""), seen | {id(struct)},
-                    kind.struct.name,
+                    project, kind.struct, inner_prefix, seen | {id(struct)}, kind.struct.name,
                 )
                 for column in inner:
                     column.declaration_file = column.declaration_file or str(kind.struct.path)
+                    column.depth += 1
                 columns.extend(inner)
                 relations.extend(inner_relations)
                 bases.extend([kind.struct.name, *inner_bases])
@@ -614,7 +670,7 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
             if kind.struct is not None and not kind.data_type:
                 relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line, migrated=False))
             continue
-        if "SERIALIZER" in tags and kind.data_type not in ("int", "uint", "float", "bool"):
+        if "SERIALIZER" in tags and kind.data_type not in ("int", "uint", "float", "bool") and not kind.keeps:
             kind = _Kind("string")
         if "TYPE" in tags and not kind.data_type:
             kind = _Kind(tags["TYPE"].lower() if tags["TYPE"].lower() in _ABSTRACT else tags["TYPE"])
@@ -634,36 +690,43 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
 
 
 def _settle_columns(columns: list[_Column]) -> list[_Column]:
-    """One column per name, at the first field's place; the primary key is
+    """One column per name, at the first field's place, from the field the
+    fewest embedded structs down (the first of those); the primary key is
     the tagged fields, else ``id`` / ``ID`` (``schema.go``)."""
     out: list[_Column] = []
-    names: set[str] = set()
+    at: dict[str, int] = {}
     for column in columns:
-        if column.name not in names:
-            names.add(column.name)
+        i = at.get(column.name)
+        if i is None:
+            at[column.name] = len(out)
             out.append(column)
+        elif column.depth < out[i].depth:
+            out[i] = column
     tagged = [c for c in out if _truth(c.tags.get("PRIMARYKEY")) or _truth(c.tags.get("PRIMARY_KEY"))]
     if not tagged:
         pk = next((c for c in out if c.name == "id"), None) or next((c for c in out if c.go_name in ("ID", "Id")), None)
         tagged = [pk] if pk is not None else []
     for c in out:
         c.primary = any(c is t for t in tagged)
-    # A unique index on one field alone makes it unique; one shared by name is composite.
-    counts: dict[str, int] = {}
+    # ``ParseIndexes``: ``index`` and ``uniqueIndex`` tags with one name are
+    # one index, of the first class given; a unique index of one field makes it unique.
+    members: dict[str, list[_Column]] = {}
+    classes: dict[str, str] = {}
     for c in out:
-        for key in ("UNIQUEINDEX", "INDEX"):
-            if key in c.tags:
-                name = c.tags[key].split(",")[0]
-                counts[f"{key}:{name}"] = counts.get(f"{key}:{name}", 0) + 1
-    for c in out:
-        index = c.tags.get("UNIQUEINDEX")
-        if index is not None and (index == "UNIQUEINDEX" or counts[f"UNIQUEINDEX:{index.split(',')[0]}"] == 1):
-            c.unique = True
-        index = c.tags.get("INDEX")
-        if index is not None and re.search(r",\s*unique\b", index, re.I):
-            name = index.split(",")[0]
-            if not name or name == "INDEX" or counts[f"INDEX:{name}"] == 1:
-                c.unique = True
+        for key, value in c.tags.items():
+            if key not in ("INDEX", "UNIQUEINDEX"):
+                continue
+            name, _, options = ("" if value == key else value).partition(",")
+            settings = _settings(options)
+            # No name: GORM's ``idx_<table>_<field or composite>``, which no named one is here.
+            name = name or "\0" + to_db_name(settings.get("COMPOSITE") or c.go_name)
+            members.setdefault(name, []).append(c)
+            index_class = "UNIQUE" if key == "UNIQUEINDEX" or settings.get("UNIQUE") else settings.get("CLASS", "")
+            if not classes.get(name):
+                classes[name] = index_class.upper()
+    for name, columns_of in members.items():
+        if classes[name] == "UNIQUE" and len(columns_of) == 1:
+            columns_of[0].unique = True
     return out
 
 
@@ -681,16 +744,19 @@ def _config(texts: list[str]) -> _Config:
     read means the keys are made without constraints."""
     config = _Config()
     for text in texts:
-        code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+        # Comments and the contents of strings are blank in ``code``.
+        code = _mask(text)
         if re.search(r"\bDisableForeignKeyConstraintWhenMigrating\s*:\s*true\b", code):
             config.no_constraints = True
         if re.search(r"\bIgnoreRelationshipsWhenMigrating\s*:\s*true\b", code):
             config.no_relationships = True
         if re.search(r"\bSingularTable\s*:\s*true\b", code):
             config.singular = True
-        prefix = re.search(r'\bTablePrefix\s*:\s*"([^"]*)"', code)
+        prefix = re.search(r'\bTablePrefix\s*:\s*(["`])', code)
         if prefix:
-            config.prefix = prefix.group(1)
+            start = prefix.end()
+            value = text[start:code.find(prefix.group(1), start)]
+            config.prefix = _unquote(value) if prefix.group(1) == '"' else value
     return config
 
 
@@ -708,6 +774,18 @@ def _lookup(model: _Model, name: str) -> _Column | None:
     return next((c for c in model.columns if c.go_name == name), None) or next(
         (c for c in model.columns if c.name == name), None
     )
+
+
+def _prioritized(model: _Model) -> _Column | None:
+    """``PrioritizedPrimaryField``: ``id`` / ``ID`` when it is a primary key,
+    else the only primary key, else the auto-increment one of several."""
+    primaries = [c for c in model.columns if c.primary]
+    named = _lookup(model, "id") or _lookup(model, "ID")
+    if named is not None and named.primary:
+        return named
+    if len(primaries) == 1:
+        return primaries[0]
+    return next((c for c in primaries if _truth(c.tags.get("AUTOINCREMENT"))), None)
 
 
 def _on_delete(tags: dict[str, str]) -> str | bool | None:
@@ -753,6 +831,33 @@ def _guess(models: dict[int, _Model], model: _Model, rel: _Relation) -> _Key | N
         # has: the key is in the target and points at this model; belongs: the other way round.
         holder, primary_side = (target, model) if level == "has" else (model, target)
         stem = model.struct.name if level == "has" else rel.name
+        on_delete = _on_delete(rel.tags) if rel.migrated else False
+        one, has = level == "has" and not rel.slice, level == "has"
+        if foreign:
+            # ``foreignKey:`` names the keys; without ``references:`` one key
+            # points at the prioritized primary key, several at all of them.
+            named = [_lookup(holder, n) for n in foreign]
+            keys = [k for k in named if k is not None]
+            if len(keys) != len(named):
+                continue
+            all_primary = [c for c in primary_side.columns if c.primary]
+            prioritized = _prioritized(primary_side)
+            if references:
+                looked = [_lookup(primary_side, r) for r in references]
+                targets = [p for p in looked if p is not None]
+                if len(targets) != len(looked) or len(targets) < len(keys):
+                    continue
+                targets = targets[:len(keys)]
+            elif len(keys) == 1 and prioritized is not None:
+                targets = [prioritized]
+            elif len(all_primary) == len(keys):
+                targets = all_primary
+            elif not all_primary and len(keys) == 1 and any("." in b for b in primary_side.bases):
+                # A primary key from a struct of another module is not seen.
+                targets = []
+            else:
+                continue
+            return _Key(holder, keys, primary_side, targets, on_delete, one=one, has=has, named=True)
         found = [_lookup(primary_side, r) for r in references]
         primaries = [p for p in found if p is not None] if references else [c for c in primary_side.columns if c.primary]
         if references and len(primaries) != len(references):
@@ -762,30 +867,34 @@ def _guess(models: dict[int, _Model], model: _Model, rel: _Relation) -> _Key | N
         unseen = not primaries and any("." in b for b in primary_side.bases)
         if not primaries and not unseen:
             continue
-        keys: list[_Column] = []
-        for i, go_name in enumerate([p.go_name for p in primaries] or ["ID"]):
-            if foreign:
-                candidates = [foreign[i]] if i < len(foreign) else []
-            else:
-                candidates = [stem + go_name]
-                if len(primaries) <= 1:
-                    candidates += [stem + "ID", stem + "Id", to_db_name(stem + "ID")]
+        keys = []
+        for go_name in [p.go_name for p in primaries] or ["ID"]:
+            candidates = [stem + go_name]
+            if len(primaries) <= 1:
+                candidates += [stem + "ID", stem + "Id", to_db_name(stem + "ID")]
             hit = next((c for c in map(lambda n: _lookup(holder, n), candidates) if c is not None), None)
             if hit is None:
                 break
             keys.append(hit)
         if len(keys) == max(len(primaries), 1):
-            return _Key(holder, keys, primary_side, primaries, _on_delete(rel.tags) if rel.migrated else False,
-                        one=level == "has" and not rel.slice, has=level == "has", named=bool(foreign))
+            return _Key(holder, keys, primary_side, primaries, on_delete, one=one, has=has)
     return None
 
 
-def build_models(project: _Project, structs: list[_Struct], config: _Config, app_name: str) -> list[ParsedModel]:
+def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, _Config],
+                 app_name: str) -> list[ParsedModel]:
+    """The models of ``structs``, each named and keyed with the settings
+    ``configs`` gives its Go module."""
+
+    def config_of(struct: _Struct) -> _Config:
+        module = project.file_of[id(struct)].module
+        return configs.get(module, _Config()) if module is not None else _Config()
+
     models: dict[int, _Model] = {}
     for struct in structs:
         columns, relations, bases = _columns(project, struct)
         models[id(struct)] = _Model(struct, _settle_columns(columns), relations, bases,
-                                    _table(project, struct, config))
+                                    _table(project, struct, config_of(struct)))
 
     names = _model_names(project, structs)
     keys: dict[tuple[int, tuple[str, ...], int], _Key] = {}
@@ -804,7 +913,9 @@ def build_models(project: _Project, structs: list[_Struct], config: _Config, app
                 # GORM makes no constraint for a polymorphic relation.
                 continue
             if "MANY2MANY" in rel.tags:
-                joins.append((model, rel))
+                if rel.migrated:
+                    # ``-:migration`` keeps the relation but GORM creates no join table for it.
+                    joins.append((model, rel))
                 continue
             key = _guess(models, model, rel)
             if key is None:
@@ -852,20 +963,22 @@ def build_models(project: _Project, structs: list[_Struct], config: _Config, app
         unique = single is not None and (single.unique or (
             single.primary and sum(c.primary for c in key.holder.columns) == 1))
         row.relation_kind = "OneToOneField" if key.one or unique else "ForeignKey"
-        row.on_delete = _policy(key.on_delete, config)
+        row.on_delete = _policy(key.on_delete, config_of(key.holder.struct))
         row.key_columns = tuple(c.name for c in key.columns)
         row.references = tuple(c.name for c in key.references)
 
-    if not config.no_relationships:
-        taken = {m.name for m in out}
-        # A join table a model declares itself is that model (``CREATE TABLE``
-        # only runs for a table that isn't there).
-        tables: dict[str, ParsedModel] = {m.table_name or "": m for m in out}
-        for model, rel in joins:
-            table = _join_table_name(rel.tags["MANY2MANY"], config)
-            if table not in tables:
-                tables[table] = _join_table(table, model, models[id(rel.target)], rel, names, config, app_name, taken)
-                out.append(tables[table])
+    taken = {m.name for m in out}
+    # A join table a model declares itself is that model (``CREATE TABLE``
+    # only runs for a table that isn't there).
+    tables: dict[str, ParsedModel] = {m.table_name or "": m for m in out}
+    for model, rel in joins:
+        config = config_of(model.struct)
+        if config.no_relationships:
+            continue
+        table = _join_table_name(rel.tags["MANY2MANY"], config)
+        if table not in tables:
+            tables[table] = _join_table(table, model, models[id(rel.target)], rel, names, config, app_name, taken)
+            out.append(tables[table])
     return out
 
 
@@ -903,8 +1016,12 @@ def _join_table_name(value: str, config: _Config) -> str:
 def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names: dict[int, str],
                 config: _Config, app_name: str, taken: set[str]) -> ParsedModel:
     """The table of a ``many2many``: a key to each side, together its primary key."""
+    name, number = table if table not in taken else f"{table}_join", 2
+    while name in taken:
+        name = f"{table}_join_{number}"
+        number += 1
     model = ParsedModel(
-        name=table if table not in taken else f"{table}_join", app_name=app_name,
+        name=name, app_name=app_name,
         file_path=str(owner.struct.path), line_number=rel.line, base_classes=[],
         meta={"joinTable": f"{names[id(owner.struct)]}.{rel.name}"}, orm="gorm", table_name=table,
     )
@@ -919,21 +1036,28 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
     owner_names: list[str] = []
     for side, option, join_names, is_owner in ((owner, "FOREIGNKEY", _names(rel.tags, "JOINFOREIGNKEY"), True),
                                                (target, "REFERENCES", _names(rel.tags, "JOINREFERENCES"), False)):
-        for i, key in enumerate(keys(side, option)):
-            name = to_db_name(join_names[i]) if i < len(join_names) else to_db_name(side.struct.name + key.go_name)
-            if not is_owner and name in owner_names:
+        side_keys = keys(side, option)
+        side_rows: list[ParsedField] = []
+        for i, key in enumerate(side_keys):
+            column = to_db_name(join_names[i]) if i < len(join_names) else to_db_name(side.struct.name + key.go_name)
+            if not is_owner and column in owner_names:
                 # A self-reference: ``Friends []*User`` -> ``friend_id``.
-                name = to_db_name(_singular(rel.name) + key.go_name)
+                column = to_db_name(_singular(rel.name) + key.go_name)
             if is_owner:
-                owner_names.append(name)
-            row = ParsedField(name=name, type=key.type, args="NOT NULL", is_relation=True, line_number=rel.line,
+                owner_names.append(column)
+            row = ParsedField(name=column, type=key.type, args="NOT NULL", is_relation=False, line_number=rel.line,
                               nullable=False, primary_key=True)
-            row.related_model = names[id(side.struct)]
-            row.relation_kind = "ForeignKey"
-            row.on_delete = on_delete
-            row.key_columns = (name,)
-            row.references = (key.name,)
+            side_rows.append(row)
             model.fields.append(row)
+        if side_rows:
+            # One constraint per side, over all its columns, as for a composite key of a model.
+            first = side_rows[0]
+            first.is_relation = True
+            first.related_model = names[id(side.struct)]
+            first.relation_kind = "ForeignKey"
+            first.on_delete = on_delete
+            first.key_columns = tuple(r.name for r in side_rows)
+            first.references = tuple(k.name for k in side_keys)
     model.meta["primaryKey"] = ", ".join(f.name for f in model.fields)
     return model
 
@@ -1021,17 +1145,29 @@ def _model_structs(project: _Project) -> list[_Struct]:
 # ---------------------------------------------------------------------------
 
 
-def _requires_gorm(go_mod: Path) -> str | None:
-    """The module path of ``go_mod`` when it requires GORM."""
+def _go_mod(go_mod: Path, root: Path) -> tuple[str, set[str]] | None:
+    """The module path of ``go_mod`` and the modules its ``require``
+    directives name; ``None`` for a link out of ``root`` or a file that can't be read."""
     try:
+        if os.path.islink(go_mod):
+            go_mod.resolve().relative_to(root)
         # A named pipe would block the read.
         if not stat.S_ISREG(os.stat(go_mod).st_mode):
             return None
         text = go_mod.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
-    module = _MODULE_RE.search(text)
-    return module.group(1) if module and _REQUIRES_GORM_RE.search(text) else None
+    code = re.sub(r"//[^\n]*", "", text)
+    module = _MODULE_RE.search(code)
+    if not module:
+        return None
+    required: set[str] = set()
+    for m in _REQUIRE_RE.finditer(code):
+        for line in m.group(1).strip().strip("()").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                required.add(parts[0].strip('"'))
+    return module.group(1).strip('"'), required
 
 
 def _walk(root: Path, max_depth: int | None = None, own_module: bool = False) -> Iterator[tuple[Path, list[str]]]:
@@ -1046,15 +1182,20 @@ def _walk(root: Path, max_depth: int | None = None, own_module: bool = False) ->
         yield here, filenames
 
 
-def gorm_modules(root: Path, max_depth: int | None = None) -> dict[Path, str]:
-    """Directories under ``root`` whose ``go.mod`` requires GORM, with their module paths."""
-    out: dict[Path, str] = {}
+def _go_mods(root: Path, max_depth: int | None = None) -> dict[Path, tuple[str, set[str]]]:
+    """Every Go module under ``root``: its directory, module path and requires."""
+    out: dict[Path, tuple[str, set[str]]] = {}
     for here, filenames in _walk(root, max_depth):
         if "go.mod" in filenames:
-            module = _requires_gorm(here / "go.mod")
-            if module:
-                out[here] = module
+            found = _go_mod(here / "go.mod", root)
+            if found:
+                out[here] = found
     return out
+
+
+def gorm_modules(root: Path, max_depth: int | None = None) -> dict[Path, str]:
+    """Directories under ``root`` whose ``go.mod`` requires GORM, with their module paths."""
+    return {here: path for here, (path, required) in _go_mods(root, max_depth).items() if _GORM in required}
 
 
 def iter_gorm_sources(root: Path, exclude_globs: Sequence[str] = (),
@@ -1097,9 +1238,10 @@ def scan_gorm_models(
     The models of the workspace are one app, ``gorm`` unless ``taken_names``
     has that name."""
     root_path = Path(root).resolve()
-    modules = gorm_modules(root_path)
+    go_mods = _go_mods(root_path)
+    modules = {here: path for here, (path, required) in go_mods.items() if _GORM in required}
     files: list[_File] = []
-    settings: list[str] = []
+    settings: dict[Path, list[str]] = {}
     packages: dict[str, Path] = {}
     read = 0
     for module, paths in iter_gorm_sources(root_path, exclude_globs, modules).items():
@@ -1112,9 +1254,12 @@ def scan_gorm_models(
             rel = path.parent.relative_to(module).as_posix()
             packages[modules[module] if rel == "." else f"{modules[module]}/{rel}"] = path.parent
             if "Config{" in text or "NamingStrategy" in text:
-                settings.append(text)
-            if "struct" in text or "AutoMigrate" in text or "func (" in text:
-                files.append(_parse_file(path, text))
+                settings.setdefault(module, []).append(text)
+            # ``type Status string`` alone in a file is still a type of the package.
+            if any(word in text for word in ("type", "func", "AutoMigrate", "CreateTable")):
+                parsed = _parse_file(path, text)
+                parsed.module = module
+                files.append(parsed)
     if not files:
         return [], read
     project = _Project(files, packages, root_path)
@@ -1126,7 +1271,43 @@ def scan_gorm_models(
     while name in taken_names:
         name = f"gorm_{number}"
         number += 1
-    return [(str(root_path), m) for m in build_models(project, structs, _config(settings), name)], read
+    configs = _module_configs(go_mods, modules, settings, files)
+    return [(str(root_path), m) for m in build_models(project, structs, configs, name)], read
+
+
+def _module_configs(go_mods: dict[Path, tuple[str, set[str]]], modules: dict[Path, str],
+                    settings: dict[Path, list[str]], files: list[_File]) -> dict[Path, _Config]:
+    """The settings each GORM module's tables are made with: those of every
+    module built into one program with it, that is, both in what one module
+    of the workspace depends on (requires or imports), itself included. Two
+    applications under one root that no module builds together keep their own."""
+    by_path = {path: here for here, (path, _) in go_mods.items()}
+    longest_first = sorted(by_path, key=len, reverse=True)
+    uses: dict[Path, set[Path]] = {
+        here: {by_path[r] for r in required if r in by_path} for here, (_, required) in go_mods.items()
+    }
+    for f in files:
+        for imported in f.imports.values():
+            owner = next((p for p in longest_first if imported == p or imported.startswith(p + "/")), None)
+            if f.module is not None and owner is not None and by_path[owner] != f.module:
+                uses.setdefault(f.module, set()).add(by_path[owner])
+
+    def closure(start: Path) -> set[Path]:
+        seen = {start}
+        stack = [start]
+        while stack:
+            for nxt in uses.get(stack.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    programs = [closure(here) for here in go_mods]
+    configs: dict[Path, _Config] = {}
+    for module in modules:
+        built_with = set().union(*(p for p in programs if module in p))
+        configs[module] = _config([text for user, texts in settings.items() if user in built_with for text in texts])
+    return configs
 
 
 def has_gorm_project(root: Path | str, max_depth: int = 4) -> bool:
