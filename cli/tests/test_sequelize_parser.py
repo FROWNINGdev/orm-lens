@@ -653,3 +653,65 @@ def test_aliases_pairs_and_inherited_keys(tmp_path: Path) -> None:
     ledger = _fields(models["Ledger"])
     assert ledger["ownerId"].related_model == "BusinessAccount"
     assert "businessId" not in ledger
+
+
+ROUND6 = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/account.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table export class Account extends Model { @Column name: string; }
+@Table export class BusinessAccount extends Account {}
+""",
+    # Two keys match a BusinessAccount association; the first one declared is used.
+    "api/ledger.ts": """import { BelongsTo, Column, ForeignKey, Model, Table } from "sequelize-typescript";
+import { Account, BusinessAccount } from "./account";
+@Table export class Ledger extends Model {
+  @ForeignKey(() => BusinessAccount) @Column businessRef: number;
+  @ForeignKey(() => Account) @Column accountRef: number;
+  @BelongsTo(() => BusinessAccount) business: BusinessAccount;
+}
+""",
+    # A base's @ForeignKey comes before its subclass's own.
+    "api/vault.ts": """import { BelongsTo, Column, ForeignKey, Model, Table } from "sequelize-typescript";
+import { Account } from "./account";
+export class Owned extends Model { @ForeignKey(() => Account) @Column ownerId: number; }
+@Table export class Vault extends Owned {
+  @ForeignKey(() => Account) @Column keeperId: number;
+  @BelongsTo(() => Account) account: Account;
+}
+""",
+    "api/club.ts": """import { BelongsToMany, Column, ForeignKey, Model, Table } from "sequelize-typescript";
+import { Account } from "./account";
+@Table export class Club extends Model {
+  @Column title: string;
+  @BelongsToMany(() => Account, { through: () => Member }) members: Account[];
+}
+@Table export class Member extends Model {
+  @ForeignKey(() => Club) @Column clubRef: number;
+  @ForeignKey(() => Club) @Column formerClubRef: number;
+  @ForeignKey(() => Account) @Column accountRef: number;
+}
+""",
+    # The source's ``createdAt: false`` reaches the join table it defines.
+    "api/teams.js": """const { DataTypes, Model } = require("sequelize");
+class Team extends Model {}
+Team.init({ name: DataTypes.STRING }, { sequelize, createdAt: false });
+class Player extends Model {}
+Player.init({ name: DataTypes.STRING }, { sequelize });
+Team.belongsToMany(Player, { through: "team_players" });
+""",
+}
+
+
+def test_first_matching_foreign_key_in_declaration_order(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND6))
+    ledger = _fields(models["Ledger"])
+    assert ledger["businessRef"].related_model == "BusinessAccount"
+    assert "businessId" not in ledger
+    vault = _fields(models["Vault"])
+    assert vault["ownerId"].related_model == "Account"
+    assert "accountId" not in vault
+    member = _fields(models["Member"])
+    assert member["clubRef"].related_model == "Club"
+    assert "ClubId" not in member
+    assert set(_fields(models["team_players"])) >= {"TeamId", "PlayerId", "updatedAt"}
+    assert "createdAt" not in _fields(models["team_players"])
