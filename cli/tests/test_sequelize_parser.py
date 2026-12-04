@@ -715,3 +715,61 @@ def test_first_matching_foreign_key_in_declaration_order(tmp_path: Path) -> None
     assert "ClubId" not in member
     assert set(_fields(models["team_players"])) >= {"TeamId", "PlayerId", "updatedAt"}
     assert "createdAt" not in _fields(models["team_players"])
+
+
+ROUND7 = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/account.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table export class Account extends Model { @Column name: string; }
+@Table export class Project extends Model { @Column title: string; }
+""",
+    # The subclass declares ``ownerId`` again for another target; the base's entry still counts.
+    "api/asset.ts": """import { BelongsTo, BelongsToMany, Column, ForeignKey, Model, Table } from "sequelize-typescript";
+import { Account, Project } from "./account";
+export class Owned extends Model { @ForeignKey(() => Account) @Column ownerId: number; }
+@Table export class Asset extends Owned {
+  @ForeignKey(() => Project) @Column ownerId: number;
+  @BelongsTo(() => Account) account: Account;
+}
+@Table export class Guild extends Model {
+  @Column title: string;
+  @BelongsToMany(() => Account, { through: () => Seat }) members: Account[];
+}
+export class SeatBase extends Model { @ForeignKey(() => Guild) @Column holderRef: number; }
+@Table export class Seat extends SeatBase {
+  @ForeignKey(() => Project) @Column holderRef: number;
+  @ForeignKey(() => Account) @Column accountRef: number;
+}
+""",
+    # A direct call is plain Sequelize: it doesn't read ``@ForeignKey``.
+    "api/order.ts": """import { Column, ForeignKey, Model, Table } from "sequelize-typescript";
+import { Account } from "./account";
+@Table export class Order extends Model { @ForeignKey(() => Account) @Column accountRef: number; }
+Order.belongsTo(Account);
+""",
+    # A ``through`` name that is a model's uses that model.
+    "api/roles.js": """const { DataTypes, Model } = require("sequelize");
+class Member extends Model {}
+Member.init({ name: DataTypes.STRING }, { sequelize });
+class Role extends Model {}
+Role.init({ name: DataTypes.STRING }, { sequelize });
+sequelize.define("member_roles", { id: { type: DataTypes.INTEGER, primaryKey: true } });
+Member.belongsToMany(Role, { through: "member_roles" });
+""",
+}
+
+
+def test_redeclared_keys_direct_calls_and_named_through_models(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND7))
+    asset = _fields(models["Asset"])
+    assert asset["ownerId"].related_model == "Account"
+    assert "accountId" not in asset
+    seat = _fields(models["Seat"])
+    assert seat["holderRef"].related_model == "Guild"
+    assert "GuildId" not in seat
+    order = _fields(models["Order"])
+    assert order["AccountId"].related_model == "Account"
+    assert not order["accountRef"].is_relation
+    join = _fields(models["member_roles"])
+    assert join["id"].primary_key
+    assert not join["MemberId"].primary_key and not join["RoleId"].primary_key

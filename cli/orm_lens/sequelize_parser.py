@@ -208,9 +208,7 @@ class _Model:
     names: set[str] = field(default_factory=set)
     """Identifiers that refer to the model: its class, aliases, variables."""
     foreign_keys: dict[str, str] = field(default_factory=dict)
-    fk_files: dict[str, Path] = field(default_factory=dict)
-    """The file an inherited ``@ForeignKey`` is declared in, where its target is read."""
-    """``@ForeignKey(() => Target)`` attributes: attribute -> target identifier."""
+    """The model's own ``@ForeignKey(() => Target)`` attributes: attribute -> target identifier."""
     abstract: bool = False
     decorated: bool = False
     """A sequelize-typescript class, whose options its subclasses inherit."""
@@ -252,6 +250,8 @@ class _Association:
     line: int
     path: Path
     through: str | None = None
+    decorated: bool = False
+    """Made by a sequelize-typescript decorator (``@BelongsTo``), which reads ``@ForeignKey``."""
 
 
 @dataclass
@@ -498,7 +498,9 @@ def _parse_file(path: Path, text: str) -> _File:
                         assoc_options.update(_options(src, span))
                 if through is None and "through" in assoc_options:
                     through = _arrow_target(assoc_options["through"]) or _string(assoc_options["through"])
-                associations.append(_Association(kind, cls.name, target, assoc_options, member.line, path, through))
+                associations.append(
+                    _Association(kind, cls.name, target, assoc_options, member.line, path, through, decorated=True)
+                )
         models.append(model)
 
     # Model.init({...}, { sequelize, ... })
@@ -694,7 +696,6 @@ def _complete(project: _Project, model: _Model) -> None:
         own = dict(model.attrs)
         inherited: dict[str, _Attr] = {}
         seen = {id(model)}
-        levels: list[_Model] = []
         base = project.resolve(project.file_of(model), model.base)
         while base is not None and id(base) not in seen:
             seen.add(id(base))
@@ -707,7 +708,6 @@ def _complete(project: _Project, model: _Model) -> None:
                         **attr.__dict__, "inherited_from": base.name,
                         "field": attr.field if attr.field_given else attr.name,
                     })
-            levels.append(base)
             # sequelize-typescript merges a base's options into its
             # subclass's, which override them (``@Table({ updatedAt: false })``).
             if model.decorated and base.decorated:
@@ -716,15 +716,6 @@ def _complete(project: _Project, model: _Model) -> None:
                         model.options.setdefault(option, base.options[option])
             base = project.resolve(project.file_of(base), base.base) if base.base else None
         model.attrs = {**inherited, **own}
-        # In declaration order, as sequelize-typescript lists them: a base's
-        # @ForeignKey before its subclass's, which matters when two match.
-        keys: dict[str, str] = {}
-        for level in reversed(levels):
-            for name, target in level.foreign_keys.items():
-                if name not in keys:
-                    keys[name] = target
-                    model.fk_files.setdefault(name, level.fk_files.get(name, level.path))
-        model.foreign_keys = {**keys, **model.foreign_keys}
     for attr in model.attrs.values():
         if not attr.field_given:
             attr.field = _column(model, attr.name)
@@ -795,10 +786,9 @@ def _key_attribute(project: _Project, assoc: _Association, holder: _Model, other
     given = _given_key(assoc.options.get("foreignKey"))
     if given.name:
         return given
-    # sequelize-typescript: the first @ForeignKey attribute that points at ``other``.
-    pointing = [attr for attr in holder.foreign_keys if _extends(project, other, _fk_target(project, holder, attr))]
+    pointing = _pointing(project, assoc, holder, other)
     if pointing:
-        given.name = pointing[0]
+        given.name = pointing
     elif assoc.kind == "belongsTo":
         alias = _string(assoc.options.get("as", "")) or other.model_name
         given.name = _camelize(f"{alias}_{key}")
@@ -823,12 +813,27 @@ def _extends(project: _Project, model: _Model, target: _Model | None) -> bool:
     return False
 
 
-def _fk_target(project: _Project, holder: _Model, attr: str) -> _Model | None:
-    """The model a ``@ForeignKey(() => X)`` points at, ``X`` read in the file
-    that declares it, an inherited one in its base's file."""
-    path = holder.fk_files.get(attr, holder.path)
-    f = project.by_path.get(path) or project.file_of(holder)
-    return project.resolve(f, holder.foreign_keys[attr])
+def _pointing(project: _Project, assoc: _Association, holder: _Model, other: _Model) -> str | None:
+    """The attribute sequelize-typescript keys a decorator association on:
+    ``holder``'s first ``@ForeignKey`` whose target is ``other`` or a base of
+    it. The declarations are in the order it keeps them: a base's first
+    (it copies the inherited list and appends), an attribute a subclass
+    declares again listed twice, each target read in the file that declares
+    it. ``A.belongsTo(B)`` called directly is plain Sequelize, which never
+    reads them."""
+    if not assoc.decorated:
+        return None
+    chain: list[_Model] = []
+    current: _Model | None = holder
+    while current is not None and all(current is not m for m in chain):
+        chain.append(current)
+        current = project.resolve(project.file_of(current), current.base) if current.base else None
+    for level in reversed(chain):
+        f = project.file_of(level)
+        for attr, target in level.foreign_keys.items():
+            if _extends(project, other, project.resolve(f, target)):
+                return attr
+    return None
 
 
 @dataclass
@@ -1149,9 +1154,9 @@ def _through_key(project: _Project, assoc: _Association, source: _Model, target:
     given = _given_key(assoc.options.get(option))
     if given.name:
         return given.name
-    pointing = [a for a in through.foreign_keys if _extends(project, other, _fk_target(project, through, a))]
+    pointing = _pointing(project, assoc, through, other)
     if pointing:
-        return pointing[0]
+        return pointing
     ref = _string(assoc.options.get("sourceKey" if option == "foreignKey" else "targetKey", "")) or None
     return _camelize(f"{_key_stem(source, target, assoc, option == 'otherKey')}_{ref or other.key_name()}")
 
