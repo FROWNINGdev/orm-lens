@@ -271,14 +271,21 @@ def build_dbml(index: WorkspaceIndex) -> str:
             if pk is None:
                 lines.append(f"  id {_implicit_pk_type(model)} [pk]")
             pk_columns = _primary_key_columns(model)
+            # A composite key is one index (https://dbml.dbdiagram.io/docs/#index-definition),
+            # not a [pk] on each column, which reads as several keys.
+            composite = len(pk_columns) > 1
             for f in _columns(model):
                 if not _is_column(model, f):
                     continue
-                marker = " [pk]" if f in pk_columns else ""
+                marker = " [pk]" if f in pk_columns and not composite else ""
                 lines.append(f"  {f.name} {_dbml_type(f.type)}{marker}")
             for f in _columns(model):
                 if not _is_column(model, f):
                     lines.append(f"  {f.name} {f.relation_kind or 'ForeignKey'}")
+            if composite:
+                lines.append("  indexes {")
+                lines.append(f"    ({', '.join(f.name for f in pk_columns)}) [pk]")
+                lines.append("  }")
             src = _short_source(app.path, app.name, model).replace("'", "\\'")
             # ParsedModel.line_number is zero-based; DBML notes are shown to
             # users, so keep them consistent with the other human-facing

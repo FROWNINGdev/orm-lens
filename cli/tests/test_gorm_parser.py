@@ -465,6 +465,132 @@ def test_settings_stay_with_the_application_that_makes_them(tmp_path: Path) -> N
     assert tables == {"User": "api_users", "Job": "jobs", "Item": "api_items", "Order": "api_orders"}
 
 
+ROUND2 = {
+    "go.mod": "module (\n\texample.com/blocky\n)\n\ngo 1.22\n\nrequire gorm.io/gorm v1.31.2\n",
+    "main.go": """package main
+
+import (
+\t"example.com/blocky/model"
+\t"gorm.io/gorm"
+)
+
+func migrate(db *gorm.DB) error {
+\treturn db.AutoMigrate(&model.Thing{})
+}
+""",
+    "model/models.go": """package model
+
+type Thing struct {
+\tID uint
+}
+
+type Cafe struct {
+\tID uint `gorm:"primaryKey"`
+}
+
+func (Cafe) TableName() string { return "caf\\xc3\\xa9_\\u00e9" }
+
+type Gauge struct {
+\tID    uint   `gorm:"primaryKey"`
+\tLabel string `gorm:"size:""" + "9" * 5000 + """"`
+}
+
+type Profile struct {
+\tID    uint
+\tEmail string `gorm:"uniqueIndex"`
+\tOrgID uint   `gorm:"index:idx_profiles_email"`
+}
+
+type Member struct {
+\tID       uint
+\tEmail    string `gorm:"uniqueIndex:ux_tenant_email;uniqueIndex:ux_org_email"`
+\tTenantID uint   `gorm:"uniqueIndex:ux_tenant_email"`
+}
+
+type Firm struct {
+\tID           uint
+\tCode         string `gorm:"column:legacy_code"`
+\tExternalCode string `gorm:"column:Code;unique"`
+}
+
+type Staff struct {
+\tID       uint
+\tFirmCode string
+\tFirm     Firm `gorm:"foreignKey:FirmCode;references:Code"`
+}
+
+type Person struct {
+\tID     uint     `gorm:"primaryKey"`
+\tPerson []Person `gorm:"many2many:person_links"`
+}
+
+type Ledger struct {
+\tTenantID uint   `gorm:"primaryKey"`
+\tNumber   string `gorm:"primaryKey"`
+}
+""",
+}
+
+
+def test_go_strings_numbers_and_module_blocks(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND2))
+    # ``module (...)``: imports of the module's packages still resolve.
+    assert "Thing" in models
+    # A Go string is bytes: ``\\xc3\\xa9`` and ``\\u00e9`` are both ``é``.
+    assert models["Cafe"].table_name == "café_é"
+    # A number ``Atoi`` can't hold is ignored, not a crash.
+    assert _row(models["Gauge"], "label")[0] == "string"
+
+
+def test_indexes_named_as_gorm_names_them(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND2))
+    # An unnamed ``uniqueIndex`` is ``idx_profiles_email``, which ``OrgID`` names too.
+    assert _row(models["Profile"], "email")[1] == ""
+    # Two ``uniqueIndex`` clauses on one field are two indexes.
+    member = models["Member"]
+    assert (_row(member, "email")[1], _row(member, "tenant_id")[1]) == ("UNIQUE", "")
+
+
+def test_lookups_and_join_fields_as_gorm(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND2))
+    # ``references:Code`` is the column ``Code`` before the field ``Code``.
+    firm = _fields(models["Staff"])["firm_code"]
+    assert (firm.related_model, firm.references) == ("Firm", ("Code",))
+    # A self-relation named after its own type: ``PersonIDReference``.
+    assert [f.name for f in models["person_links"].fields] == ["person_id", "person_id_reference"]
+    # A composite primary key is one DBML index.
+    dbml = build_dbml(scan_workspace(str(tmp_path), include_other_orms=True))
+    assert "  tenant_id uint64\n  number string\n  indexes {\n    (tenant_id, number) [pk]\n  }" in dbml
+
+
+def test_programs_keep_their_own_tables(tmp_path: Path) -> None:
+    def module(name: str, requires: str = "") -> str:
+        return f"module example.com/{name}\n\ngo 1.22\n\nrequire (\n\tgorm.io/gorm v1.31.2\n{requires})\n"
+
+    roles = ("package {0}\n\ntype User struct {{\n\tID    uint   `gorm:\"primaryKey\"`\n"
+             "\tRoles []Role `gorm:\"many2many:user_roles\"`\n}}\n\ntype Role struct {{\n\tID uint `gorm:\"primaryKey\"`\n}}\n")
+    prefix = ("package {0}\n\nimport (\n\t\"gorm.io/gorm\"\n\t\"gorm.io/gorm/schema\"\n)\n\n"
+              "var config = &gorm.Config{{NamingStrategy: schema.NamingStrategy{{TablePrefix: \"{0}_\"}}}}\n")
+    shared = "\texample.com/models v0.1.0\n"
+    _write(tmp_path, {
+        "a/go.mod": module("a"), "a/models.go": roles.format("a"),
+        "b/go.mod": module("b"), "b/models.go": roles.format("b"),
+        # ``models`` is migrated by two programs that name its tables differently.
+        "models/go.mod": module("models"), "models/item.go": "package models\n\ntype Item struct {\n\tID uint `gorm:\"primaryKey\"`\n}\n",
+        "api/go.mod": module("api", shared), "api/db.go": prefix.format("api"),
+        "web/go.mod": module("web", shared), "web/db.go": prefix.format("web"),
+    })
+    models = _models(tmp_path)
+    # Each program has its own ``user_roles``.
+    joins = sorted(m.meta["joinTable"] for m in models.values() if "joinTable" in m.meta)
+    assert joins == ["a_User.Roles", "b_User.Roles"]
+    item = models["Item"]
+    assert item.table_name == "items"
+    assert item.meta["gormSettings"] == (
+        "differ between example.com/api, example.com/web; only its module's own are applied"
+    )
+
+
 def test_scan_workspace_and_diagram(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _write(tmp_path, SHOP)
     index = scan_workspace(str(tmp_path), include_other_orms=True)

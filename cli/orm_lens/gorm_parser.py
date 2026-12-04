@@ -20,6 +20,7 @@ gives the database one, since the SQL type is the dialect driver's choice.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -35,7 +36,8 @@ _SKIP_DIRS = {"vendor", "testdata", "node_modules", "third_party"}
 _IDENT = r"[A-Za-z_]\w*"
 _GORM = "gorm.io/gorm"
 _REQUIRE_RE = re.compile(r"(?m)^[ \t]*require\b[ \t]*(\([^)]*\)|[^\n]*)")
-_MODULE_RE = re.compile(r"(?m)^\s*module\s+(\S+)")
+# ``module example.com/shop`` or ``module (`` with the path on a line of its own.
+_MODULE_RE = re.compile(r"(?m)^[ \t]*module\b\s*(?:\(\s*([^\s()]+)\s*\)|([^\s()]+))")
 _ON_DELETE = {
     "CASCADE": "CASCADE",
     "SET NULL": "SET_NULL",
@@ -214,20 +216,30 @@ _ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v
 
 
 def _unquote(body: str) -> str:
-    """The value of an interpreted Go string literal with contents ``body``."""
-
-    def one(m: re.Match[str]) -> str:
+    """The value of an interpreted Go string literal with contents ``body``.
+    A Go string is bytes: ``\\xc3\\xa9`` and ``\\u00e9`` are both ``é``."""
+    out = bytearray()
+    done = 0
+    for m in _ESCAPE_RE.finditer(body):
+        out += body[done:m.start()].encode("utf-8")
+        done = m.end()
         s = m.group(1)
-        try:
-            if len(s) > 1 and s[0] in "xuU":
-                return chr(int(s[1:], 16))
-            if len(s) == 3:
-                return chr(int(s, 8))
-        except ValueError:
-            return s
-        return _ESCAPES.get(s, s)
-
-    return _ESCAPE_RE.sub(one, body)
+        if len(s) == 1:
+            out += _ESCAPES.get(s, s).encode("utf-8")
+            continue
+        # ``\xNN`` and ``\NNN`` are one byte each; ``\uNNNN`` and ``\UNNNNNNNN`` a code point.
+        value = int(s, 8) if s.isdigit() else int(s[1:], 16)
+        if s[0] in "uU":
+            if value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF:
+                out += chr(value).encode("utf-8")
+            else:
+                out += m.group(0).encode("utf-8")
+        elif value < 256:
+            out.append(value)
+        else:
+            out += m.group(0).encode("utf-8")
+    out += body[done:].encode("utf-8")
+    return out.decode("utf-8", errors="replace")
 
 
 def _settings(text: str) -> dict[str, str]:
@@ -242,18 +254,40 @@ def _settings(text: str) -> dict[str, str]:
 
 
 def _int(value: str) -> int | None:
-    """``strconv.Atoi``: ``None`` for what it rejects, superscript digits included."""
-    return int(value) if re.fullmatch(r"[+-]?[0-9]+", value) else None
+    """``strconv.Atoi`` on 64 bits: ``None`` for what it rejects, superscript
+    digits and numbers out of range included."""
+    if not re.fullmatch(r"[+-]?[0-9]{1,19}", value):
+        return None
+    number = int(value)
+    return number if -(2**63) <= number < 2**63 else None
+
+
+def _gorm_tag(tag: str) -> str | None:
+    """The ``gorm:"..."`` value of a struct tag."""
+    m = re.search(r'(?:^|\s)gorm:"((?:\\.|[^"\\])*)"', tag)
+    return m.group(1).replace('\\"', '"') if m else None
+
+
+def _index_clauses(tag: str) -> list[tuple[str, str]]:
+    """``parseFieldIndexes``: every ``index`` / ``uniqueIndex`` clause of the
+    tag in order, a repeated one included, with what follows its key."""
+    out: list[tuple[str, str]] = []
+    for part in (_gorm_tag(tag) or "").split(";"):
+        key, _, rest = part.partition(":")
+        key = key.strip().upper()
+        if key in ("INDEX", "UNIQUEINDEX"):
+            out.append((key, rest))
+    return out
 
 
 def _tag_settings(tag: str) -> dict[str, str]:
     """GORM's ``ParseTagSetting`` of the ``gorm:"..."`` part of a struct tag:
     keys upper-cased and trimmed, the value after the first ``:``."""
-    m = re.search(r'(?:^|\s)gorm:"((?:\\.|[^"\\])*)"', tag)
-    if not m:
+    value = _gorm_tag(tag)
+    if value is None:
         return {}
     out: dict[str, str] = {}
-    for part in re.split(r"(?<!\\);", m.group(1).replace('\\"', '"')):
+    for part in re.split(r"(?<!\\);", value):
         key, sep, value = part.replace("\\;", ";").partition(":")
         key = key.strip().upper()
         if key:
@@ -576,6 +610,8 @@ class _Column:
     depth: int = 0
     """How many embedded structs down the field is: GORM keeps the shallowest
     of the fields that share a column name (``schema.go``)."""
+    indexes: list[tuple[str, str]] = field(default_factory=list)
+    """The field's ``index`` / ``uniqueIndex`` clauses, as ``_index_clauses`` reads them."""
 
 
 @dataclass
@@ -648,7 +684,8 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 bases.append("gorm.Model")
                 for name, data_type, size, model_tags in _MODEL_FIELDS:
                     columns.append(_Column(name, inner_prefix + to_db_name(name), _shown_type(data_type, size, {}),
-                                           fld.line, dict(model_tags), inherited_from="gorm.Model", depth=1))
+                                           fld.line, dict(model_tags), inherited_from="gorm.Model", depth=1,
+                                           indexes=[(k, "") for k in model_tags if k == "INDEX"]))
                 continue
             if kind.shown and "." in kind.shown and "TYPE" not in tags and "SERIALIZER" not in tags:
                 # A struct of another module: its columns can't be read.
@@ -683,13 +720,23 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 unique=_truth(tags.get("UNIQUE")),
                 default=tags.get("DEFAULT"),
                 inherited_from=owner,
+                indexes=_index_clauses(fld.tag),
             ))
         elif kind.struct is not None:
             relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line))
     return columns, relations, bases
 
 
-def _settle_columns(columns: list[_Column]) -> list[_Column]:
+def _index_name(table: str, column: str) -> str:
+    """``NamingStrategy.IndexName``: ``idx_<table>_<column>``, cut to 64
+    characters with a hash at the end when longer (``formatName``)."""
+    name = "_".join(("idx", table, to_db_name(column))).replace(".", "_")
+    if len(name) > 64:
+        name = name[:56] + hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
+    return name
+
+
+def _settle_columns(columns: list[_Column], table: str = "") -> list[_Column]:
     """One column per name, at the first field's place, from the field the
     fewest embedded structs down (the first of those); the primary key is
     the tagged fields, else ``id`` / ``ID`` (``schema.go``)."""
@@ -713,13 +760,11 @@ def _settle_columns(columns: list[_Column]) -> list[_Column]:
     members: dict[str, list[_Column]] = {}
     classes: dict[str, str] = {}
     for c in out:
-        for key, value in c.tags.items():
-            if key not in ("INDEX", "UNIQUEINDEX"):
-                continue
-            name, _, options = ("" if value == key else value).partition(",")
+        for key, value in c.indexes:
+            name, _, options = value.partition(",")
             settings = _settings(options)
-            # No name: GORM's ``idx_<table>_<field or composite>``, which no named one is here.
-            name = name or "\0" + to_db_name(settings.get("COMPOSITE") or c.go_name)
+            # No name: GORM names it ``idx_<table>_<field or composite>``.
+            name = name or _index_name(table, settings.get("COMPOSITE") or c.go_name)
             members.setdefault(name, []).append(c)
             index_class = "UNIQUE" if key == "UNIQUEINDEX" or settings.get("UNIQUE") else settings.get("CLASS", "")
             if not classes.get(name):
@@ -736,6 +781,12 @@ class _Config:
     prefix: str = ""
     no_constraints: bool = False
     no_relationships: bool = False
+    programs: frozenset[str] = field(default=frozenset(), compare=False)
+    """The module paths of the programs the module is built into: the scope
+    in which one table name is one table."""
+    differs: tuple[str, ...] = field(default=(), compare=False)
+    """The programs whose settings differ, when there are several; then only
+    the module's own settings are applied."""
 
 
 def _config(texts: list[str]) -> _Config:
@@ -770,9 +821,9 @@ def _table(project: _Project, struct: _Struct, config: _Config) -> str:
 
 
 def _lookup(model: _Model, name: str) -> _Column | None:
-    """``LookUpField``: a column by Go name, then by column name."""
-    return next((c for c in model.columns if c.go_name == name), None) or next(
-        (c for c in model.columns if c.name == name), None
+    """``LookUpField``: a column by column name, then by Go name."""
+    return next((c for c in model.columns if c.name == name), None) or next(
+        (c for c in model.columns if c.go_name == name), None
     )
 
 
@@ -893,8 +944,8 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
     models: dict[int, _Model] = {}
     for struct in structs:
         columns, relations, bases = _columns(project, struct)
-        models[id(struct)] = _Model(struct, _settle_columns(columns), relations, bases,
-                                    _table(project, struct, config_of(struct)))
+        table = _table(project, struct, config_of(struct))
+        models[id(struct)] = _Model(struct, _settle_columns(columns, table), relations, bases, table)
 
     names = _model_names(project, structs)
     keys: dict[tuple[int, tuple[str, ...], int], _Key] = {}
@@ -941,6 +992,10 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
         primary = [c.name for c in model.columns if c.primary]
         if len(primary) > 1:
             parsed.meta["primaryKey"] = ", ".join(primary)
+        differs = config_of(struct).differs
+        if differs:
+            # One struct, migrated by programs that name its table differently.
+            parsed.meta["gormSettings"] = f"differ between {', '.join(differs)}; only its module's own are applied"
         parsed.relationships = relationships.get(id(struct), [])
         rows_of[id(struct)] = rows
         out.append(parsed)
@@ -969,16 +1024,19 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
 
     taken = {m.name for m in out}
     # A join table a model declares itself is that model (``CREATE TABLE``
-    # only runs for a table that isn't there).
-    tables: dict[str, ParsedModel] = {m.table_name or "": m for m in out}
+    # only runs for a table that isn't there), within the programs that migrate it.
+    tables: dict[tuple[frozenset[str], str], ParsedModel] = {
+        (config_of(struct).programs, parsed.table_name or ""): parsed for struct, parsed in zip(structs, out)
+    }
     for model, rel in joins:
         config = config_of(model.struct)
         if config.no_relationships:
             continue
         table = _join_table_name(rel.tags["MANY2MANY"], config)
-        if table not in tables:
-            tables[table] = _join_table(table, model, models[id(rel.target)], rel, names, config, app_name, taken)
-            out.append(tables[table])
+        if (config.programs, table) not in tables:
+            join = _join_table(table, model, models[id(rel.target)], rel, names, config, app_name, taken)
+            tables[(config.programs, table)] = join
+            out.append(join)
     return out
 
 
@@ -1032,19 +1090,28 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
         found = [_lookup(side, n) for n in given]
         return [k for k in found if k is not None] if given else [c for c in side.columns if c.primary]
 
+    def title(name: str) -> str:
+        """``cases.Title(..., cases.NoLower)`` of one word."""
+        return name[:1].upper() + name[1:]
+
     on_delete = _policy(_on_delete(rel.tags), config)
-    owner_names: list[str] = []
+    owner_names: set[str] = set()
     for side, option, join_names, is_owner in ((owner, "FOREIGNKEY", _names(rel.tags, "JOINFOREIGNKEY"), True),
                                                (target, "REFERENCES", _names(rel.tags, "JOINREFERENCES"), False)):
         side_keys = keys(side, option)
         side_rows: list[ParsedField] = []
         for i, key in enumerate(side_keys):
-            column = to_db_name(join_names[i]) if i < len(join_names) else to_db_name(side.struct.name + key.go_name)
-            if not is_owner and column in owner_names:
-                # A self-reference: ``Friends []*User`` -> ``friend_id``.
-                column = to_db_name(_singular(rel.name) + key.go_name)
+            # The Go names of the join struct's fields (``schema/relationship.go``):
+            # a clash with the owner's is resolved first, ``joinReferences`` wins after.
+            go_name = title(side.struct.name) + key.go_name
+            if not is_owner and go_name in owner_names:
+                # A self-reference: ``Friends []*User`` -> ``FriendID``; ``User []User`` -> ``UserIDReference``.
+                go_name = _singular(rel.name) + key.go_name if rel.name != side.struct.name else go_name + "Reference"
+            if i < len(join_names):
+                go_name = title(join_names[i])
             if is_owner:
-                owner_names.append(column)
+                owner_names.add(go_name)
+            column = to_db_name(go_name)
             row = ParsedField(name=column, type=key.type, args="NOT NULL", is_relation=False, line_number=rel.line,
                               nullable=False, primary_key=True)
             side_rows.append(row)
@@ -1167,7 +1234,7 @@ def _go_mod(go_mod: Path, root: Path) -> tuple[str, set[str]] | None:
             parts = line.split()
             if len(parts) >= 2:
                 required.add(parts[0].strip('"'))
-    return module.group(1).strip('"'), required
+    return (module.group(1) or module.group(2)).strip('"'), required
 
 
 def _walk(root: Path, max_depth: int | None = None, own_module: bool = False) -> Iterator[tuple[Path, list[str]]]:
@@ -1277,10 +1344,12 @@ def scan_gorm_models(
 
 def _module_configs(go_mods: dict[Path, tuple[str, set[str]]], modules: dict[Path, str],
                     settings: dict[Path, list[str]], files: list[_File]) -> dict[Path, _Config]:
-    """The settings each GORM module's tables are made with: those of every
-    module built into one program with it, that is, both in what one module
-    of the workspace depends on (requires or imports), itself included. Two
-    applications under one root that no module builds together keep their own."""
+    """The settings each GORM module's tables are made with. A program is
+    what a module of the workspace depends on (requires or imports), itself
+    included, when no other module's takes it in; its settings are those of
+    all its modules. A module in one program, or in several that agree,
+    takes theirs. One in programs whose settings differ (a shared ``models``
+    module) takes only its own, and the programs are named in ``differs``."""
     by_path = {path: here for here, (path, _) in go_mods.items()}
     longest_first = sorted(by_path, key=len, reverse=True)
     uses: dict[Path, set[Path]] = {
@@ -1302,11 +1371,29 @@ def _module_configs(go_mods: dict[Path, tuple[str, set[str]]], modules: dict[Pat
                     stack.append(nxt)
         return seen
 
-    programs = [closure(here) for here in go_mods]
+    closures = {here: closure(here) for here in go_mods}
+    # The largest ones: a closure inside another is part of that program.
+    programs: dict[str, set[Path]] = {}
+    for here, members in closures.items():
+        if not any(members < other for other in closures.values()) and members not in programs.values():
+            programs[go_mods[here][0]] = members
+
+    def settings_of(members: set[Path]) -> _Config:
+        return _config([text for user, texts in settings.items() if user in members for text in texts])
+
+    program_configs = {name: settings_of(members) for name, members in programs.items()}
     configs: dict[Path, _Config] = {}
     for module in modules:
-        built_with = set().union(*(p for p in programs if module in p))
-        configs[module] = _config([text for user, texts in settings.items() if user in built_with for text in texts])
+        mine = sorted(name for name, members in programs.items() if module in members)
+        distinct = {program_configs[name] == program_configs[mine[0]] for name in mine}
+        if mine and distinct == {True}:
+            config = program_configs[mine[0]]
+            configs[module] = _Config(config.singular, config.prefix, config.no_constraints, config.no_relationships,
+                                      programs=frozenset(mine))
+        else:
+            own = settings_of({module})
+            configs[module] = _Config(own.singular, own.prefix, own.no_constraints, own.no_relationships,
+                                      programs=frozenset(mine), differs=tuple(mine))
     return configs
 
 
