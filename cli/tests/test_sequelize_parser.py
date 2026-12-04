@@ -773,3 +773,33 @@ def test_redeclared_keys_direct_calls_and_named_through_models(tmp_path: Path) -
     join = _fields(models["member_roles"])
     assert join["id"].primary_key
     assert not join["MemberId"].primary_key and not join["RoleId"].primary_key
+
+
+ROUND8 = {
+    "api/package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+    "api/admin/account.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table export class Account extends Model { @Column login: string; }
+""",
+    "api/billing/account.ts": """import { Column, Model, Table } from "sequelize-typescript";
+@Table export class Account extends Model { @Column iban: string; }
+""",
+    "api/billing/index.ts": """export { Account } from "./account";
+""",
+    # The base names the billing Account through the barrel, under an alias.
+    "api/owned.ts": """import { Column, ForeignKey, Model } from "sequelize-typescript";
+import { Account as Owner } from "./billing";
+export class Owned extends Model { @ForeignKey(() => Owner) @Column ownerId: number; }
+""",
+    "api/doc.ts": """import { BelongsTo, Table } from "sequelize-typescript";
+import { Account } from "./billing/account";
+import { Owned } from "./owned";
+@Table export class Doc extends Owned { @BelongsTo(() => Account) account: Account; }
+""",
+}
+
+
+def test_named_imports_through_barrels(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND8))
+    doc = _fields(models["Doc"])
+    assert doc["ownerId"].is_relation
+    assert "accountId" not in doc

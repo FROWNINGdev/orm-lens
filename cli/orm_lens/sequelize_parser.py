@@ -624,16 +624,6 @@ class _Project:
                     stack.append((target, names[wanted]))
         return None
 
-    def module(self, f: _File, module: str) -> _File | None:
-        """The file a relative import names."""
-        if not module.startswith("."):
-            return None
-        base = Path(os.path.normpath(f.path.parent / module))
-        stem = base.with_suffix("") if base.suffix in _SOURCE_SUFFIXES else base
-        candidates = [stem.with_name(stem.name + s) for s in _SOURCE_SUFFIXES]
-        candidates += [stem / f"index{s}" for s in _SOURCE_SUFFIXES]
-        return next((self.by_path[c] for c in candidates if c in self.by_path), None)
-
     def resolve(self, f: _File, name: str) -> _Model | None:
         """The model ``name`` refers to in file ``f``: a qualified one
         (``billing.User``) through the import of its namespace, then by its
@@ -663,10 +653,10 @@ class _Project:
                 return model
         if name in f.imports:
             module, imported = f.imports[name]
-            target = self.module(f, module)
+            # The module, or what a barrel it names re-exports.
+            target = self._module_path(f.path, module)
             if target is not None:
-                local = target.exports.get(imported, imported)
-                hit = next((m for m in target.models if local in m.names), None)
+                hit = self.exported(target, imported)
                 if hit is not None:
                     return hit
             if imported not in ("default", "*"):
