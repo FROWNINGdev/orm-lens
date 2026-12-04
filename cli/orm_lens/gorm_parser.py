@@ -134,13 +134,33 @@ def plural(word: str) -> str:
     return word
 
 
+# ``inflection`` v1.0.0's singular rules, in its order; they are tried last first.
+_SINGULAR_RULES = (
+    ("s$", ""), ("(ss)$", "${1}"), ("(n)ews$", "${1}ews"), ("([ti])a$", "${1}um"),
+    ("((a)naly|(b)a|(d)iagno|(p)arenthe|(p)rogno|(s)ynop|(t)he)(sis|ses)$", "${1}sis"),
+    ("(^analy)(sis|ses)$", "${1}sis"), ("([^f])ves$", "${1}fe"), ("(hive)s$", "${1}"), ("(tive)s$", "${1}"),
+    ("([lr])ves$", "${1}f"), ("([^aeiouy]|qu)ies$", "${1}y"), ("(s)eries$", "${1}eries"), ("(m)ovies$", "${1}ovie"),
+    ("(c)ookies$", "${1}ookie"), ("(x|ch|ss|sh)es$", "${1}"), ("^(m|l)ice$", "${1}ouse"), ("(bus)(es)?$", "${1}"),
+    ("(o)es$", "${1}"), ("(shoe)s$", "${1}"), ("(cris|test)(is|es)$", "${1}is"), ("^(a)x[ie]s$", "${1}xis"),
+    ("(octop|vir)(us|i)$", "${1}us"), ("(alias|status)(es)?$", "${1}"), ("^(ox)en", "${1}"),
+    ("(vert|ind)ices$", "${1}ex"), ("(matr)ices$", "${1}ix"), ("(quiz)zes$", "${1}"), ("(database)s$", "${1}"),
+)
+
+
 def _singular(word: str) -> str:
+    """``inflection.Singular``: ``Branches`` -> ``Branch``, ``People`` -> ``Person``.
+    Each rule is tried in upper case, as written, and ignoring case."""
+    if word.lower() in _UNCOUNTABLE:
+        return word
     for single, many in _IRREGULAR:
-        if word.endswith(many):
-            return word[: -len(many)] + single
-    if word.endswith("ies"):
-        return word[:-3] + "y"
-    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+        for find, replace in ((many.upper(), single.upper()), (many.title(), single.title()), (many, single)):
+            if re.search(find + "$", word):
+                return re.sub(find + "$", replace, word)
+    for find, replace in reversed(_SINGULAR_RULES):
+        for pattern, to, flags in ((find.upper(), replace.upper(), 0), (find, replace, 0), (find, replace, re.I)):
+            if re.search(pattern, word, flags):
+                return re.sub(pattern, to.replace("${1}", r"\g<1>"), word, flags=flags)
+    return word
 
 
 # ---------------------------------------------------------------------------
@@ -256,16 +276,19 @@ def _settings(text: str) -> dict[str, str]:
 def _int(value: str) -> int | None:
     """``strconv.Atoi`` on 64 bits: ``None`` for what it rejects, superscript
     digits and numbers out of range included."""
-    if not re.fullmatch(r"[+-]?[0-9]{1,19}", value):
+    m = re.fullmatch(r"([+-]?)0*([0-9]+)", value)
+    # Leading zeros don't count: ``Atoi`` reads ``000100`` as 100.
+    if not m or len(m.group(2)) > 19:
         return None
-    number = int(value)
+    number = int(m.group(1) + m.group(2))
     return number if -(2**63) <= number < 2**63 else None
 
 
 def _gorm_tag(tag: str) -> str | None:
-    """The ``gorm:"..."`` value of a struct tag."""
+    """The ``gorm:"..."`` value of a struct tag, unquoted as
+    ``reflect.StructTag.Get`` unquotes it (``column:\\x65mail`` is ``email``)."""
     m = re.search(r'(?:^|\s)gorm:"((?:\\.|[^"\\])*)"', tag)
-    return m.group(1).replace('\\"', '"') if m else None
+    return _unquote(m.group(1)) if m else None
 
 
 def _index_clauses(tag: str) -> list[tuple[str, str]]:
@@ -1096,6 +1119,8 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
 
     on_delete = _policy(_on_delete(rel.tags), config)
     owner_names: set[str] = set()
+    # GORM adds a join field only once: a name both sides give (``TenantID``) is one column.
+    by_name: dict[str, ParsedField] = {}
     for side, option, join_names, is_owner in ((owner, "FOREIGNKEY", _names(rel.tags, "JOINFOREIGNKEY"), True),
                                                (target, "REFERENCES", _names(rel.tags, "JOINREFERENCES"), False)):
         side_keys = keys(side, option)
@@ -1111,14 +1136,17 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
                 go_name = title(join_names[i])
             if is_owner:
                 owner_names.add(go_name)
-            column = to_db_name(go_name)
-            row = ParsedField(name=column, type=key.type, args="NOT NULL", is_relation=False, line_number=rel.line,
-                              nullable=False, primary_key=True)
+            row = by_name.get(go_name)
+            if row is None:
+                row = ParsedField(name=to_db_name(go_name), type=key.type, args="NOT NULL", is_relation=False,
+                                  line_number=rel.line, nullable=False, primary_key=True)
+                by_name[go_name] = row
+                model.fields.append(row)
             side_rows.append(row)
-            model.fields.append(row)
-        if side_rows:
-            # One constraint per side, over all its columns, as for a composite key of a model.
-            first = side_rows[0]
+        # One constraint per side, over all its columns, as for a composite key of a
+        # model, held by its first column that holds no other.
+        first = next((r for r in side_rows if not r.is_relation), None)
+        if first is not None:
             first.is_relation = True
             first.related_model = names[id(side.struct)]
             first.relation_kind = "ForeignKey"

@@ -591,6 +591,60 @@ def test_programs_keep_their_own_tables(tmp_path: Path) -> None:
     )
 
 
+ROUND3 = {
+    "go.mod": GO_MOD,
+    "model/models.go": """package model
+
+type Gauge struct {
+\tID    uint   `gorm:"primaryKey"`
+\tLabel string `gorm:"size:00000000000000000000100"`
+}
+
+type Mail struct {
+\tID    uint   `gorm:"primaryKey"`
+\tEmail string `gorm:"column:\\x65mail"`
+}
+
+type Node struct {
+\tID       uint    `gorm:"primaryKey"`
+\tBranches []*Node `gorm:"many2many:node_branches"`
+}
+
+type Account struct {
+\tTenantID uint    `gorm:"primaryKey"`
+\tID       uint    `gorm:"primaryKey"`
+\tGrants   []Grant `gorm:"many2many:account_grants;joinForeignKey:TenantID,AccountID;joinReferences:TenantID,GrantID"`
+}
+
+type Grant struct {
+\tTenantID uint `gorm:"primaryKey"`
+\tID       uint `gorm:"primaryKey"`
+}
+""",
+}
+
+
+def test_tag_values_and_names_as_go_reads_them(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND3))
+    # ``Atoi`` reads past leading zeros.
+    assert _row(models["Gauge"], "label")[0] == "string(100)"
+    # ``StructTag.Get`` unquotes the value of a backquoted tag too.
+    assert [f.name for f in models["Mail"].fields] == ["id", "email"]
+    # ``inflection.Singular("Branches")`` is ``Branch``.
+    assert [f.name for f in models["node_branches"].fields] == ["node_id", "branch_id"]
+
+
+def test_join_columns_both_sides_name_are_one(tmp_path: Path) -> None:
+    join = _models(_write(tmp_path, ROUND3))["account_grants"]
+    assert [f.name for f in join.fields] == ["tenant_id", "account_id", "grant_id"]
+    assert join.meta["primaryKey"] == "tenant_id, account_id, grant_id"
+    keys = [(f.name, f.related_model, f.key_columns, f.references) for f in join.fields if f.is_relation]
+    assert keys == [
+        ("tenant_id", "Account", ("tenant_id", "account_id"), ("tenant_id", "id")),
+        ("grant_id", "Grant", ("tenant_id", "grant_id"), ("tenant_id", "id")),
+    ]
+
+
 def test_scan_workspace_and_diagram(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _write(tmp_path, SHOP)
     index = scan_workspace(str(tmp_path), include_other_orms=True)
