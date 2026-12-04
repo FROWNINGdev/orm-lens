@@ -1513,6 +1513,7 @@ _MODEL_ROOT_TAIL = re.compile(
 _DJANGO_MODEL_MODULE = re.compile(r"^django\.db\.models(\.base)?$")
 _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "solo.models": ("SingletonModel",),
+    "taggit.models": ("TagBase", "ItemBase", "TaggedItemBase", "GenericTaggedItemBase"),
     "tree_queries.models": ("TreeNode",),
     "treebeard.mp_tree": ("MP_Node",),
     "treebeard.ns_tree": ("NS_Node",),
@@ -1649,6 +1650,10 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
         _django_field("revoked", "BooleanField", "blank=True, default=False", "AbstractAPIKey"),
         _django_field("expiry_date", "DateTimeField", "blank=True, null=True", "AbstractAPIKey"),
     ),
+    ("taggit.models", "TagBase"): (
+        _django_field("name", "CharField", "max_length=100, unique=True", "TagBase"),
+        _django_field("slug", "SlugField", "max_length=100, unique=True, allow_unicode=True", "TagBase"),
+    ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
         _django_field("depth", "PositiveIntegerField", "", "MP_Node"),
@@ -1732,6 +1737,7 @@ def _abstract_bases_fields(
     """
     out: list[ParsedField] = []
     taken: set[str] = set()
+    shadowed_by_mixins: set[str] = set()
     model_key = (
         str(resolver._resolved(Path(model.file_path)))
         if resolver is not None
@@ -1770,10 +1776,23 @@ def _abstract_bases_fields(
             if is_mptt_base:
                 contributed = _django_mptt_fields(mptt_names)
             elif third_party is not None:
-                contributed = [replace(f) for f in third_party]
+                contributed = [
+                    replace(f)
+                    for f in third_party
+                    if f.inherited_from != "TagBase" or f.name not in shadowed_by_mixins
+                ]
             else:
                 contributed = [replace(f) for f in DJANGO_ABSTRACT_BASES.get(target, ())]
         elif parent is model or not _is_abstract(parent):
+            if (
+                parent is not model
+                and parent.removed_fields
+                and not _has_model_ancestry(
+                    parent, by_name, resolver, frozenset({model_key}), known_non_models
+                )
+            ):
+                # An earlier plain base can hide a TagBase field without contributing fields.
+                shadowed_by_mixins.update(parent.removed_fields)
             continue
         else:
             parent_key = (

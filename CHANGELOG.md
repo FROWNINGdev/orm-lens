@@ -76,6 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/rules/migrations.md` that do not exist; they now open
   `docs/rules/alembic.md`.
 
+- **parser: custom django-taggit tag and through models are recognized.**
+  The parser includes the inherited `TagBase` fields and respects an earlier
+  plain base that explicitly removes a field with `slug = None`.
+  Fixes #405 (#418).
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
