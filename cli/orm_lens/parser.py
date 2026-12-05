@@ -2054,6 +2054,8 @@ def _resolve_and_filter(
     for m in all_defs:
         if m.name not in is_model_name:
             continue
+        if m.base_classes in ([], ["object"]):
+            continue
         abstract_val = m.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
             continue

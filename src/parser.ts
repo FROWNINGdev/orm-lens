@@ -829,7 +829,13 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       }
     }
   }
-  return allDefs.filter((m) => isModelName.has(m.name) && !isAbstract(m));
+  return allDefs.filter(
+    (m) =>
+      isModelName.has(m.name) &&
+      m.baseClasses.length > 0 &&
+      !(m.baseClasses.length === 1 && m.baseClasses[0] === 'object') &&
+      !isAbstract(m)
+  );
 }
 
 /**
