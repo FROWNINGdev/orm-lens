@@ -418,7 +418,7 @@ def _build_body_regexes(indent: int):
         # ``a = None`` or chained ``a = b = None``; group 1 holds the targets.
         "REMOVED_RE": re.compile(
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*(?:\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*)*){ann}"
-            r"\s*=\s*None\s*(?:#.*)?$"
+            r"\s*=\s*(?:None|(?:typing\.)?cast\([^()]*,\s*None\s*,?\s*\))\s*(?:#.*)?$"
         ),
         "META_START_RE": re.compile(rf"^{w}class\s+Meta\s*(?:\([^)]*\))?\s*:"),
         "META_ITEM_RE": re.compile(
