@@ -111,3 +111,16 @@ class Config(AbstractConfig):
 `);
   assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
 });
+
+
+test('an unresolved Base-suffixed mixin is not treated as an external model root', () => {
+  const defs = collectDefs('shop/models.py', `
+class AbstractConfig(ExternalConfigurationBase):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
+});

@@ -91,16 +91,28 @@ export function resolveRelatedTail(
 const NON_MODEL_TAIL =
   /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
 
-export function looksLikeModel(baseClasses: string[]): boolean {
+export function looksLikeModel(
+  baseClasses: string[],
+  isWorkspaceDefined?: (base: string) => boolean,
+  allowMixinGuess = true
+): boolean {
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
+      return true;
+    }
+    if (/^Abstract[A-Z]/.test(tail)) {
+      if (isWorkspaceDefined?.(b)) continue;
+      return true;
+    }
+    if (/Mixin$/.test(tail)) {
+      // Abstract intermediary classes must prove model ancestry rather than
+      // being promoted by an unresolved third-party mixin name.
+      if (!allowMixinGuess || isWorkspaceDefined?.(b)) continue;
       return true;
     }
   }
@@ -882,11 +894,11 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       }
 
       // Match the Python CLI's conservative external-base heuristic: only
-      // accept known Django model roots or Base-suffixed roots, and only when
+      // accept known external Django model roots, and only when
       // the inheritance chain contains a local abstract model.
       if (
         abstract &&
-        (externalAbstractModelRoots.has(tail) || tail.endsWith('Base'))
+        (externalAbstractModelRoots.has(tail) || tail.endsWith('AbstractBase'))
       ) {
         return true;
       }
@@ -904,7 +916,11 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       fileName === 'abstract_models.py' ||
       (pathParts[pathParts.length - 2] === 'models' && fileName.endsWith('.py'));
     if (
-      looksLikeModel(model.baseClasses) ||
+      looksLikeModel(
+        model.baseClasses,
+        (base) => resolveParent(model, base) !== undefined,
+        !isAbstract(model)
+      ) ||
       (modelSource && hasUnresolvedAbstractAncestry(model))
     ) {
       isModel.add(model);

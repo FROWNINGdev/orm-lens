@@ -167,3 +167,19 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnresolvedExternalBaseTest(unittest.TestCase):
+    def test_base_suffixed_external_mixin_is_not_a_model_root(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "class AbstractConfig(ExternalConfigurationBase):\n"
+                "    class Meta:\n"
+                "        abstract = True\n\n"
+                "class Config(AbstractConfig):\n"
+                "    name = models.CharField(max_length=100)\n",
+            )
+            index = scan_workspace(str(root))
+            self.assertEqual([m.name for app in index.apps for m in app.models], [])

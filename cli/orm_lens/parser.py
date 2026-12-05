@@ -757,6 +757,7 @@ def _looks_like_model(
     base_classes: list[str],
     is_workspace_defined: Callable[[str], bool] | None = None,
     is_model_root: Callable[[str], bool] | None = None,
+    allow_mixin_guess: bool = True,
 ) -> bool:
     """Does a base list identify a Django model from its names alone?
 
@@ -791,7 +792,9 @@ def _looks_like_model(
                 continue
             return True
         if re.search(r"Mixin$", tail):
-            if is_workspace_defined is not None and is_workspace_defined(b):
+            if not allow_mixin_guess or (
+                is_workspace_defined is not None and is_workspace_defined(b)
+            ):
                 continue
             return True
     return False
@@ -2036,14 +2039,11 @@ def _has_unresolved_external_abstract_ancestry(
             "GenericUUIDTaggedItemBase",  # django-taggit
             "TaggedItemBase",  # django-taggit
         }
-        # A local abstract class can wrap an external abstract base that is
-        # unavailable to the static scanner. Names ending in "Base" are a
-        # useful conservative signal (unlike arbitrary unresolved mixins).
-        # Keep the explicit model roots above for external classes whose names
-        # do not carry that suffix.
+        # Keep this list explicit: broad suffix-based inference can promote
+        # unrelated external mixins to Django models.
         if abstract_ancestor and (
             external_base in external_abstract_roots
-            or external_base.endswith("Base")
+            or external_base.endswith("AbstractBase")
         ):
             return True
         if known:
@@ -2125,6 +2125,7 @@ def _resolve_and_filter(
             is_model_root=functools.partial(resolver.is_model_root, Path(m.file_path))
             if resolver is not None
             else None,
+            allow_mixin_guess=not _is_abstract(m),
         )
         or (
             resolver is not None
