@@ -832,31 +832,37 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
  * locally. Mirrors `_resolve_and_filter` in cli/orm_lens/parser.py; the
  * two must stay in step or the sidebar and the CLI disagree about a schema.
  */
-export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
+export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[] = []): ParsedModel[] {
   attachInheritedFields(allDefs);
 
   const isTestModule = (model: ParsedModel): boolean => {
-    const parts = model.filePath.replace(/\\/g, '/').toLowerCase().split('/');
-    const file = parts[parts.length - 1] ?? '';
+    const normalized = model.filePath.replace(/\\/g, '/');
+    const file = normalized.split('/').pop()?.toLowerCase() ?? '';
     if (
       file === 'tests.py' ||
-      /^test_.*\.py$/.test(file) ||
-      /_test\.py$/.test(file)
+      /^test_.*\\.py$/.test(file) ||
+      /_test\\.py$/.test(file)
     ) {
       return true;
     }
 
-    // Test packages can contain real Django sample apps (for example,
-    // tests/sample_shop/models.py). Match the Python CLI: exclude conventional
-    // test modules and explicitly test-only fixture classes, not every model
-    // merely because its app lives below a tests/ directory.
+    // Only directories inside the workspace count as test packages.
+    const absolute = path.resolve(model.filePath);
+    const roots = workspaceRoots
+      .map((root) => path.resolve(root))
+      .filter((root) => isInside(path.dirname(absolute), root))
+      .sort((left, right) => right.length - left.length);
+    const relative = roots.length
+      ? path.relative(roots[0], absolute).replace(/\\\\/g, '/')
+      : path.basename(absolute);
+    const parts = relative.toLowerCase().split('/');
     const inTestPackage = parts.slice(0, -1).some(
       (part) => part === 'tests' || part === 'testing'
     );
+    // A name prefix alone is not fixture evidence: Testimonial is a valid model.
     const name = model.name.toLowerCase();
     return inTestPackage && (
-      name.startsWith('test') ||
-      name.includes('testmodel') ||
+      name.startsWith('testmodel') ||
       name.endsWith('fixture')
     );
   };
@@ -1368,7 +1374,7 @@ export async function scanWorkspace(
     )
   );
 
-  for (const model of resolveAndFilter(allDefs)) {
+  for (const model of resolveAndFilter(allDefs, folders.filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath))) {
     const { dir: appDir, name: appName } = appDirFor(model.filePath);
     let app = appMap.get(appDir);
     if (!app) {
