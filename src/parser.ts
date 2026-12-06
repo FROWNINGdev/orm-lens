@@ -89,20 +89,22 @@ export function resolveRelatedTail(
  * recognised. Mirrors `_looks_like_model` in cli/orm_lens/parser.py.
  */
 const NON_MODEL_TAIL =
-  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
+  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
+  // An excluded name only beats the Mixin / Abstract* guesses; it must not
+  // beat a real model base such as models.Model.
+  const excluded = baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''));
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
       return true;
     }
+    if (!excluded && (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail))) return true;
   }
   return false;
 }
@@ -845,14 +847,43 @@ export function parseModelsFile(filePath: string, content: string): ParsedModel[
   return resolveAndFilter(collectDefs(filePath, content));
 }
 
+function isAppDir(dir: string): boolean {
+  try {
+    if (fs.statSync(path.join(dir, 'migrations')).isDirectory()) return true;
+  } catch {
+    // No migrations directory; apps.py is the other Django app marker.
+  }
+  return fs.existsSync(path.join(dir, 'apps.py'));
+}
+
+function modelsParent(fsPath: string): string | null {
+  let current = path.dirname(fsPath);
+  for (;;) {
+    if (path.basename(current) === 'models') return path.dirname(current);
+    const up = path.dirname(current);
+    // Stop at the first directory that is not a package. Another folder named
+    // models/ higher in the tree must not merge unrelated apps.
+    if (up === current || !fs.existsSync(path.join(current, '__init__.py'))) return null;
+    current = up;
+  }
+}
+
 function appDirFor(fsPath: string): { dir: string; name: string } {
   const parent = path.dirname(fsPath);
-  const parentName = path.basename(parent);
-  if (parentName === 'models') {
-    const grand = path.dirname(parent);
-    return { dir: grand, name: path.basename(grand) };
+  const start = path.basename(parent) === 'models' ? path.dirname(parent) : parent;
+  // Match the CLI's _app_dir_for: prefer an app marker found walking up, but
+  // fall back to the directory above the enclosing models/ package so nested
+  // modules stay with their siblings even without apps.py or migrations/.
+  const fallback = modelsParent(fsPath) ?? start;
+  let current = start;
+  while (!isAppDir(current)) {
+    const up = path.dirname(current);
+    if (up === current || !fs.existsSync(path.join(up, '__init__.py'))) {
+      return { dir: fallback, name: path.basename(fallback) };
+    }
+    current = up;
   }
-  return { dir: parent, name: parentName };
+  return { dir: current, name: path.basename(current) };
 }
 
 // Convert a "**/name/**" style glob prefix/segment into a simple test.
@@ -946,8 +977,12 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         results.push(full);
         continue;
       }
-      // models/<something>.py — the split-package layout.
-      if (path.basename(dir) === 'models' && entry.name.endsWith('.py')) {
+      // Any module below a models/ folder is a model source, not just its
+      // direct children: PostHog keeps models in models/team/team.py. Include
+      // the root's own name so a workspace opened at models/ keeps its files.
+      const relParts = rel.split('/').filter(Boolean);
+      const dirParts = [path.basename(root), ...relParts.slice(0, -1)];
+      if (dirParts.includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }
@@ -1140,20 +1175,26 @@ export async function scanWorkspace(
   // Primary path: ask VS Code's file index. Fast when it's warm, honours
   // user files.exclude, works for multi-root workspaces.
   const results = await Promise.all(
-    folders.flatMap((folder) => [
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/models/*.py'),
-        excludePattern
-      ),
-    ])
+    folders.flatMap((folder) => {
+      const patterns = [
+        '**/{models,abstract_models}.py',
+        '{models,abstract_models}.py',
+        '**/models/*.py',
+        '**/models/**/*.py',
+      ];
+      // RelativePattern matches below its base. A workspace opened at the
+      // models/ folder has no "models" segment under it, so nested modules
+      // also need a plain recursive query.
+      if (path.basename(folder.uri.fsPath) === 'models') {
+        patterns.push('**/*.py');
+      }
+      return patterns.map((pattern) =>
+        vscode.workspace.findFiles(
+          new vscode.RelativePattern(folder, pattern),
+          excludePattern
+        )
+      );
+    })
   );
   const seen = new Set<string>();
   const uris: vscode.Uri[] = [];
