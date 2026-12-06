@@ -81,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain base that explicitly removes a field with `slug = None`.
   Fixes #405 (#418).
 
+- **parser: models in sub-packages below `models/` are scanned.** Both
+  parsers opened only files directly inside a `models/` folder, so PostHog's
+  `models/team/team.py` and Plane's `db/models/integration/` were invisible
+  and drift reported their tables as stale. The search for an enclosing
+  `models/` package stops at the first directory that is not a package, so
+  apps under an unrelated folder named `models` keep their own labels. An
+  excluded helper base such as `Handler` no longer hides an explicit
+  `models.Model` base. Fixes #399 (#435).
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
@@ -143,11 +152,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ParentalKey` without `on_delete` defaults to `CASCADE`, as django-modelcluster
   does. The Wagtail golden snapshot gains the one `ParentalKey` it was missing.
   Fixes #458 (#471).
-
-- Parser (`cli/orm_lens/_paths.py`, `src/parser.ts`): stop the search for an
-  enclosing `models/` package at the first directory that is not a package.
-  Apps under an unrelated folder named `models` keep their own labels instead
-  of merging into one (#399).
 
 ## [0.22.8] - 2026-12-01
 
