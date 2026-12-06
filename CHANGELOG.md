@@ -77,6 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **drift: helper-module operation lookups follow the binding Python runs.**
+  A helper class later replaced by a function is no longer treated as
+  structural. Lookups are cached by the migration's resolved directory,
+  imports inside constant module-level blocks are collected, an imported
+  `AddField` is resolved before the name shortcut, a later import replaces an
+  earlier local class, and an absolute import with more than one defining
+  module stays unresolved. (#491).
+
 - **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
   DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
   `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
