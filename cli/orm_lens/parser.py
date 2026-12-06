@@ -2130,6 +2130,7 @@ def _resolve_and_filter(
             path = resolver._resolved(path)
         return str(path), model.name, model.line_number
 
+    ancestry_cache: dict[tuple[tuple[str, str], bool], bool] = {}
     is_model_ids = {
         model_identity(m)
         for m in candidates
@@ -2147,7 +2148,9 @@ def _resolve_and_filter(
                 Path(m.file_path).name in MODEL_SOURCE_FILES
                 or Path(m.file_path).parent.name == "models"
             )
-            and _has_unresolved_external_abstract_ancestry(m, resolver)
+            and _has_unresolved_external_abstract_ancestry(
+                m, resolver, completed=ancestry_cache
+            )
         )
     }
 
