@@ -91,16 +91,30 @@ export function resolveRelatedTail(
 const NON_MODEL_TAIL =
   /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
 
-export function looksLikeModel(baseClasses: string[]): boolean {
+export function looksLikeModel(
+  baseClasses: string[],
+  isWorkspaceDefined?: (base: string) => boolean,
+  allowMixinGuess = true,
+  isModelRoot?: (base: string) => boolean
+): boolean {
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
+    if (isModelRoot?.(b)) return true;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
+      return true;
+    }
+    if (/^Abstract[A-Z]/.test(tail)) {
+      if (isWorkspaceDefined?.(b)) continue;
+      return true;
+    }
+    if (/Mixin$/.test(tail)) {
+      // Abstract intermediary classes must prove model ancestry rather than
+      // being promoted by an unresolved third-party mixin name.
+      if (!allowMixinGuess || isWorkspaceDefined?.(b)) continue;
       return true;
     }
   }
@@ -742,15 +756,16 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
  */
 function abstractBasesFields(
   model: ParsedModel,
-  byName: Map<string, ParsedModel>,
+  resolveParent: (model: ParsedModel, base: string) => ParsedModel | undefined,
   stack: readonly string[] = []
 ): ParsedField[] {
   const out: ParsedField[] = [];
   const taken = new Set<string>();
   for (const base of model.baseClasses) {
     const tail = base.split('.').pop() ?? '';
-    if (stack.includes(tail)) continue;
-    const parent = byName.get(tail);
+    const parentKey = `${path.resolve(model.filePath)}:${model.lineNumber}:${tail}`;
+    if (stack.includes(parentKey)) continue;
+    const parent = resolveParent(model, base);
     let contributed: ParsedField[];
     if (!parent) {
       contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
@@ -759,7 +774,7 @@ function abstractBasesFields(
     } else {
       const hidden = new Set([...parent.fields.map((f) => f.name), ...(parent.removedFields ?? [])]);
       contributed = [
-        ...abstractBasesFields(parent, byName, [...stack, tail]).filter((f) => !hidden.has(f.name)),
+        ...abstractBasesFields(parent, resolveParent, [...stack, parentKey]).filter((f) => !hidden.has(f.name)),
         ...parent.fields.map((f) => ({
           ...f,
           inheritedFrom: f.inheritedFrom ?? parent.name,
@@ -784,15 +799,25 @@ function abstractBasesFields(
  * exactly as an override does in Django.
  */
 function attachInheritedFields(allDefs: ParsedModel[]): void {
-  const byName = new Map<string, ParsedModel>();
-  for (const m of allDefs) {
-    // First definition wins when two files declare the same class name; the
-    // parser has no import graph to disambiguate with.
-    if (!byName.has(m.name)) byName.set(m.name, m);
+  const byName = new Map<string, ParsedModel[]>();
+  for (const model of allDefs) {
+    const matches = byName.get(model.name) ?? [];
+    matches.push(model);
+    byName.set(model.name, matches);
   }
-  for (const m of allDefs) {
-    const own = new Set([...m.fields.map((f) => f.name), ...(m.removedFields ?? [])]);
-    m.inheritedFields = abstractBasesFields(m, byName).filter((f) => !own.has(f.name));
+  const resolveParent = (model: ParsedModel, base: string): ParsedModel | undefined => {
+    const tail = base.split('.').pop() ?? '';
+    const matches = byName.get(tail) ?? [];
+    const sameFile = matches
+      .filter((candidate) => candidate.filePath === model.filePath && candidate.lineNumber < model.lineNumber)
+      .sort((a, b) => b.lineNumber - a.lineNumber);
+    if (sameFile.length) return sameFile[0];
+    const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
+    return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
+  };
+  for (const model of allDefs) {
+    const own = new Set([...model.fields.map((f) => f.name), ...(model.removedFields ?? [])]);
+    model.inheritedFields = abstractBasesFields(model, resolveParent).filter((f) => !own.has(f.name));
   }
 }
 
@@ -810,28 +835,186 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
  * locally. Mirrors `_resolve_and_filter` in cli/orm_lens/parser.py; the
  * two must stay in step or the sidebar and the CLI disagree about a schema.
  */
-export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
+export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[] = []): ParsedModel[] {
   attachInheritedFields(allDefs);
-  const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses)).map((m) => m.name)
-  );
+
+  const isTestModule = (model: ParsedModel): boolean => {
+    const normalized = model.filePath.replace(/\\/g, '/');
+    const file = normalized.split('/').pop()?.toLowerCase() ?? '';
+    if (
+      file === 'tests.py' ||
+      /^test_.*\\.py$/.test(file) ||
+      /_test\\.py$/.test(file)
+    ) {
+      return true;
+    }
+
+    // Only directories inside the workspace count as test packages.
+    const absolute = path.resolve(model.filePath);
+    const roots = workspaceRoots
+      .map((root) => path.resolve(root))
+      .filter((root) => isInside(path.dirname(absolute), root))
+      .sort((left, right) => right.length - left.length);
+    const relative = roots.length
+      ? path.relative(roots[0], absolute).replace(/\\\\/g, '/')
+      : path.basename(absolute);
+    const parts = relative.toLowerCase().split('/');
+    const inTestPackage = parts.slice(0, -1).some(
+      (part) => part === 'tests' || part === 'testing'
+    );
+    // A name prefix alone is not fixture evidence: Testimonial is a valid model.
+    const name = model.name.toLowerCase();
+    return inTestPackage && (
+      name.startsWith('testmodel') ||
+      name.endsWith('fixture')
+    );
+  };
+
+  const candidates = allDefs.filter((m) => !isTestModule(m));
+  const byName = new Map<string, ParsedModel[]>();
+  for (const model of candidates) {
+    const matches = byName.get(model.name) ?? [];
+    matches.push(model);
+    byName.set(model.name, matches);
+  }
+
+  const resolveParent = (model: ParsedModel, base: string): ParsedModel | undefined => {
+    const tail = base.split('.').pop() ?? '';
+    const matches = byName.get(tail) ?? [];
+    const sameFile = matches
+      .filter((candidate) => candidate.filePath === model.filePath && candidate.lineNumber < model.lineNumber)
+      .sort((a, b) => b.lineNumber - a.lineNumber);
+    if (sameFile.length) return sameFile[0];
+
+    // Follow an explicit import before using app/name heuristics. The
+    // workspace scan already collected imported model modules; match their
+    // source path so two same-named Base classes cannot be confused.
+    try {
+      const imports = parseImports(fs.readFileSync(model.filePath, 'utf-8'));
+      const binding = imports.get(tail);
+      if (binding?.name) {
+        const module = binding.module;
+        const dots = module.length - module.replace(/^\\.+/, '').length;
+        const parts = module.slice(dots).split('.').filter(Boolean);
+        let baseDir = path.dirname(path.resolve(model.filePath));
+        for (let i = 1; i < dots; i++) baseDir = path.dirname(baseDir);
+        const relative = path.resolve(baseDir, ...parts);
+        const candidates = [
+          relative + '.py',
+          path.join(relative, '__init__.py'),
+        ];
+        // Absolute imports are rooted at a workspace folder, not beside the
+        // importing file. Try each workspace root before name-based fallback.
+        if (dots === 0) {
+          for (const root of workspaceRoots) {
+            const rooted = path.resolve(root, ...parts);
+            candidates.push(rooted + '.py', path.join(rooted, '__init__.py'));
+          }
+        }
+        const imported = allDefs.find((candidate) =>
+          candidates.includes(path.resolve(candidate.filePath)) &&
+          candidate.name === binding.name
+        );
+        if (imported) return imported;
+      }
+    } catch {
+      // Parsing an unavailable source file must not prevent conservative fallback.
+    }
+
+    // Prefer a same-app definition only when it is unique; otherwise an
+    // ambiguous name must remain unresolved rather than selecting the wrong app.
+    const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
+    return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const externalAbstractModelRoots = new Set([
+    'TimeStampedEditableModel', // openwisp-utils
+    'UUIDModel', // openwisp-utils
+    'TagBase', // django-taggit
+    'GenericUUIDTaggedItemBase', // django-taggit
+    'TaggedItemBase' // django-taggit
+  ]);
+
+  const hasUnresolvedAbstractAncestry = (
+    model: ParsedModel,
+    seen: Set<ParsedModel> = new Set(),
+    hasAbstractAncestor = false
+  ): boolean => {
+    if (seen.has(model)) return false;
+    seen.add(model);
+    const abstract = hasAbstractAncestor || isAbstract(model);
+    for (const base of model.baseClasses) {
+      const tail = base.split('.').pop() ?? '';
+      if (tail === 'object') continue;
+      const parent = resolveParent(model, base);
+      if (parent) {
+        // Each base branch gets its own ancestry path. A shared parent reached
+        // through one branch must not suppress a later abstract path.
+        if (hasUnresolvedAbstractAncestry(parent, new Set(seen), abstract)) return true;
+        continue;
+      }
+
+      // Match the Python CLI's conservative external-base heuristic: only
+      // accept known external Django model roots, and only when
+      // the inheritance chain contains a local abstract model.
+      if (
+        abstract &&
+        (externalAbstractModelRoots.has(tail) || tail.endsWith('AbstractBase'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isModel = new Set<ParsedModel>();
+  for (const model of candidates) {
+    const normalizedPath = model.filePath.replace(/\\/g, '/');
+    const pathParts = normalizedPath.split('/');
+    const fileName = pathParts[pathParts.length - 1] ?? '';
+    const modelSource =
+      fileName === 'models.py' ||
+      fileName === 'abstract_models.py' ||
+      (pathParts[pathParts.length - 2] === 'models' && fileName.endsWith('.py'));
+    if (
+      looksLikeModel(
+        model.baseClasses,
+        (base) => resolveParent(model, base) !== undefined,
+        !isAbstract(model),
+        (base) => {
+          try {
+            const tail = base.split('.').pop() ?? '';
+            const binding = parseImports(fs.readFileSync(model.filePath, 'utf-8')).get(tail);
+            return binding?.name === 'PermissionsMixin' &&
+              binding.module === 'django.contrib.auth.models';
+          } catch {
+            return false;
+          }
+        }
+      ) ||
+      (modelSource && hasUnresolvedAbstractAncestry(model))
+    ) {
+      isModel.add(model);
+    }
+  }
+
   let changed = true;
   while (changed) {
     changed = false;
-    for (const m of allDefs) {
-      if (isModelName.has(m.name)) continue;
-      for (const b of m.baseClasses) {
-        if (isModelName.has(b.split('.').pop() ?? '')) {
-          isModelName.add(m.name);
-          changed = true;
-          break;
-        }
+    for (const model of candidates) {
+      if (isModel.has(model)) continue;
+      if (model.baseClasses.some((base) => {
+        const parent = resolveParent(model, base);
+        return parent !== undefined && isModel.has(parent);
+      })) {
+        isModel.add(model);
+        changed = true;
       }
     }
   }
-  return allDefs.filter((m) => isModelName.has(m.name) && !isAbstract(m));
-}
 
+  return allDefs.filter((m) => isModel.has(m) && !isAbstract(m));
+}
 /**
  * Parse a single models.py-style file. Returns 0..N Django model classes.
  *
@@ -1212,7 +1395,7 @@ export async function scanWorkspace(
     )
   );
 
-  for (const model of resolveAndFilter(allDefs)) {
+  for (const model of resolveAndFilter(allDefs, folders.filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath))) {
     const { dir: appDir, name: appName } = appDirFor(model.filePath);
     let app = appMap.get(appDir);
     if (!app) {

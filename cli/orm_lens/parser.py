@@ -762,6 +762,7 @@ def _looks_like_model(
     base_classes: list[str],
     is_workspace_defined: Callable[[str], bool] | None = None,
     is_model_root: Callable[[str], bool] | None = None,
+    allow_mixin_guess: bool = True,
 ) -> bool:
     """Does a base list identify a Django model from its names alone?
 
@@ -796,7 +797,9 @@ def _looks_like_model(
                 continue
             return True
         if re.search(r"Mixin$", tail):
-            if is_workspace_defined is not None and is_workspace_defined(b):
+            if not allow_mixin_guess or (
+                is_workspace_defined is not None and is_workspace_defined(b)
+            ):
                 continue
             return True
     return False
@@ -823,9 +826,14 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
         dropped: dict[str, list[str]] = {}
         defs = _collect_defs(file_path, content, non_models, keep=keep, dropped=dropped)
         resolver = _WorkspaceResolver(p.parent, ())
+        definitions: dict[str, list[ParsedModel]] = {}
+        for definition in defs:
+            definitions.setdefault(definition.name, []).append(definition)
         entry = _ModuleEntry(
             {d.name: d for d in defs},
+            {name: tuple(items) for name, items in definitions.items()},
             _parse_imports(content),
+            tuple(module for _, module in _star_imports(str(path), content)),
             frozenset(non_models),
         )
         resolver.loaded[p] = entry
@@ -1520,6 +1528,7 @@ _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "treebeard.al_tree": ("AL_Node",),
     "django_softdelete.models": ("SoftDeleteModel",),
     "rest_framework_api_key.models": ("AbstractAPIKey",),
+    "django.contrib.auth.models": ("PermissionsMixin",),
 }
 
 
@@ -1752,7 +1761,7 @@ def _abstract_bases_fields(
         is_mptt_base = False
         third_party: tuple[ParsedField, ...] | None = None
         known, parent = (
-            resolver.lookup(model_path, base)
+            resolver.lookup(model_path, base, model.line_number)
             if resolver is not None
             else (False, None)
         )
@@ -1893,7 +1902,9 @@ def _attach_inherited_index_options(
 
     def resolved_base(model: ParsedModel, reference: str) -> ParsedModel | None:
         if resolver is not None:
-            parent = resolver.resolve(Path(model.file_path), reference)
+            parent = resolver.resolve(
+                Path(model.file_path), reference, before_line=model.line_number
+            )
         else:
             parent = _pick_base(by_name.get(reference, []), model)
         if parent is None:
@@ -1996,6 +2007,88 @@ def _attach_inherited_index_options(
                     model.inherited_index_options.setdefault(option, ancestor.meta[option])
 
 
+def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
+    """Identify test-only model fixtures without excluding legitimate test apps.
+
+    Some projects deliberately define reusable Django models in a test package
+    (for example Saleor’s tests/models.py). Exclude conventional test modules
+    by filename, and exclude model-like fixtures in test packages only when
+    their class name explicitly marks them as test scaffolding.
+    """
+    path = Path(model.file_path)
+    file_name = path.name.lower()
+    if (
+        file_name == "tests.py"
+        or file_name.startswith("test_")
+        or file_name.endswith("_test.py")
+    ):
+        return True
+
+    relative = path
+    if resolver is not None:
+        try:
+            relative = path.resolve().relative_to(resolver.root)
+        except ValueError:
+            pass
+    parts = [part.lower() for part in relative.parts[:-1]]
+    in_test_package = any(part in {"tests", "testing"} for part in parts)
+    name = model.name.lower()
+    # Do not exclude legitimate model names such as Testimonial.
+    return in_test_package and (
+        name.startswith("testmodel")
+        or name.endswith("fixture")
+    )
+def _has_unresolved_external_abstract_ancestry(
+    model: ParsedModel,
+    resolver: _WorkspaceResolver,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+    abstract_ancestor: bool = False,
+    completed: dict[tuple[tuple[str, str], bool], bool] | None = None,
+) -> bool:
+    """Recognize models whose abstract base chain ends outside the workspace."""
+    if completed is None:
+        completed = {}
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    state = (key, abstract_ancestor or _is_abstract(model))
+    if key in seen:
+        return False
+    if state in completed:
+        return completed[state]
+
+    next_seen = seen | {key}
+    has_abstract = state[1]
+    for base in model.base_classes:
+        if base == "object":
+            continue
+        known, parent = resolver.lookup(path, base, model.line_number)
+        if parent is not None:
+            if _has_unresolved_external_abstract_ancestry(
+                parent, resolver, next_seen, has_abstract, completed
+            ):
+                completed[state] = True
+                return True
+            continue
+        if known:
+            continue
+        external_base = base.split(".")[-1]
+        external_abstract_roots = {
+            "TimeStampedEditableModel",  # openwisp-utils
+            "UUIDModel",  # openwisp-utils
+            "TagBase",  # django-taggit
+            "GenericUUIDTaggedItemBase",  # django-taggit
+            "TaggedItemBase",  # django-taggit
+        }
+        if has_abstract and (
+            external_base in external_abstract_roots
+            or external_base.endswith("AbstractBase")
+        ):
+            completed[state] = True
+            return True
+
+    completed[state] = False
+    return False
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -2036,49 +2129,147 @@ def _resolve_and_filter(
         known_def_names = {m.name for m in all_defs}
 
         def is_workspace_defined(model: ParsedModel, base: str) -> bool:
-            found, target_def = resolver.lookup(Path(model.file_path), base)
+            found, target_def = resolver.lookup(Path(model.file_path), base, model.line_number)
             return bool(
                 found
                 and (target_def is None or target_def.name in known_def_names)
             )
 
-    is_model_name = {
-        m.name
-        for m in all_defs
+    # Exclude conventional test modules before resolving inheritance. A
+    # fixture with the same name as a production model must not seed or
+    # inherit model identity.
+    candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
+
+    # Sample apps under tests/ are real Django apps in their own right. Keep
+    # their concrete models separate from production models, even when class
+    # names match (e.g. OpenWISP's tests/openwisp2/sample_config).
+    def model_identity(model: ParsedModel) -> tuple[str, str, int]:
+        # The resolver parses imported modules independently from the main
+        # workspace collection. The same source class can therefore be
+        # represented by two ParsedModel objects; object id would lose valid
+        # descendants (notably proxy models). File + class keeps identity
+        # per definition without conflating same-named classes elsewhere.
+        path = Path(model.file_path)
+        if resolver is not None:
+            path = resolver._resolved(path)
+        return str(path), model.name, model.line_number
+
+    ancestry_cache: dict[tuple[tuple[str, str], bool], bool] = {}
+    is_model_ids = {
+        model_identity(m)
+        for m in candidates
         if _looks_like_model(
             m.base_classes,
             functools.partial(is_workspace_defined, m),
             is_model_root=functools.partial(resolver.is_model_root, Path(m.file_path))
             if resolver is not None
             else None,
+            allow_mixin_guess=not _is_abstract(m),
+        )
+        or (
+            resolver is not None
+            and (
+                Path(m.file_path).name in MODEL_SOURCE_FILES
+                or Path(m.file_path).parent.name == "models"
+            )
+            and _has_unresolved_external_abstract_ancestry(
+                m, resolver, completed=ancestry_cache
+            )
         )
     }
-    resolved_bases = {
-        id(m): [_resolved_base_name(m, b, resolver) for b in m.base_classes]
-        for m in all_defs
-    }
+
+    # Django registers classes from modules explicitly star-imported by
+    # models.py. Keep those classes when a base is an unresolved get_model()
+    # binding but the importing models.py defines a same-named local model.
+    # This preserves #341's Oscar proxies without using workspace-wide name
+    # matching, which can confuse unrelated same-named classes (#379).
+    if resolver is not None:
+        imported_by_models: dict[Path, _ModuleEntry] = {}
+        for source in candidates:
+            source_path = resolver._resolved(Path(source.file_path))
+            if source_path.name != "models.py" or source_path in imported_by_models:
+                continue
+            entry = resolver.load(source_path)
+            if entry is not None:
+                imported_by_models[source_path] = entry
+
+        for source_path, entry in imported_by_models.items():
+            try:
+                content = source_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for _, module in _star_imports(str(source_path), content):
+                for imported_path in _module_files(module, str(source_path), resolver.root):
+                    imported_path = resolver._resolved(imported_path)
+                    # This fallback is specifically for django-oscar's
+                    # get_model()-based proxy modules. Applying it to every
+                    # star import can invent unrelated models (e.g. Wagtail.Workflow).
+                    try:
+                        imported_content = imported_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "oscar.core.loading" not in imported_content:
+                        continue
+                    imported_entry = resolver.load(imported_path)
+                    if imported_entry is None:
+                        continue
+                    for imported in candidates:
+                        if resolver._resolved(Path(imported.file_path)) != imported_path:
+                            continue
+                        for base in imported.base_classes:
+                            known, parent = resolver.lookup(Path(imported.file_path), base)
+                            target = (
+                                resolver.lookup(imported_path, base)[1]
+                                if base.split(".")[-1] in imported_entry.model_refs
+                                else None
+                            )
+                            if (
+                                parent is None
+                                and not known
+                                and target is not None
+                                and model_identity(target) in is_model_ids
+                            ):
+                                is_model_ids.add(model_identity(imported))
+                    if imported_path.is_file():
+                        break
+
+    by_name: dict[str, list[ParsedModel]] = {}
+    for definition in candidates:
+        by_name.setdefault(definition.name, []).append(definition)
+
+    def resolved_parents(model: ParsedModel) -> list[ParsedModel]:
+        parents = []
+        for base in model.base_classes:
+            parent = (
+                resolver.resolve(Path(model.file_path), base, before_line=model.line_number)
+                if resolver is not None
+                else _pick_base(by_name.get(base.split(".")[-1], []), model)
+            )
+            if parent is not None:
+                parents.append(parent)
+        return parents
+
     changed = True
     while changed:
         changed = False
-        for m in all_defs:
-            if m.name in is_model_name:
+        for model in candidates:
+            identity = model_identity(model)
+            if identity in is_model_ids:
                 continue
-            for target in resolved_bases[id(m)]:
-                if target in is_model_name:
-                    is_model_name.add(m.name)
-                    changed = True
-                    break
+            if any(model_identity(parent) in is_model_ids for parent in resolved_parents(model)):
+                is_model_ids.add(identity)
+                changed = True
 
     result: list[ParsedModel] = []
-    for m in all_defs:
-        if m.name not in is_model_name:
+    for model in all_defs:
+        if model_identity(model) not in is_model_ids:
             continue
-        abstract_val = m.meta.get("abstract", "").strip()
+        abstract_val = model.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
             continue
-        result.append(m)
-    return result
+        result.append(model)
 
+    return result
 
 _FROM_IMPORT_RE = re.compile(
     r"^[ \t]*from[ \t]+(\.+[\w.]*|[\w.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n]*))",
@@ -2169,7 +2360,9 @@ class _ModuleEntry:
     """Parsed module contents used to resolve base names."""
 
     defs: dict[str, ParsedModel]
+    definitions: dict[str, tuple[ParsedModel, ...]]
     imports: dict[str, tuple[str, str | None]]
+    star_imports: tuple[str, ...]
     non_models: frozenset[str]
     model_refs: dict[str, tuple[str, str]] = dataclass_field(default_factory=dict)
     """Names bound by ``get_model``, to ``(app_label, lowercased model name)``."""
@@ -2197,7 +2390,7 @@ class _WorkspaceResolver:
         self.loaded: dict[Path, _ModuleEntry | None] = {}
         self._resolved_paths: dict[Path, Path] = {}
         self._lookups: dict[
-            tuple[Path, str], tuple[bool, ParsedModel | None]
+            tuple[Path, str, int | None], tuple[bool, ParsedModel | None]
         ] = {}
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
@@ -2257,13 +2450,15 @@ class _WorkspaceResolver:
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
             defs: dict[str, ParsedModel] = {}
+            definitions: dict[str, list[ParsedModel]] = {}
             non_models: set[str] = set()
             # A SQLAlchemy base (``class CoreModel(Model)`` on
             # Flask-AppBuilder) must not turn its importers into Django models.
             if not is_sqlalchemy_only_source(content):
                 keep = self._keep.get(path, ())
                 for d in _collect_defs(str(path), content, non_models, keep=keep):
-                    defs.setdefault(d.name, d)
+                    defs[d.name] = d
+                    definitions.setdefault(d.name, []).append(d)
         except Exception:
             return None
         model_refs = {
@@ -2271,20 +2466,20 @@ class _WorkspaceResolver:
             for m in _GET_MODEL_RE.finditer(content)
         }
         entry = _ModuleEntry(
-            defs, _parse_imports(content), frozenset(non_models), model_refs
+            defs,
+            {name: tuple(items) for name, items in definitions.items()},
+            _parse_imports(content),
+            tuple(module for _, module in _star_imports(str(path), content)),
+            frozenset(non_models),
+            model_refs,
         )
         self.loaded[path] = entry
         return entry
 
     def _lookup(
-        self, path: Path, base: str, hops: int = 0
+        self, path: Path, base: str, hops: int = 0, before_line: int | None = None
     ) -> tuple[bool, ParsedModel | None]:
-        """Resolve ``base`` from ``path`` to ``(workspace_defined, def)``.
-
-        ``workspace_defined`` is true when the name resolves to *any* class in
-        the workspace, including one ``_collect_defs`` dropped as a known
-        non-model (a QuerySet/Manager mixin); ``def`` is then ``None``.
-        """
+        """Resolve a visible local/imported binding to its workspace definition."""
         entry = self.load(path)
         if entry is None or hops > _MAX_IMPORT_HOPS:
             return False, None
@@ -2292,19 +2487,33 @@ class _WorkspaceResolver:
         *qual, name = base.split(".")
         if not qual:
             if name in defs:
-                return True, defs[name]
-            if name in non_models:
-                return True, None
-            if name in entry.model_refs:
-                model = self.models_by_label.get(entry.model_refs[name])
-                return model is not None, model
-            target = imports.get(name)
-            if target is None or target[1] is None:
-                return False, None
-            module, name = target[0], target[1]
+                if before_line is None:
+                    return True, defs[name]
+                visible = [d for d in entry.definitions.get(name, ()) if d.line_number < before_line]
+                if visible:
+                    return True, max(visible, key=lambda d: d.line_number)
+                target = imports.get(name)
+                if target is None or target[1] is None:
+                    return False, None
+                module, name = target
+            else:
+                if name in non_models:
+                    return True, None
+                if name in entry.model_refs:
+                    model = self.models_by_label.get(entry.model_refs[name])
+                    return model is not None, model
+                target = imports.get(name)
+                if target is None:
+                    for star_module in entry.star_imports:
+                        for candidate in _module_files(star_module, str(path), self.root):
+                            found = self._lookup(candidate, name, hops + 1)
+                            if found[0]:
+                                return found
+                    return False, None
+                if target[1] is None:
+                    return False, None
+                module, name = target
         else:
-            # ``Outer.Inner``: a class nested in a class (#309), defined here or
-            # in the module ``Outer`` is imported from.
             if base in defs:
                 return True, defs[base]
             if base in non_models:
@@ -2330,19 +2539,25 @@ class _WorkspaceResolver:
         return False, None
 
     def lookup(
-        self, path: Path, base: str
+        self, path: Path, base: str, before_line: int | None = None
     ) -> tuple[bool, ParsedModel | None]:
-        """Cached :meth:`_lookup` for the ``(path, base)`` pair."""
+        """Cached lookup, optionally resolving the binding visible at a line."""
         path = self._resolved(path)
-        key = (path, base)
+        key = (path, base, before_line)
         cached = self._lookups.get(key)
         if cached is not None:
             return cached
-        result = self._lookup(path, base)
+        result = self._lookup(path, base, before_line=before_line)
         self._lookups[key] = result
         return result
 
-    def resolve(self, path: Path, base: str, hops: int = 0) -> ParsedModel | None:
+    def resolve(
+        self,
+        path: Path,
+        base: str,
+        hops: int = 0,
+        before_line: int | None = None,
+    ) -> ParsedModel | None:
         """Follow ``base`` from ``path`` through imports to a class def.
 
         ``base`` may be a bare name, an aliased import, or a dotted
@@ -2354,7 +2569,7 @@ class _WorkspaceResolver:
         """
         if hops:
             return self._lookup(path, base, hops)[1]
-        return self.lookup(path, base)[1]
+        return self.lookup(path, base, before_line)[1]
 
     def _model_root(self, path: Path, base: str, hops: int = 0) -> tuple[str, str] | None:
         if hops > _MAX_IMPORT_HOPS:

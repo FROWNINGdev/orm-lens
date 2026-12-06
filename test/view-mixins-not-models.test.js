@@ -50,3 +50,77 @@ class Order(AuditContextMixin):
 `;
   assert.deepEqual(modelNames(source), ['Order']);
 });
+
+test('a same-named test model does not replace a production model with an external abstract base', () => {
+  const production = collectDefs('shop/models.py', `
+from django.db import models
+
+class AbstractConfig(ExternalAbstractBase):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  const fixture = collectDefs('shop/tests/test_config.py', `
+from django.db import models
+
+class Config(models.Model):
+    test_only = models.BooleanField()
+`);
+  const models = resolveAndFilter([...production, ...fixture]);
+  assert.deepEqual(models.map((m) => m.name), ['Config']);
+  assert.deepEqual(models[0].fields.map((f) => f.name), ['name']);
+});
+
+test('real sample-app models inside a tests package are retained', () => {
+  const production = collectDefs('shop/models.py', `
+from django.db import models
+
+class Config(models.Model):
+    name = models.CharField(max_length=100)
+`);
+  const sample = collectDefs('tests/sample_shop/models.py', `
+from django.db import models
+
+class Config(models.Model):
+    test_only = models.BooleanField()
+
+class SampleOnly(models.Model):
+    value = models.CharField(max_length=100)
+`);
+  const models = resolveAndFilter([...production, ...sample]);
+  assert.deepEqual(
+    models.map((m) => [m.appName, m.name, m.fields.map((f) => f.name)]),
+    [
+      ['shop', 'Config', ['name']],
+      ['sample_shop', 'Config', ['test_only']],
+      ['sample_shop', 'SampleOnly', ['value']]
+    ]
+  );
+});
+
+test('an unresolved non-model base is not promoted by abstract ancestry alone', () => {
+  const defs = collectDefs('shop/models.py', `
+class AbstractConfig(ExternalConfigurationMixin):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
+});
+
+
+test('an unresolved Base-suffixed mixin is not treated as an external model root', () => {
+  const defs = collectDefs('shop/models.py', `
+class AbstractConfig(ExternalConfigurationBase):
+    class Meta:
+        abstract = True
+
+class Config(AbstractConfig):
+    name = models.CharField(max_length=100)
+`);
+  assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
+});
