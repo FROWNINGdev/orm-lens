@@ -2,9 +2,8 @@
 
 OpenWISP's concrete config.Config inherits through local abstract classes and
 plain mixins before reaching openwisp_utils' external
-TimeStampedEditableModel. A separate Config in the tests sample app inherits
-from models.Model, so name-based model detection used to keep the production
-class only because the sample class had the same name.
+TimeStampedEditableModel. It must be recognized without relying on the separate
+Config in OpenWISP's tests sample app, which inherits from models.Model.
 """
 
 from __future__ import annotations
@@ -61,6 +60,29 @@ class OpenWispConfigModelTest(unittest.TestCase):
                 "    name = models.CharField(max_length=100)\n",
             )
 
+            # The production model must be found on its own. If model identity
+            # is still inferred from class names, this scan returns no Config.
+            production_index = scan_workspace(str(root))
+            production_configs = [
+                model
+                for app in production_index.apps
+                for model in app.models
+                if model.name == "Config"
+            ]
+
+            self.assertEqual(len(production_configs), 1)
+            self.assertEqual(
+                Path(production_configs[0].file_path),
+                production_models,
+            )
+            self.assertEqual(
+                [field.name for field in production_configs[0].fields],
+                ["name"],
+            )
+
+            # Adding the real sample app must not be necessary for production
+            # discovery, and must not cause the two Config definitions to be
+            # conflated.
             sample_models = root / "tests" / "openwisp2" / "sample_config" / "models.py"
             _write(
                 sample_models,
