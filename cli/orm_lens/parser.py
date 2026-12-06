@@ -2442,6 +2442,7 @@ class _WorkspaceResolver:
             defs,
             {name: tuple(items) for name, items in definitions.items()},
             _parse_imports(content),
+            tuple(module for _, module in _star_imports(str(path), content)),
             frozenset(non_models),
             model_refs,
         )
