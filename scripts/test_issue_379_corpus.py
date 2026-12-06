@@ -13,6 +13,7 @@ import concurrent.futures
 import json
 import os
 import subprocess
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -64,61 +65,77 @@ def request(url: str, *, api: bool = False) -> bytes:
 def download_project(repo: str, sha: str, label: str) -> Path:
     owner, name = repo.split("/", 1)
     root = CACHE / f"{owner}__{name}__{sha}"
-    marker = root / ".orm-lens-download-complete"
+    marker_name = ".orm-lens-download-complete"
 
-    # Reuse only the exact pinned snapshot. Never let a newer or older cached
-    # branch checkout silently change the regression corpus.
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == sha:
+    if (root / marker_name).is_file() and (root / marker_name).read_text(encoding="utf-8").strip() == sha:
         print(f"  {label}: using pinned cache {sha[:8]}")
         return root
 
-    tree = json.loads(request(
-        f"https://api.github.com/repos/{repo}/git/trees/{sha}?recursive=1",
-        api=True,
-    ))
-    if tree.get("truncated"):
-        raise RuntimeError(f"{label}: GitHub returned a truncated source tree")
+    # Build into a private staging directory. An interrupted run cannot leave
+    # partial files in the reusable cache, and concurrent runs never write
+    # into each other's downloads.
+    CACHE.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{root.name}.", dir=CACHE))
+    try:
+        tree = json.loads(request(
+            f"https://api.github.com/repos/{repo}/git/trees/{sha}?recursive=1",
+            api=True,
+        ))
+        if tree.get("truncated"):
+            raise RuntimeError(f"{label}: GitHub returned a truncated source tree")
 
-    files = [
-        item["path"] for item in tree.get("tree", [])
-        if item.get("type") == "blob" and item["path"].endswith(".py")
-    ]
-    root.mkdir(parents=True, exist_ok=True)
-    print(f"  {label}: downloading {len(files)} Python files ({sha[:8]})")
+        files = [
+            item["path"] for item in tree.get("tree", [])
+            if item.get("type") == "blob" and item["path"].endswith(".py")
+        ]
+        print(f"  {label}: downloading {len(files)} Python files ({sha[:8]})")
 
-    def fetch_one(path: str) -> None:
-        target = root / path
-        if target.is_file():
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        encoded = urllib.parse.quote(path, safe="/")
-        data = request(
-            f"https://raw.githubusercontent.com/{repo}/{sha}/{encoded}"
-        )
-        # Publish only complete downloads. The temporary file lives beside
-        # the target so replace() is atomic on the same filesystem.
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".download", dir=target.parent
-        )
+        def fetch_one(path: str) -> None:
+            target = staging / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoded = urllib.parse.quote(path, safe="/")
+            data = request(
+                f"https://raw.githubusercontent.com/{repo}/{sha}/{encoded}"
+            )
+            fd, temporary_name = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".download", dir=target.parent
+            )
+            try:
+                with os.fdopen(fd, "wb") as temporary:
+                    temporary.write(data)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                Path(temporary_name).replace(target)
+            finally:
+                Path(temporary_name).unlink(missing_ok=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            futures = [pool.submit(fetch_one, path) for path in files]
+            for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                future.result()
+                if index % 500 == 0:
+                    print(f"    {label}: {index}/{len(files)} files")
+
+        (staging / marker_name).write_text(sha + "\n", encoding="utf-8")
+        # Another process may have completed the same pinned snapshot while
+        # this one was downloading. Prefer its complete cache if present.
+        existing_marker = root / marker_name
+        if existing_marker.is_file() and existing_marker.read_text(encoding="utf-8").strip() == sha:
+            shutil.rmtree(staging)
+            return root
+        if root.exists():
+            shutil.rmtree(root)
         try:
-            with os.fdopen(fd, "wb") as temporary:
-                temporary.write(data)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            Path(temporary_name).replace(target)
-        finally:
-            Path(temporary_name).unlink(missing_ok=True)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = [pool.submit(fetch_one, path) for path in files]
-        for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
-            future.result()
-            if index % 500 == 0:
-                print(f"    {label}: {index}/{len(files)} files")
-
-    marker.write_text(sha + "\n", encoding="utf-8")
-    return root
-
+            staging.replace(root)
+        except OSError:
+            if existing_marker.is_file() and existing_marker.read_text(encoding="utf-8").strip() == sha:
+                shutil.rmtree(staging, ignore_errors=True)
+                return root
+            raise
+        return root
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 def model_set(project: Path, cli_root: Path) -> set[tuple[str, str, str]]:
     # Keep source identity: (app, class name) collapses a test class and the
@@ -137,7 +154,7 @@ def model_set(project: Path, cli_root: Path) -> set[tuple[str, str, str]]:
     # such as json.py or pathlib.py could shadow the standard library.
     result = subprocess.run(
         [sys.executable, "-c", code, str(project)],
-        cwd=cli_root.parent,
+        cwd=cli_root,
         check=False,
         env=env,
         text=True,
