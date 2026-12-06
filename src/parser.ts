@@ -763,7 +763,8 @@ function abstractBasesFields(
   const taken = new Set<string>();
   for (const base of model.baseClasses) {
     const tail = base.split('.').pop() ?? '';
-    if (stack.includes(tail)) continue;
+    const parentKey = `${path.resolve(model.filePath)}:${model.lineNumber}:${tail}`;
+    if (stack.includes(parentKey)) continue;
     const parent = resolveParent(model, base);
     let contributed: ParsedField[];
     if (!parent) {
@@ -773,7 +774,7 @@ function abstractBasesFields(
     } else {
       const hidden = new Set([...parent.fields.map((f) => f.name), ...(parent.removedFields ?? [])]);
       contributed = [
-        ...abstractBasesFields(parent, resolveParent, [...stack, tail]).filter((f) => !hidden.has(f.name)),
+        ...abstractBasesFields(parent, resolveParent, [...stack, parentKey]).filter((f) => !hidden.has(f.name)),
         ...parent.fields.map((f) => ({
           ...f,
           inheritedFrom: f.inheritedFrom ?? parent.name,
@@ -902,7 +903,15 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
           relative + '.py',
           path.join(relative, '__init__.py'),
         ];
-        const imported = matches.find((candidate) =>
+        // Absolute imports are rooted at a workspace folder, not beside the
+        // importing file. Try each workspace root before name-based fallback.
+        if (dots === 0) {
+          for (const root of workspaceRoots) {
+            const rooted = path.resolve(root, ...parts);
+            candidates.push(rooted + '.py', path.join(rooted, '__init__.py'));
+          }
+        }
+        const imported = allDefs.find((candidate) =>
           candidates.includes(path.resolve(candidate.filePath)) &&
           candidate.name === binding.name
         );
