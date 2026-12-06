@@ -90,6 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   excluded helper base such as `Handler` no longer hides an explicit
   `models.Model` base. Fixes #399 (#435).
 
+- **drift: operation subclasses imported from a helper module are replayed.**
+  A field added with a subclass of `migrations.AddField` defined in another
+  module, such as PostHog's `AddFieldIfMissing`, was reported as never
+  migrated, a blocking finding. The module is now found inside the project
+  and parsed without running it, with the same rules as a subclass defined in
+  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
+  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
@@ -165,14 +173,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ColorField`, `MultiSelectField` and `AutoSlugField` (#472). Relation
   fields show their target, and a `ParentalKey` without `on_delete` counts
   as `CASCADE`.
-
-- **drift: operation subclasses imported from a helper module are replayed.**
-  A field added with a subclass of `migrations.AddField` defined in another
-  module, such as PostHog's `AddFieldIfMissing`, was reported as never
-  migrated, a blocking finding. The module is now found inside the project
-  and parsed without running it, with the same rules as a subclass defined in
-  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
-  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463.
 
 ## [py-1.18.7] - 2026-11-30
 
