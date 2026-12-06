@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Spanish translations for the queryset rules.** The documentation for
+  `DOL001` through `DOL008` is now available in Spanish under
+  `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
+  to the translated pages. Refs #99.
 - **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
   the matching MCP tools now read `.prisma` files, including schemas split
   over several files, without Node, the Prisma CLI or a database. Foreign
