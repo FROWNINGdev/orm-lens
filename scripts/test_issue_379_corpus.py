@@ -95,7 +95,19 @@ def download_project(repo: str, sha: str, label: str) -> Path:
         data = request(
             f"https://raw.githubusercontent.com/{repo}/{sha}/{encoded}"
         )
-        target.write_bytes(data)
+        # Publish only complete downloads. The temporary file lives beside
+        # the target so replace() is atomic on the same filesystem.
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".download", dir=target.parent
+        )
+        try:
+            with os.fdopen(fd, "wb") as temporary:
+                temporary.write(data)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            Path(temporary_name).replace(target)
+        finally:
+            Path(temporary_name).unlink(missing_ok=True)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
         futures = [pool.submit(fetch_one, path) for path in files]
@@ -121,9 +133,11 @@ def model_set(project: Path, cli_root: Path) -> set[tuple[str, str, str]]:
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(cli_root) + os.pathsep + env.get("PYTHONPATH", "")
+    # Never run Python with a downloaded project as cwd: root-level modules
+    # such as json.py or pathlib.py could shadow the standard library.
     result = subprocess.run(
         [sys.executable, "-c", code, str(project)],
-        cwd=project,
+        cwd=cli_root.parent,
         check=False,
         env=env,
         text=True,
@@ -189,18 +203,42 @@ def main() -> int:
                 after = model_set(project, current_cli)
 
                 if label == "OpenWISP":
-                    names = {model for _, model, _ in after}
-                    missing = OPENWISP_REQUIRED - names
-                    # This pinned OpenWISP revision has 21 production models
-                    # and 29 concrete models in its tests/openwisp2 sample apps.
-                    # Those sample apps are real Django apps and must remain
-                    # separate from production apps, including same-named models.
-                    passed = len(after) == 50 and not missing
-                    detail = f"{len(after)} models (expected 50: 21 production + 29 sample)"
+                    production = {
+                        (app, model, path)
+                        for app, model, path in after
+                        if not path.startswith("tests/")
+                    }
+                    samples = {
+                        (app, model, path)
+                        for app, model, path in after
+                        if path.startswith("tests/")
+                    }
+                    missing = OPENWISP_REQUIRED - {model for _, model, _ in production}
+                    production_configs = {
+                        item for item in production
+                        if item[1] == "Config" and item[2].endswith("config/models.py")
+                    }
+                    passed = (
+                        len(production) == 21
+                        and len(samples) == 29
+                        and not missing
+                        and len(production_configs) == 1
+                    )
+                    detail = (
+                        f"{len(production)} production + {len(samples)} sample models "
+                        "(expected 21 + 29)"
+                    )
                     if missing:
-                        detail += f"; missing: {', '.join(sorted(missing))}"
-                    if len(after) != 50:
-                        detail += f"; model set: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in after))}"
+                        detail += f"; missing production models: {', '.join(sorted(missing))}"
+                    if len(production_configs) != 1:
+                        detail += f"; production Config entries: {sorted(production_configs)}"
+                    if len(production) != 21 or len(samples) != 29:
+                        detail += (
+                            "; unexpected production: "
+                            + ", ".join(sorted(f"{app}.{model} ({path})" for app, model, path in production))
+                            + "; unexpected samples: "
+                            + ", ".join(sorted(f"{app}.{model} ({path})" for app, model, path in samples))
+                        )
                 elif label == "BookWyrm":
                     removed = before - after
                     added = after - before
