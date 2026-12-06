@@ -381,8 +381,10 @@ _METHOD_RE = re.compile(
 # Matched on masked code, so a comment after the literal is blank there.
 _RETURN_RE = re.compile(r'^\s*return\s+("[^"\n]*"|`[^`]*`)\s*$', re.M)
 _MIGRATE_RE = re.compile(r"\b(?:AutoMigrate|CreateTable)\s*\(")
+# The type, with the type arguments of a generic one (``&Record[int]{}``) left out.
+_MIGRATED_TYPE = rf"({_IDENT}(?:\.{_IDENT})?)(?:\s*\[[^{{}}()]*\])?"
 _MIGRATED_ARG_RE = re.compile(
-    rf"^\s*(?:&\s*({_IDENT}(?:\.{_IDENT})?)\s*\{{|new\s*\(\s*({_IDENT}(?:\.{_IDENT})?)\s*\)|({_IDENT}(?:\.{_IDENT})?)\s*\{{)"
+    rf"^\s*(?:&\s*{_MIGRATED_TYPE}\s*\{{|new\s*\(\s*{_MIGRATED_TYPE}\s*\)|{_MIGRATED_TYPE}\s*\{{)"
 )
 
 
@@ -670,6 +672,9 @@ class _Column:
     of the fields that share a column name (``schema.go``)."""
     indexes: list[tuple[str, str]] = field(default_factory=list)
     """The field's ``index`` / ``uniqueIndex`` clauses, as ``_index_clauses`` reads them."""
+    bind: tuple[str, ...] = ()
+    """The Go names of the embedded fields the field is in (``BindNames``
+    without its own name)."""
 
 
 @dataclass
@@ -681,6 +686,8 @@ class _Relation:
     line: int
     migrated: bool = True
     """``-:migration`` leaves the relation without a constraint."""
+    bind: tuple[str, ...] = ()
+    """The embedded fields the relation field is in, as for a column."""
 
 
 @dataclass
@@ -719,7 +726,8 @@ _MODEL_FIELDS: tuple[tuple[str, str, int, dict[str, str]], ...] = (
 
 
 def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozenset[int] = frozenset(),
-             owner: str | None = None) -> tuple[list[_Column], list[_Relation], list[str]]:
+             owner: str | None = None, bind: tuple[str, ...] = (),
+             ) -> tuple[list[_Column], list[_Relation], list[str]]:
     """The columns and relation fields of ``struct``, with those of its
     embedded structs in their place, and the names of those structs."""
     f = project.file_of[id(struct)]
@@ -743,7 +751,8 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 for name, data_type, size, model_tags in _MODEL_FIELDS:
                     columns.append(_Column(name, inner_prefix + to_db_name(name), _shown_type(data_type, size, {}),
                                            fld.line, dict(model_tags), inherited_from="gorm.Model", depth=1,
-                                           indexes=[(k, "") for k in model_tags if k == "INDEX"]))
+                                           indexes=[(k, "") for k in model_tags if k == "INDEX"],
+                                           bind=(*bind, go_name)))
                 continue
             if kind.shown and "." in kind.shown and "TYPE" not in tags and "SERIALIZER" not in tags:
                 # A struct of another module: its columns can't be read.
@@ -751,7 +760,7 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 continue
             if kind.struct is not None and not kind.slice and id(kind.struct) not in seen:
                 inner, inner_relations, inner_bases = _columns(
-                    project, kind.struct, inner_prefix, seen | {id(struct)}, kind.struct.name,
+                    project, kind.struct, inner_prefix, seen | {id(struct)}, kind.struct.name, (*bind, go_name),
                 )
                 for column in inner:
                     column.declaration_file = column.declaration_file or str(kind.struct.path)
@@ -763,7 +772,8 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
         if ignored == "migration":
             # Not a column of the table; a relation still is one, without a constraint.
             if kind.struct is not None and not kind.data_type:
-                relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line, migrated=False))
+                relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line, migrated=False,
+                                           bind=bind))
             continue
         if "SERIALIZER" in tags and kind.data_type not in ("int", "uint", "float", "bool") and not kind.keeps:
             kind = _Kind("string")
@@ -779,9 +789,10 @@ def _columns(project: _Project, struct: _Struct, prefix: str = "", seen: frozens
                 default=tags.get("DEFAULT"),
                 inherited_from=owner,
                 indexes=_index_clauses(fld.tag),
+                bind=bind,
             ))
         elif kind.struct is not None:
-            relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line))
+            relations.append(_Relation(go_name, kind.struct, kind.slice, tags, fld.line, bind=bind))
     return columns, relations, bases
 
 
@@ -992,12 +1003,25 @@ def _guess(models: dict[int, _Model], model: _Model, rel: _Relation) -> _Key | N
             candidates = [stem + go_name]
             if len(primaries) <= 1:
                 candidates += [stem + "ID", stem + "Id", to_db_name(stem + "ID")]
-            hit = next((c for c in map(lambda n: _lookup(holder, n), candidates) if c is not None), None)
-            if hit is None:
-                break
-            keys.append(hit)
-        if len(keys) == max(len(primaries), 1):
-            return _Key(holder, keys, primary_side, primaries, on_delete, one=one, has=has)
+            # The relation's own embedded struct is searched first, then the model.
+            hit = next((c for c in (_bound(holder, rel.bind, n) for n in candidates) if c is not None), None) or next(
+                (c for c in map(lambda n: _lookup(holder, n), candidates) if c is not None), None)
+            if hit is not None:
+                keys.append(hit)
+        if keys:
+            # A key found for some of a composite primary key is kept, and the
+            # n-th one found points at the n-th primary field (``primaryFields[idx]``).
+            return _Key(holder, keys, primary_side, primaries[:len(keys)], on_delete, one=one, has=has)
+    return None
+
+
+def _bound(model: _Model, bind: tuple[str, ...], name: str) -> _Column | None:
+    """``LookUpFieldByBindName``: the field ``name`` in the embedded struct
+    ``bind`` leads to, else in the ones around it, not at the top."""
+    for depth in range(len(bind), 0, -1):
+        hit = next((c for c in model.columns if c.bind == bind[:depth] and c.go_name == name), None)
+        if hit is not None:
+            return hit
     return None
 
 
@@ -1070,31 +1094,20 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
         out.append(parsed)
 
     # A row holds one relation. Single-column keys go first, since they have
-    # no other column to use; a composite key then takes the first of its
+    # no other column to use; a composite key is then held by one of its
     # columns still free (``(tenant_id, scope_id)`` next to a ``Tenant`` key on
     # ``tenant_id`` is held by ``scope_id``) and keeps its full tuples. When
     # two keys use one column, the one GORM's default names give comes first.
+    by_holder: dict[int, list[_Key]] = {}
     for key in sorted(keys.values(), key=lambda k: (len(k.columns) > 1, k.named)):
-        rows = rows_of[id(key.holder.struct)]
-        carrier = next((c for c in key.columns if not rows[c.name].is_relation), None)
-        if carrier is None:
-            # One column, two keys (``SysBaseMenu.Parameters`` and
-            # ``SysMenu.Parameters`` on one ``sys_base_menu_id``): the first is shown.
-            continue
-        for column, referenced in zip(key.columns, key.references):
-            # GORM gives the key the data type of the column it points at.
-            if "TYPE" not in column.tags:
-                rows[column.name].type = referenced.type
-        row = rows[carrier.name]
-        row.is_relation = True
-        row.related_model = names[id(key.target.struct)]
-        single = key.columns[0] if len(key.columns) == 1 else None
-        unique = single is not None and (single.unique or (
-            single.primary and sum(c.primary for c in key.holder.columns) == 1))
-        row.relation_kind = "OneToOneField" if key.one or unique else "ForeignKey"
-        row.on_delete = _policy(key.on_delete, config_of(key.holder.struct))
-        row.key_columns = tuple(c.name for c in key.columns)
-        row.references = tuple(c.name for c in key.references)
+        by_holder.setdefault(id(key.holder.struct), []).append(key)
+    for group in by_holder.values():
+        for key, carrier in zip(group, _carriers([[c.name for c in k.columns] for k in group])):
+            if carrier is None:
+                # One column, two keys (``SysBaseMenu.Parameters`` and
+                # ``SysMenu.Parameters`` on one ``sys_base_menu_id``): the first is shown.
+                continue
+            _hold(key, carrier, rows_of[id(key.holder.struct)], names, config_of(key.holder.struct))
 
     taken = {m.name for m in out}
     # A join table a model declares itself is that model (``CREATE TABLE``
@@ -1112,6 +1125,52 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
             tables[(config.programs, table)] = join
             out.append(join)
     return out
+
+
+def _carriers(keys: list[list[str]]) -> list[str | None]:
+    """The column each key is shown on, one key per column: the first of its
+    columns still free, else one freed by moving an earlier key to another of
+    its own (``(a, b)``, ``(b, c)`` and ``(a, b)`` are held by ``a``, ``c``
+    and ``b``). ``None`` for a key whose columns are all held."""
+    held: dict[str, int] = {}
+    out: list[str | None] = []
+
+    def free(k: int, visited: set[str]) -> bool:
+        for column in keys[k]:
+            if column in visited:
+                continue
+            visited.add(column)
+            holder = held.get(column)
+            if holder is None or free(holder, visited):
+                held[column], out[k] = k, column
+                return True
+        return False
+
+    for k, columns in enumerate(keys):
+        out.append(None)
+        first = next((c for c in columns if c not in held), None)
+        if first is not None:
+            held[first], out[k] = k, first
+        else:
+            free(k, set())
+    return out
+
+
+def _hold(key: _Key, carrier: str, rows: dict[str, ParsedField], names: dict[int, str], config: _Config) -> None:
+    for column, referenced in zip(key.columns, key.references):
+        # GORM gives the key the data type of the column it points at.
+        if "TYPE" not in column.tags:
+            rows[column.name].type = referenced.type
+    row = rows[carrier]
+    row.is_relation = True
+    row.related_model = names[id(key.target.struct)]
+    single = key.columns[0] if len(key.columns) == 1 else None
+    unique = single is not None and (single.unique or (
+        single.primary and sum(c.primary for c in key.holder.columns) == 1))
+    row.relation_kind = "OneToOneField" if key.one or unique else "ForeignKey"
+    row.on_delete = _policy(key.on_delete, config)
+    row.key_columns = tuple(c.name for c in key.columns)
+    row.references = tuple(c.name for c in key.references)
 
 
 def _policy(on_delete: str | bool | None, config: _Config) -> str | None:
@@ -1170,7 +1229,8 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
 
     on_delete = _policy(_on_delete(rel.tags), config)
     owner_names: set[str] = set()
-    # GORM adds a join field only once: a name both sides give (``TenantID``) is one column.
+    # GORM adds a join field only once: a name both sides give (``TenantID``)
+    # is one column, and so are two names with one column name (``TenantId``).
     by_name: dict[str, ParsedField] = {}
     sides: list[tuple[_Model, list[ParsedField], list[_Column]]] = []
     for side, option, join_names, is_owner in ((owner, "FOREIGNKEY", _names(rel.tags, "JOINFOREIGNKEY"), True),
@@ -1188,21 +1248,24 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
                 go_name = title(join_names[i])
             if is_owner:
                 owner_names.add(go_name)
-            row = by_name.get(go_name)
+            column = to_db_name(go_name)
+            row = by_name.get(column)
             if row is None:
-                row = ParsedField(name=to_db_name(go_name), type=key.type, args="NOT NULL", is_relation=False,
+                row = ParsedField(name=column, type=key.type, args="NOT NULL", is_relation=False,
                                   line_number=rel.line, nullable=False, primary_key=True)
-                by_name[go_name] = row
+                by_name[column] = row
                 model.fields.append(row)
             side_rows.append(row)
         sides.append((side, side_rows, side_keys))
     # One constraint per side, over all its columns, as for a composite key of a
-    # model, held by its first row that holds no other. The side with fewer
-    # columns picks first: with ``(tenant_id, account_id)`` on the owner and
+    # model, held by a row that holds no other. The side with fewer columns
+    # picks first: with ``(tenant_id, account_id)`` on the owner and
     # ``tenant_id`` alone on the target, the target's goes on ``tenant_id`` and
     # the owner's on ``account_id``, so both are shown.
-    for side, side_rows, side_keys in sorted(sides, key=lambda s: len(s[1])):
-        first = next((r for r in side_rows if not r.is_relation), None)
+    ordered = sorted(sides, key=lambda s: len(s[1]))
+    carriers = _carriers([[r.name for r in side_rows] for _, side_rows, _ in ordered])
+    for (side, side_rows, side_keys), carrier in zip(ordered, carriers):
+        first = by_name.get(carrier) if carrier is not None else None
         if first is not None:
             first.is_relation = True
             first.related_model = names[id(side.struct)]
@@ -1285,8 +1348,10 @@ def _model_structs(project: _Project) -> list[_Struct]:
     while queue:
         _, relations, _ = _columns(project, by_id[queue.pop()])
         for rel in relations:
-            # What a relation points at is a table, embedded elsewhere or not.
-            if id(rel.target) not in chosen:
+            # What a relation points at is a table, embedded elsewhere or not,
+            # unless the relation is ``-:migration``, which GORM doesn't follow
+            # (``ReorderModels``).
+            if rel.migrated and id(rel.target) not in chosen:
                 chosen.add(id(rel.target))
                 queue.append(id(rel.target))
     return sorted((by_id[i] for i in chosen), key=lambda s: (str(s.path), s.line))

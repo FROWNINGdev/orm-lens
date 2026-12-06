@@ -257,6 +257,14 @@ def _dbml_type(column_type: str) -> str:
     return column_type
 
 
+def _dbml_name(name: str) -> str:
+    """A column name as DBML reads it: in double quotes unless it is a plain
+    identifier (``gorm:"column:user name"`` keeps its space)."""
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def build_dbml(index: WorkspaceIndex) -> str:
     """DBML document — paste into https://dbdiagram.io/d."""
     lines: list[str] = [
@@ -278,13 +286,13 @@ def build_dbml(index: WorkspaceIndex) -> str:
                 if not _is_column(model, f):
                     continue
                 marker = " [pk]" if f in pk_columns and not composite else ""
-                lines.append(f"  {f.name} {_dbml_type(f.type)}{marker}")
+                lines.append(f"  {_dbml_name(f.name)} {_dbml_type(f.type)}{marker}")
             for f in _columns(model):
                 if not _is_column(model, f):
-                    lines.append(f"  {f.name} {f.relation_kind or 'ForeignKey'}")
+                    lines.append(f"  {_dbml_name(f.name)} {f.relation_kind or 'ForeignKey'}")
             if composite:
                 lines.append("  indexes {")
-                lines.append(f"    ({', '.join(f.name for f in pk_columns)}) [pk]")
+                lines.append(f"    ({', '.join(_dbml_name(f.name) for f in pk_columns)}) [pk]")
                 lines.append("  }")
             src = _short_source(app.path, app.name, model).replace("'", "\\'")
             # ParsedModel.line_number is zero-based; DBML notes are shown to
@@ -305,9 +313,10 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if e.on_delete and e.on_delete.upper() in _DBML_ON_DELETE:
             settings.append(f"delete: {_DBML_ON_DELETE[e.on_delete.upper()]}")
         suffix = f" [{', '.join(settings)}]" if settings else ""
-        source, target = e.field, e.target_pk
+        source, target = _dbml_name(e.field), _dbml_name(e.target_pk)
         if len(e.columns) > 1:
-            source, target = f"({', '.join(e.columns)})", f"({', '.join(e.references)})"
+            source = f"({', '.join(map(_dbml_name, e.columns))})"
+            target = f"({', '.join(map(_dbml_name, e.references))})"
         lines.append(f"Ref: {e.src}.{source} {arrow} {e.target}.{target}{suffix}")
     return "\n".join(lines).rstrip() + "\n"
 

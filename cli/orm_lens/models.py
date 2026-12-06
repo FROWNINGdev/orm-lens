@@ -203,7 +203,8 @@ class ParsedModel:
     (``auth.users``) when it names one; a join table is in its own schema or
     its owner's, the same way. The schema is also ``meta["schema"]``.
     Sequelize: ``tableName``, or the model name in the plural. GORM: what
-    ``TableName()`` returns, or the struct name in snake_case and plural."""
+    ``TableName()`` returns, or the struct name in snake_case and plural,
+    or singular with ``SingularTable: true``, after a ``TablePrefix``."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""

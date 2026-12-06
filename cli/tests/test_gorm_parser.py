@@ -750,6 +750,124 @@ def test_package_clause_types_and_keys_as_gorm(tmp_path: Path) -> None:
     ]
 
 
+ROUND6 = {
+    "go.mod": GO_MOD,
+    "main.go": """package main
+
+import "gorm.io/gorm"
+
+type Record[T any] struct {
+\tID   uint
+\tData T
+}
+
+type Country struct {
+\tID   uint
+\tCode string `gorm:"column:country code"`
+}
+
+type Billing struct {
+\tCountryID uint
+}
+
+type Shipping struct {
+\tCountryID uint
+\tCountry   Country
+}
+
+type Order struct {
+\tID       uint
+\tBilling  Billing  `gorm:"embedded;embeddedPrefix:billing_"`
+\tShipping Shipping `gorm:"embedded;embeddedPrefix:shipping_"`
+}
+
+type Company struct {
+\tID       uint `gorm:"primaryKey"`
+\tTenantID uint `gorm:"primaryKey"`
+}
+
+type Employee struct {
+\tID        uint
+\tCompanyID uint
+\tCompany   Company
+}
+
+type One struct {
+\tA uint `gorm:"primaryKey"`
+\tB uint `gorm:"primaryKey"`
+}
+
+type Two struct {
+\tB uint `gorm:"primaryKey"`
+\tC uint `gorm:"primaryKey"`
+}
+
+type Three struct {
+\tA uint `gorm:"primaryKey"`
+\tB uint `gorm:"primaryKey"`
+}
+
+type Link struct {
+\tID    uint
+\tA     uint
+\tB     uint
+\tC     uint
+\tOne   One   `gorm:"foreignKey:A,B"`
+\tTwo   Two   `gorm:"foreignKey:B,C"`
+\tThree Three `gorm:"foreignKey:A,B"`
+}
+
+type Acct struct {
+\tTenantID uint   `gorm:"primaryKey"`
+\tID       uint   `gorm:"primaryKey"`
+\tRoles    []Role `gorm:"many2many:acct_roles;joinForeignKey:TenantID,AcctID;joinReferences:TenantId,RoleID"`
+}
+
+type Role struct {
+\tTenantID uint `gorm:"primaryKey"`
+\tID       uint `gorm:"primaryKey"`
+}
+
+type Badge struct {
+\tID uint
+}
+
+type Player struct {
+\tID    uint
+\tBadge Badge `gorm:"-:migration"`
+}
+
+func migrate(db *gorm.DB) {
+\tdb.AutoMigrate(&Record[int]{}, &Order{}, &Employee{}, &Link{}, &Acct{}, &Player{})
+}
+""",
+}
+
+
+def test_generics_bind_names_partial_keys_and_carriers_as_gorm(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND6))
+    # ``&Record[int]{}`` is a migrated literal of ``Record``.
+    assert "Record" in models
+    # ``Shipping.Country`` finds its key in ``Shipping`` first (``LookUpFieldByBindName``).
+    assert _keys(models["Order"]) == [("shipping_country_id", "Country", ("shipping_country_id",), ("id",))]
+    # ``CompanyID`` alone against ``(id, tenant_id)``: GORM keeps the pair it found.
+    assert _keys(models["Employee"]) == [("company_id", "Company", ("company_id",), ("id",))]
+    # ``(a, b)``, ``(b, c)`` and ``(a, b)`` fit on three columns, so all three are shown.
+    assert sorted(k[1] for k in _keys(models["Link"])) == ["One", "Three", "Two"]
+    # ``TenantID`` and ``TenantId`` are one column of the join table.
+    join = models["acct_roles"]
+    assert [f.name for f in join.fields] == ["tenant_id", "acct_id", "role_id"]
+    assert sorted(k[1] for k in _keys(join)) == ["Acct", "Role"]
+    # A ``-:migration`` relation doesn't make its target a table.
+    assert "Badge" not in models
+
+
+def test_dbml_quotes_column_names(tmp_path: Path) -> None:
+    _write(tmp_path, ROUND6)
+    dbml = build_dbml(scan_workspace(str(tmp_path), include_other_orms=True))
+    assert '  "country code" string' in dbml
+
+
 def test_scan_workspace_and_diagram(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _write(tmp_path, SHOP)
     index = scan_workspace(str(tmp_path), include_other_orms=True)
