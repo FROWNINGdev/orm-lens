@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import os
 
-from .models import ParsedModel, WorkspaceIndex
+from .drizzle_parser import TABLE_FUNCTIONS
+from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex, is_schema_model
 
 
 def format_index(index: WorkspaceIndex, fmt: str = "json") -> str:
@@ -45,19 +46,69 @@ def _shown_fields(model: ParsedModel) -> list:
 def _relationship_line(r) -> str:
     shape = "many" if r.collection else "one" if r.collection is False else "?"
     extra = f", through {r.secondary}" if r.secondary else ""
-    return f"`{r.name}` → **{r.target or '?'}** _({shape}, lazy={r.lazy}{extra})_"
+    loader = f", lazy={r.lazy}" if r.lazy else ""
+    return f"`{r.name}` → **{r.target or '?'}** _({shape}{loader}{extra})_"
+
+
+def _is_listed_field(model: ParsedModel, f: ParsedField) -> bool:
+    """Non-relations, and the key columns of a schema ORM: those are
+    relations too, but the relation lines do not show their type."""
+    return not f.is_relation or (is_schema_model(model) and f.type != "relationship")
+
+
+def _declaration(model: ParsedModel) -> str:
+    if model.orm == "prisma":
+        return f"model {model.name}"
+    if model.orm == "drizzle":
+        table = model.table_name or model.name
+        function = TABLE_FUNCTIONS.get(model.meta.get("dialect", ""), "table")
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: pgTable("auth.users") keeps its dot.
+        if schema and table.startswith(f"{schema}."):
+            table = table[len(schema) + 1:]
+        if schema and function == "pgTable":
+            return f'pgSchema("{schema}").table("{table}")'
+        return f'{function}("{table}")'
+    if model.orm == "efcore":
+        return f"modelBuilder.Entity<{model.name}>()"
+    if model.orm == "typeorm":
+        if "joinTable" in model.meta:
+            return f"@JoinTable() {model.meta['joinTable']}"
+        decorator = "@ViewEntity" if model.meta.get("view") else "@Entity"
+        table = model.table_name or model.name
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: a table name may have a dot.
+        # Names are written as string literals, quotes and backslashes escaped.
+        if schema and table.startswith(f"{schema}."):
+            bare = table[len(schema) + 1:]
+            return (
+                f"{decorator}({{ schema: {json.dumps(schema, ensure_ascii=False)}, "
+                f"name: {json.dumps(bare, ensure_ascii=False)} }}) class {model.name}"
+            )
+        return f"{decorator}({json.dumps(table, ensure_ascii=False)}) class {model.name}"
+    if model.orm == "sequelize":
+        through = model.meta.get("through")
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if through:
+            return f"belongsToMany through {table} ({through})"
+        return f"{model.name} (table {table})"
+    if model.orm == "rails":
+        return f'create_table "{model.table_name or model.name}"'
+    return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
 
 
 def format_hover(model: ParsedModel) -> str:
     """Compact hover-card markdown — identical spirit to the VS Code hover."""
     lines: list[str] = []
-    bases = ", ".join(model.base_classes) or "models.Model"
+    bases = ", ".join(model.base_classes) or (
+        ORM_LABELS[model.orm] if is_schema_model(model) else "models.Model"
+    )
     lines.append(f"**{model.app_name}.{model.name}**")
     lines.append(f"_{bases}_")
-    if model.orm == "sqlalchemy" and model.table_name:
+    if model.orm != "django" and model.table_name:
         lines.append(f"table `{model.table_name}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         lines.append("")
@@ -83,8 +134,9 @@ def format_hover(model: ParsedModel) -> str:
 
 def _index_markdown(index: WorkspaceIndex) -> str:
     if not index.apps:
-        return "_No Django models found._"
-    title = "Models" if index.has_orm("sqlalchemy") else "Django models"
+        return "_No models found._"
+    only_django = not any(index.has_orm(orm) for orm in ORM_LABELS if orm != "django")
+    title = "Django models" if only_django else "Models"
     out: list[str] = [f"# {title}\n"]
     for app in index.apps:
         out.append(
@@ -97,16 +149,15 @@ def _index_markdown(index: WorkspaceIndex) -> str:
 
 
 def _model_markdown(model: ParsedModel) -> str:
-    bases = ", ".join(model.base_classes) or "models.Model"
     rows = [
         f"### `{model.app_name}.{model.name}`",
-        f"_class {model.name}({bases})_",
+        f"_{_declaration(model)}_",
         f"`{model.file_path}:{model.line_number + 1}`",
     ]
-    if model.orm == "sqlalchemy":
-        rows.append(f"SQLAlchemy, table `{model.table_name or '?'}`")
+    if model.orm != "django":
+        rows.append(f"{ORM_LABELS[model.orm]}, table `{model.table_name or '?'}`")
     fields = _shown_fields(model)
-    scalars = [f for f in fields if not f.is_relation]
+    scalars = [f for f in fields if _is_listed_field(model, f)]
     relations = [f for f in fields if f.is_relation]
     if scalars:
         rows.append("\n**Fields**\n")
@@ -129,7 +180,7 @@ def _model_markdown(model: ParsedModel) -> str:
         rows.append("| --- | --- | --- | --- |")
         for r in model.relationships:
             shape = "many" if r.collection else "one" if r.collection is False else "?"
-            rows.append(f"| `{r.name}` | **{r.target or '?'}** | {shape} | {r.lazy} |")
+            rows.append(f"| `{r.name}` | **{r.target or '?'}** | {shape} | {r.lazy or '-'} |")
     if model.meta:
         rows.append("\n**Meta**\n")
         for k, v in model.meta.items():

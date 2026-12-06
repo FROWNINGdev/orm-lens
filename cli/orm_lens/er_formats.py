@@ -25,11 +25,12 @@ Primary keys: Django adds an implicit ``id`` when no field declares
 used when present, otherwise an ``id (AutoField)`` row is synthesized so
 refs always point at a declared column.
 
-SQLAlchemy models (``orm = "sqlalchemy"``) are drawn with every column of
-their table, including those from mixins and abstract bases: there is no
-implicit primary key to fall back on, and a mixin's ``id`` is often the
-only one. A model whose key could not be found still gets an
-``id (Integer)`` row so its refs resolve.
+Models of the other ORMs (SQLAlchemy, Prisma, Drizzle) are drawn with every
+column of their table, including those from mixins and abstract bases: there
+is no implicit primary key to fall back on, and a mixin's ``id`` is often
+the only one. A SQLAlchemy model whose key could not be found still gets an
+``id (Integer)`` row so its refs resolve. Prisma and Drizzle refs end at the
+columns the schema names, so their models never get a made-up row.
 """
 
 from __future__ import annotations
@@ -40,13 +41,17 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .drizzle_parser import is_unique_column
 from .models import (
+    ORM_LABELS,
     ParsedField,
     ParsedModel,
     WorkspaceIndex,
     find_user_model,
+    is_schema_model,
     related_model_app,
     resolve_related_tail,
+    schema_model_names,
 )
 
 
@@ -61,6 +66,8 @@ class _Edge:
     target_pk: str  # column name refs point at (explicit PK or "id")
     on_delete: str | None
     through: str | None
+    columns: tuple[str, ...] = ()  # the whole key, when the parser records it
+    references: tuple[str, ...] = ()  # the columns it points at, same order
 
 
 def _short_source(app_path: str, app_name: str, model: ParsedModel) -> str:
@@ -88,62 +95,84 @@ def _columns(model: ParsedModel) -> list[ParsedField]:
 
 
 def _implicit_pk_type(model: ParsedModel) -> str:
-    return "Integer" if model.orm == "sqlalchemy" else "AutoField"
+    return "AutoField" if model.orm == "django" else "Integer"
 
 
 def _schema_label(index: WorkspaceIndex) -> str:
     orms = {m.orm for app in index.apps for m in app.models}
-    if orms == {"sqlalchemy"}:
-        return "SQLAlchemy"
-    if "sqlalchemy" in orms:
-        return "Django + SQLAlchemy"
-    return "Django"
+    return " + ".join(label for orm, label in ORM_LABELS.items() if orm in orms) or "Django"
+
+
+def _is_primary_key(model: ParsedModel, f: ParsedField) -> bool:
+    if is_schema_model(model):
+        return f.primary_key
+    return bool(_PK_RE.search(f.args or ""))
+
+
+def _needs_implicit_pk(model: ParsedModel) -> bool:
+    return not is_schema_model(model) and not _primary_key_columns(model)
 
 
 def _pk_field(model: ParsedModel) -> ParsedField | None:
-    """Field declaring ``primary_key=True``, else ``None`` (implicit id)."""
+    """Field that refs to ``model`` point at, else ``None`` (implicit id)."""
     for f in _columns(model):
-        if _PK_RE.search(f.args or ""):
+        if _is_primary_key(model, f):
             return f
+    if is_schema_model(model):
+        # Prisma and Drizzle add no ``id``. A table without a primary key has
+        # a unique key instead, so refs point at that column and no row is
+        # made up.
+        columns = [f for f in _columns(model) if _is_column(model, f)]
+        unique = (f for f in columns if _is_unique(model, f))
+        return next(unique, columns[0] if columns else None)
     return None
+
+
+def _is_unique(model: ParsedModel, f: ParsedField) -> bool:
+    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize"):
+        return is_unique_column(f)
+    return bool(re.search(r"(?<!@)@unique\b", f.args))
 
 
 def _is_column(model: ParsedModel, f: ParsedField) -> bool:
     """True when ``f`` is drawn as a typed column of the table.
 
-    A SQLAlchemy foreign key is an ordinary column with its own type; only a
-    ``relationship()`` attribute has no column. A Django relation field is
-    drawn in the relation rows instead.
+    A Django relation field is drawn in the relation rows instead. In the
+    other ORMs a foreign key is an ordinary column with its own type; only a
+    ``relationship`` row has no column.
     """
-    if model.orm == "sqlalchemy":
-        return f.type != "relationship"
-    return not f.is_relation
+    if model.orm == "django":
+        return not f.is_relation
+    return f.type != "relationship"
 
 
 def _primary_key_columns(model: ParsedModel) -> list[ParsedField]:
-    """Columns drawn as the primary key: every ``primary_key=True`` column of
-    a SQLAlchemy table (composite keys included), else Django's one PK field."""
-    if model.orm == "sqlalchemy":
-        return [
-            f
-            for f in _columns(model)
-            if _is_column(model, f) and _PK_RE.search(f.args or "")
-        ]
+    """Columns drawn as the primary key: Django's one PK field, or every
+    primary key column of another ORM's table (composite keys included)."""
+    if model.orm != "django":
+        return [f for f in _columns(model) if _is_column(model, f) and _is_primary_key(model, f)]
     pk = _pk_field(model)
     return [pk] if pk is not None else []
 
 
-def _apps_by_model_name(index: WorkspaceIndex) -> dict[str, list[str]]:
-    """Map bare model name → the apps that define it, in scan order."""
-    out: dict[str, list[str]] = {}
+def relation_targets(index: WorkspaceIndex) -> dict[tuple[bool, str], list[str]]:
+    """Map ``(from a schema file, model name)`` → the apps that define it,
+    in scan order.
+
+    A Python model never points at a Prisma or Drizzle one or the other way
+    round: in a
+    repository with a Django API and a Prisma front end, ``auth.User`` is not
+    the front end's ``User``.
+    """
+    out: dict[tuple[bool, str], list[str]] = {}
     for app in index.apps:
         for m in app.models:
-            out.setdefault(m.name, []).append(app.name)
+            out.setdefault((is_schema_model(m), m.name), []).append(app.name)
     return out
 
 
 def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
-    apps_by_name = _apps_by_model_name(index)
+    targets = relation_targets(index)
     # Refs must point at a column that actually exists on the target table —
     # the explicit PK when one is declared, Django's implicit "id" otherwise.
     pk_by_qualified: dict[str, str] = {}
@@ -155,31 +184,45 @@ def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
             )
     user_model = find_user_model(index)
     user_name = user_model.name if user_model is not None else None
+    schema_names = schema_model_names(index)
     edges: list[_Edge] = []
     for app in index.apps:
         for model in app.models:
             for f in _columns(model):
                 if not f.is_relation or not f.related_model:
                     continue
-                if f.related_model == "self":
+                if is_schema_model(model):
+                    # A schema's keys name a model of the same schema, literally.
+                    if f.related_model not in schema_names.get(app.name, ()):
+                        continue
+                    target = f"{app.name}.{f.related_model}"
+                elif f.related_model == "self":
                     target = f"{app.name}.{model.name}"
                 else:
                     tail = resolve_related_tail(f.related_model, user_name)
-                    if tail is None or tail not in apps_by_name:
+                    target_apps = targets.get((is_schema_model(model), tail or ""))
+                    if tail is None or not target_apps:
                         continue
                     target_app = related_model_app(
-                        f.related_model, tail, app.name, apps_by_name[tail]
+                        f.related_model, tail, app.name, target_apps
                     )
                     target = f"{target_app}.{tail}"
+                field, target_pk = f.name, pk_by_qualified.get(target, "id")
+                if f.key_columns and f.references:
+                    # A row of its own is named after the relation, not a column.
+                    at = f.key_columns.index(f.name) if f.name in f.key_columns else 0
+                    field, target_pk = f.key_columns[at], f.references[at]
                 edges.append(
                     _Edge(
                         src=f"{app.name}.{model.name}",
-                        field=f.name,
+                        field=field,
                         kind=f.relation_kind or "ForeignKey",
                         target=target,
-                        target_pk=pk_by_qualified.get(target, "id"),
+                        target_pk=target_pk,
                         on_delete=f.on_delete,
                         through=f.through_model,
+                        columns=f.key_columns,
+                        references=f.references,
                     )
                 )
     return edges
@@ -247,9 +290,10 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if e.on_delete and e.on_delete.upper() in _DBML_ON_DELETE:
             settings.append(f"delete: {_DBML_ON_DELETE[e.on_delete.upper()]}")
         suffix = f" [{', '.join(settings)}]" if settings else ""
-        lines.append(
-            f"Ref: {e.src}.{e.field} {arrow} {e.target}.{e.target_pk}{suffix}"
-        )
+        source, target = e.field, e.target_pk
+        if len(e.columns) > 1:
+            source, target = f"({', '.join(e.columns)})", f"({', '.join(e.references)})"
+        lines.append(f"Ref: {e.src}.{source} {arrow} {e.target}.{target}{suffix}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -376,7 +420,7 @@ def build_plantuml(index: WorkspaceIndex) -> str:
             qualified = f"{app.name}.{model.name}"
             pk_columns = _primary_key_columns(model)
             lines.append(f'entity "{qualified}" as {_puml_alias(qualified)} {{')
-            if not pk_columns:
+            if _needs_implicit_pk(model):
                 lines.append(f"  * id : {_implicit_pk_type(model)}")
             for pk in pk_columns:
                 fk = " <<FK>>" if pk.is_relation and _is_column(model, pk) else ""
@@ -434,7 +478,7 @@ def _dot_table(model: ParsedModel) -> str:
             f"<B>{html.escape(model.name)}</B></TD></TR>"
         ),
     ]
-    if not pk_columns:
+    if _needs_implicit_pk(model):
         rows.append(
             f"<TR><TD ALIGN=\"LEFT\"><B>id</B></TD><TD>{_implicit_pk_type(model)} · PK</TD></TR>"
         )
