@@ -2449,18 +2449,9 @@ class _WorkspaceResolver:
         return entry
 
     def _lookup(
-        self,
-        path: Path,
-        base: str,
-        hops: int = 0,
-        before_line: int | None = None,
+        self, path: Path, base: str, hops: int = 0, before_line: int | None = None
     ) -> tuple[bool, ParsedModel | None]:
-        """Resolve ``base`` from ``path`` to ``(workspace_defined, def)``.
-
-        ``workspace_defined`` is true when the name resolves to *any* class in
-        the workspace, including one ``_collect_defs`` dropped as a known
-        non-model (a QuerySet/Manager mixin); ``def`` is then ``None``.
-        """
+        """Resolve a visible local/imported binding to its workspace definition."""
         entry = self.load(path)
         if entry is None or hops > _MAX_IMPORT_HOPS:
             return False, None
@@ -2468,42 +2459,33 @@ class _WorkspaceResolver:
         *qual, name = base.split(".")
         if not qual:
             if name in defs:
-                if before_line is not None:
-                    visible = [
-                        definition
-                        for definition in entry.definitions.get(name, ())
-                        if definition.line_number < before_line
-                    ]
-                    if visible:
-                        return True, max(visible, key=lambda definition: definition.line_number)
-                    # No earlier local definition is visible yet; the
-                    # name may still be bound by an import in this module.
-                    target = imports.get(name)
-                    if target is None or target[1] is None:
-                        return False, None
-                    module, imported_name = target
-                    name = imported_name
-                else:
+                if before_line is None:
                     return True, defs[name]
-            if name in non_models:
-                return True, None
-            if name in entry.model_refs:
-                model = self.models_by_label.get(entry.model_refs[name])
-                return model is not None, model
-            target = imports.get(name)
-            if target is None:
-                for star_module in entry.star_imports:
-                    for candidate in _module_files(star_module, str(path), self.root):
-                        found = self._lookup(candidate, name, hops + 1)
-                        if found[0]:
-                            return found
-                return False, None
-            if target[1] is None:
-                return False, None
-            module, name = target[0], target[1]
+                visible = [d for d in entry.definitions.get(name, ()) if d.line_number < before_line]
+                if visible:
+                    return True, max(visible, key=lambda d: d.line_number)
+                target = imports.get(name)
+                if target is None or target[1] is None:
+                    return False, None
+                module, name = target
+            else:
+                if name in non_models:
+                    return True, None
+                if name in entry.model_refs:
+                    model = self.models_by_label.get(entry.model_refs[name])
+                    return model is not None, model
+                target = imports.get(name)
+                if target is None:
+                    for star_module in entry.star_imports:
+                        for candidate in _module_files(star_module, str(path), self.root):
+                            found = self._lookup(candidate, name, hops + 1)
+                            if found[0]:
+                                return found
+                    return False, None
+                if target[1] is None:
+                    return False, None
+                module, name = target
         else:
-            # ``Outer.Inner``: a class nested in a class (#309), defined here or
-            # in the module ``Outer`` is imported from.
             if base in defs:
                 return True, defs[base]
             if base in non_models:
