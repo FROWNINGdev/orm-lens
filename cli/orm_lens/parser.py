@@ -2181,17 +2181,24 @@ def _resolve_and_filter/(
                         continue
                     if "oscar.core.loading" not in imported_content:
                         continue
+                    imported_entry = resolver.load(imported_path)
+                    if imported_entry is None:
+                        continue
                     for imported in candidates:
                         if resolver._resolved(Path(imported.file_path)) != imported_path:
                             continue
                         for base in imported.base_classes:
                             known, parent = resolver.lookup(Path(imported.file_path), base)
-                            resolved_binding = resolver.lookup(source_path, base)[1]
+                            target = (
+                                resolver.lookup(imported_path, base)[1]
+                                if base.split(".")[-1] in imported_entry.model_refs
+                                else None
+                            )
                             if (
                                 parent is None
                                 and not known
-                                and base.split(".")[-1] in entry.model_refs
-                                and resolved_binding is not None
+                                and target is not None
+                                and model_identity(target) in is_model_ids
                             ):
                                 is_model_ids.add(model_identity(imported))
                     if imported_path.is_file():
