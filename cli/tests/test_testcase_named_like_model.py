@@ -165,10 +165,6 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             self.assertEqual([f.name for f in books[0].fields], ["title"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UnresolvedExternalBaseTest(unittest.TestCase):
     def test_base_suffixed_external_mixin_is_not_a_model_root(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -183,3 +179,7 @@ class UnresolvedExternalBaseTest(unittest.TestCase):
             )
             index = scan_workspace(str(root))
             self.assertEqual([m.name for app in index.apps for m in app.models], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
