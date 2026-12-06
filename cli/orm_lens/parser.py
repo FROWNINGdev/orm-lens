@@ -2015,36 +2015,34 @@ def _has_unresolved_external_abstract_ancestry(
     resolver: _WorkspaceResolver,
     seen: frozenset[tuple[str, str]] = frozenset(),
     abstract_ancestor: bool = False,
+    completed: dict[tuple[tuple[str, str], bool], bool] | None = None,
 ) -> bool:
     """Recognize models whose abstract base chain ends outside the workspace."""
+    if completed is None:
+        completed = {}
     path = Path(model.file_path)
     key = (str(resolver._resolved(path)), model.name)
+    state = (key, abstract_ancestor or _is_abstract(model))
     if key in seen:
         return False
-    seen = seen | {key}
-    abstract_ancestor = (
-        abstract_ancestor or _is_abstract(model)
-    )
+    if state in completed:
+        return completed[state]
+
+    next_seen = seen | {key}
+    has_abstract = state[1]
     for base in model.base_classes:
         if base == "object":
             continue
         known, parent = resolver.lookup(path, base, model.line_number)
         if parent is not None:
             if _has_unresolved_external_abstract_ancestry(
-                parent, resolver, seen, abstract_ancestor
+                parent, resolver, next_seen, has_abstract, completed
             ):
+                completed[state] = True
                 return True
             continue
         if known:
-            # A resolved workspace class excluded as a QuerySet/Manager/etc.
-            # must not be reclassified as an external model root.
             continue
-        # These are known abstract Django model roots supplied by external/
-        # packages. They cannot be resolved from the scanned workspace, but a
-        # local abstract class inheriting from one is still a valid model base.
-        # Keep this list explicit: broad "unknown external base" inference
-        # incorrectly promotes non-model mixins such as Wagtail's
-        # ClusterableModel.
         external_base = base.split(".")[-1]
         external_abstract_roots = {
             "TimeStampedEditableModel",  # openwisp-utils
@@ -2053,17 +2051,17 @@ def _has_unresolved_external_abstract_ancestry(
             "GenericUUIDTaggedItemBase",  # django-taggit
             "TaggedItemBase",  # django-taggit
         }
-        # Keep this list explicit: broad suffix-based inference can promote
-        # unrelated external mixins to Django models.
-        if abstract_ancestor and (
+        if has_abstract and (
             external_base in external_abstract_roots
             or external_base.endswith("AbstractBase")
         ):
+            completed[state] = True
             return True
+
+    completed[state] = False
     return False
 
-
-def _resolve_and_filter/(
+def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
     known_non_models: dict[str, set[str]] | None = None,
