@@ -876,6 +876,34 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       .filter((candidate) => candidate.filePath === model.filePath && candidate.lineNumber < model.lineNumber)
       .sort((a, b) => b.lineNumber - a.lineNumber);
     if (sameFile.length) return sameFile[0];
+
+    // Follow an explicit import before using app/name heuristics. The
+    // workspace scan already collected imported model modules; match their
+    // source path so two same-named Base classes cannot be confused.
+    try {
+      const imports = parseImports(fs.readFileSync(model.filePath, 'utf-8'));
+      const binding = imports.get(tail);
+      if (binding?.name) {
+        const module = binding.module;
+        const dots = module.length - module.replace(/^\\.+/, '').length;
+        const parts = module.slice(dots).split('.').filter(Boolean);
+        let baseDir = path.dirname(path.resolve(model.filePath));
+        for (let i = 1; i < dots; i++) baseDir = path.dirname(baseDir);
+        const relative = path.resolve(baseDir, ...parts);
+        const candidates = [
+          relative + '.py',
+          path.join(relative, '__init__.py'),
+        ];
+        const imported = matches.find((candidate) =>
+          candidates.includes(path.resolve(candidate.filePath)) &&
+          candidate.name === binding.name
+        );
+        if (imported) return imported;
+      }
+    } catch {
+      // Parsing an unavailable source file must not prevent conservative fallback.
+    }
+
     // Prefer a same-app definition only when it is unique; otherwise an
     // ambiguous name must remain unresolved rather than selecting the wrong app.
     const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
