@@ -101,7 +101,7 @@ export function looksLikeModel(
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel|PermissionsMixin)$/.test(tail)
     ) {
       return true;
     }
@@ -754,7 +754,7 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
  */
 function abstractBasesFields(
   model: ParsedModel,
-  byName: Map<string, ParsedModel>,
+  resolveParent: (model: ParsedModel, base: string) => ParsedModel | undefined,
   stack: readonly string[] = []
 ): ParsedField[] {
   const out: ParsedField[] = [];
@@ -762,7 +762,7 @@ function abstractBasesFields(
   for (const base of model.baseClasses) {
     const tail = base.split('.').pop() ?? '';
     if (stack.includes(tail)) continue;
-    const parent = byName.get(tail);
+    const parent = resolveParent(model, base);
     let contributed: ParsedField[];
     if (!parent) {
       contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
@@ -771,7 +771,7 @@ function abstractBasesFields(
     } else {
       const hidden = new Set([...parent.fields.map((f) => f.name), ...(parent.removedFields ?? [])]);
       contributed = [
-        ...abstractBasesFields(parent, byName, [...stack, tail]).filter((f) => !hidden.has(f.name)),
+        ...abstractBasesFields(parent, resolveParent, [...stack, tail]).filter((f) => !hidden.has(f.name)),
         ...parent.fields.map((f) => ({
           ...f,
           inheritedFrom: f.inheritedFrom ?? parent.name,
@@ -796,15 +796,25 @@ function abstractBasesFields(
  * exactly as an override does in Django.
  */
 function attachInheritedFields(allDefs: ParsedModel[]): void {
-  const byName = new Map<string, ParsedModel>();
-  for (const m of allDefs) {
-    // First definition wins when two files declare the same class name; the
-    // parser has no import graph to disambiguate with.
-    if (!byName.has(m.name)) byName.set(m.name, m);
+  const byName = new Map<string, ParsedModel[]>();
+  for (const model of allDefs) {
+    const matches = byName.get(model.name) ?? [];
+    matches.push(model);
+    byName.set(model.name, matches);
   }
-  for (const m of allDefs) {
-    const own = new Set([...m.fields.map((f) => f.name), ...(m.removedFields ?? [])]);
-    m.inheritedFields = abstractBasesFields(m, byName).filter((f) => !own.has(f.name));
+  const resolveParent = (model: ParsedModel, base: string): ParsedModel | undefined => {
+    const tail = base.split('.').pop() ?? '';
+    const matches = byName.get(tail) ?? [];
+    const sameFile = matches
+      .filter((candidate) => candidate.filePath === model.filePath && candidate.lineNumber < model.lineNumber)
+      .sort((a, b) => b.lineNumber - a.lineNumber);
+    if (sameFile.length) return sameFile[0];
+    const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
+    return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
+  };
+  for (const model of allDefs) {
+    const own = new Set([...model.fields.map((f) => f.name), ...(model.removedFields ?? [])]);
+    model.inheritedFields = abstractBasesFields(model, resolveParent).filter((f) => !own.has(f.name));
   }
 }
 
@@ -862,8 +872,12 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   const resolveParent = (model: ParsedModel, base: string): ParsedModel | undefined => {
     const tail = base.split('.').pop() ?? '';
     const matches = byName.get(tail) ?? [];
-    // The parser has no import graph in this layer. Prefer a definition in the
-    // same Django app; only use a global match when it is unambiguous.
+    const sameFile = matches
+      .filter((candidate) => candidate.filePath === model.filePath && candidate.lineNumber < model.lineNumber)
+      .sort((a, b) => b.lineNumber - a.lineNumber);
+    if (sameFile.length) return sameFile[0];
+    // Prefer a same-app definition only when it is unique; otherwise an
+    // ambiguous name must remain unresolved rather than selecting the wrong app.
     const sameApp = matches.filter((candidate) => candidate.appName === model.appName);
     return sameApp.length === 1 ? sameApp[0] : matches.length === 1 ? matches[0] : undefined;
   };
@@ -889,7 +903,9 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       if (tail === 'object') continue;
       const parent = resolveParent(model, base);
       if (parent) {
-        if (hasUnresolvedAbstractAncestry(parent, seen, abstract)) return true;
+        // Each base branch gets its own ancestry path. A shared parent reached
+        // through one branch must not suppress a later abstract path.
+        if (hasUnresolvedAbstractAncestry(parent, new Set(seen), abstract)) return true;
         continue;
       }
 
