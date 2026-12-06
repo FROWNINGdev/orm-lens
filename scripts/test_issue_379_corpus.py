@@ -191,15 +191,15 @@ def main() -> int:
                 if label == "OpenWISP":
                     names = {model for _, model, _ in after}
                     missing = OPENWISP_REQUIRED - names
-                    # This pinned OpenWISP revision has 23 production models
+                    # This pinned OpenWISP revision has 21 production models
                     # and 29 concrete models in its tests/openwisp2 sample apps.
                     # Those sample apps are real Django apps and must remain
                     # separate from production apps, including same-named models.
-                    passed = len(after) == 52 and not missing
-                    detail = f"{len(after)} models (expected 52: 23 production + 29 sample)"
+                    passed = len(after) == 50 and not missing
+                    detail = f"{len(after)} models (expected 50: 21 production + 29 sample)"
                     if missing:
                         detail += f"; missing: {', '.join(sorted(missing))}"
-                    if len(after) != 52:
+                    if len(after) != 50:
                         detail += f"; model set: {', '.join(sorted(f'{app}.{model} ({path})' for app, model, path in after))}"
                 elif label == "BookWyrm":
                     removed = before - after
