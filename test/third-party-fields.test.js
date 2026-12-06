@@ -141,3 +141,33 @@ class Settings(models.Model):
   assert.equal(customer.relatedName, 'settings');
   assert.equal(customer.onDelete, 'CASCADE');
 });
+
+test('django-polymorphic contributes one content type relation at the concrete base', () => {
+  const models = parseModelsFile('/project/assets/models.py', `
+from django.db import models
+from polymorphic.models import PolymorphicModel as PolymorphicBase
+
+class Asset(PolymorphicBase):
+    title = models.CharField(max_length=255)
+
+class Image(Asset):
+    caption = models.CharField(max_length=255)
+`);
+  const asset = models.find((m) => m.name === 'Asset');
+  const image = models.find((m) => m.name === 'Image');
+  assert.ok(asset && image);
+  assert.deepEqual(asset.inheritedFields.map((f) => [
+    f.name, f.relatedModel, f.relationKind, f.onDelete
+  ]), [['polymorphic_ctype', 'contenttypes.ContentType', 'ForeignKey', 'CASCADE']]);
+  assert.deepEqual(image.inheritedFields, []);
+});
+
+test('an unrelated base called PolymorphicModel gains no content type field', () => {
+  const [asset] = parseModelsFile('/project/assets/models.py', `
+from myapp.bases import PolymorphicModel
+
+class Asset(PolymorphicModel):
+    pass
+`);
+  assert.deepEqual(asset.inheritedFields, []);
+});

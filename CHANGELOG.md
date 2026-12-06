@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Spanish translations for the queryset rules.** The documentation for
+  `DOL001` through `DOL008` is now available in Spanish under
+  `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
+  to the translated pages. Refs #99.
+
 - **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
   the matching MCP tools now read `.prisma` files, including schemas split
   over several files, without Node, the Prisma CLI or a database. Foreign
@@ -79,9 +84,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
+  DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
+  `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
+  the query, not on evaluation. The DOL007 list example had a one-line loop the
+  rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
+  differ on multi-valued relations.
+
 - **SARIF help links for Alembic rules.** They pointed at anchors in
   `docs/rules/migrations.md` that do not exist; they now open
   `docs/rules/alembic.md`.
+
+- **parser: custom django-taggit tag and through models are recognized.**
+  The parser includes the inherited `TagBase` fields and respects an earlier
+  plain base that explicitly removes a field with `slug = None`.
+  Fixes #405 (#418).
+
+- **parser: a plain class is never a model, even when a model shares its name.**
+  `class Group:` or `class Group(object):` next to a real `Group(models.Model)`
+  was emitted as a second model. Fixes #401 (#411).
+
+- **parser: django-polymorphic's content-type relation is recognized.**
+  `polymorphic_ctype` belongs to the first concrete `PolymorphicModel` subclass
+  and is not reported again on multi-table children. Fixes #403 (#412).
+
+- **parser: `field = cast(Any, None)` removes an inherited field.** Typed
+  projects such as PostHog write it instead of `= None` so mypy accepts the
+  override; `typing.cast(...)` and types with commas (`dict[str, Any]`) work
+  too. Fixes #408 (#413).
+
+- **parser: models in sub-packages below `models/` are scanned.** Both
+  parsers opened only files directly inside a `models/` folder, so PostHog's
+  `models/team/team.py` and Plane's `db/models/integration/` were invisible
+  and drift reported their tables as stale. The search for an enclosing
+  `models/` package stops at the first directory that is not a package, so
+  apps under an unrelated folder named `models` keep their own labels. An
+  excluded helper base such as `Handler` no longer hides an explicit
+  `models.Model` base. Fixes #399 (#435).
+
+- **drift: operation subclasses imported from a helper module are replayed.**
+  A field added with a subclass of `migrations.AddField` defined in another
+  module, such as PostHog's `AddFieldIfMissing`, was reported as never
+  migrated, a blocking finding. The module is now found inside the project
+  and parsed without running it, with the same rules as a subclass defined in
+  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
+  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
 
 ## [py-1.18.8] - 2026-12-01
 

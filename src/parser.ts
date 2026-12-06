@@ -89,20 +89,22 @@ export function resolveRelatedTail(
  * recognised. Mirrors `_looks_like_model` in cli/orm_lens/parser.py.
  */
 const NON_MODEL_TAIL =
-  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin)$/;
+  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
+  // An excluded name only beats the Mixin / Abstract* guesses; it must not
+  // beat a real model base such as models.Model.
+  const excluded = baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''));
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
       return true;
     }
+    if (!excluded && (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail))) return true;
   }
   return false;
 }
@@ -278,9 +280,10 @@ function buildBodyRegexes(indent: number) {
     ALIASED_FIELD_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(`
     ),
-    // `a = None` or chained `a = b = None`; group 1 holds the targets.
+    // `a = None`, chained `a = b = None` or `a = cast(Any, None)`;
+    // group 1 holds the targets.
     REMOVED_RE: new RegExp(
-      `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*None\\s*(?:#.*)?$`
+      `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*(?:None|(?:typing\\.)?cast\\([^()]*,\\s*None\\))\\s*(?:#.*)?$`
     ),
     META_START_RE: new RegExp(`^${w}class\\s+Meta\\s*(?:\\([^)]*\\))?\\s*:`),
     META_ITEM_RE: new RegExp(
@@ -447,6 +450,16 @@ function readBalancedArgs(lines: string[], startIdx: number): {
   return { argsBlock: parts.join(''), endIdx: lines.length - 1 };
 }
 
+const polymorphicBases = new WeakMap<ParsedModel, ReadonlySet<string>>();
+
+function isPolymorphicImport(base: string, imports: Map<string, ImportTarget>): boolean {
+  const [head, ...tail] = base.split('.');
+  const target = imports.get(head);
+  if (!target) return false;
+  const qualified = [target.module, target.name, ...tail].filter(Boolean).join('.');
+  return qualified === 'polymorphic.models.PolymorphicModel';
+}
+
 /**
  * Pass 1 only: collect every class definition (name, bases, fields, Meta).
  *
@@ -471,6 +484,9 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
     .map((l) => l.replace(/\t/g, '    '));
   const insideStrings = linesInsideStrings(lines);
   const fieldAliases = fieldImportAliases(lines, insideStrings);
+  const imports = content.includes('polymorphic')
+    ? parseImports(lines.map((line, i) => insideStrings.has(i) ? '' : line).join('\n'))
+    : undefined;
   const models: ParsedModel[] = [];
   const parent = path.basename(path.dirname(filePath));
   const appName =
@@ -512,6 +528,11 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       meta: {},
       baseClasses,
     };
+
+    if (imports) {
+      const bases = baseClasses.filter((base) => isPolymorphicImport(base, imports));
+      if (bases.length) polymorphicBases.set(model, new Set(bases));
+    }
 
     const indent = detectClassIndent(lines, classHeaderEnd);
     const {
@@ -671,6 +692,20 @@ const authM2m = (name: string, target: string): ParsedField => ({
   inheritedFrom: 'PermissionsMixin',
 });
 
+const POLYMORPHIC_CTYPE: ParsedField = {
+  name: 'polymorphic_ctype',
+  type: 'ForeignKey',
+  args: '"contenttypes.ContentType", null=True, editable=False, ' +
+    'on_delete=models.CASCADE, related_name="polymorphic_%(app_label)s.%(class)s_set+"',
+  isRelation: true,
+  lineNumber: 0,
+  relatedModel: 'contenttypes.ContentType',
+  relationKind: 'ForeignKey',
+  relatedName: 'polymorphic_%(app_label)s.%(class)s_set+',
+  onDelete: 'CASCADE',
+  inheritedFrom: 'PolymorphicModel',
+};
+
 const ABSTRACT_BASE_USER = [
   djangoField('password', 'CharField', 'max_length=128', 'AbstractBaseUser'),
   djangoField('last_login', 'DateTimeField', 'blank=True, null=True', 'AbstractBaseUser'),
@@ -752,7 +787,9 @@ function abstractBasesFields(
     if (stack.includes(tail)) continue;
     const parent = byName.get(tail);
     let contributed: ParsedField[];
-    if (!parent) {
+    if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
+      contributed = [{ ...POLYMORPHIC_CTYPE }];
+    } else if (!parent) {
       contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
       continue;
@@ -813,7 +850,7 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
 export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   attachInheritedFields(allDefs);
   const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses)).map((m) => m.name)
+    allDefs.filter((m) => looksLikeModel(m.baseClasses) || polymorphicBases.has(m)).map((m) => m.name)
   );
   let changed = true;
   while (changed) {
@@ -829,7 +866,13 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       }
     }
   }
-  return allDefs.filter((m) => isModelName.has(m.name) && !isAbstract(m));
+  return allDefs.filter(
+    (m) =>
+      m.baseClasses.length > 0 &&
+      !(m.baseClasses.length === 1 && m.baseClasses[0] === 'object') &&
+      isModelName.has(m.name) &&
+      !isAbstract(m)
+  );
 }
 
 /**
@@ -844,14 +887,43 @@ export function parseModelsFile(filePath: string, content: string): ParsedModel[
   return resolveAndFilter(collectDefs(filePath, content));
 }
 
+function isAppDir(dir: string): boolean {
+  try {
+    if (fs.statSync(path.join(dir, 'migrations')).isDirectory()) return true;
+  } catch {
+    // No migrations directory; apps.py is the other Django app marker.
+  }
+  return fs.existsSync(path.join(dir, 'apps.py'));
+}
+
+function modelsParent(fsPath: string): string | null {
+  let current = path.dirname(fsPath);
+  for (;;) {
+    if (path.basename(current) === 'models') return path.dirname(current);
+    const up = path.dirname(current);
+    // Stop at the first directory that is not a package. Another folder named
+    // models/ higher in the tree must not merge unrelated apps.
+    if (up === current || !fs.existsSync(path.join(current, '__init__.py'))) return null;
+    current = up;
+  }
+}
+
 function appDirFor(fsPath: string): { dir: string; name: string } {
   const parent = path.dirname(fsPath);
-  const parentName = path.basename(parent);
-  if (parentName === 'models') {
-    const grand = path.dirname(parent);
-    return { dir: grand, name: path.basename(grand) };
+  const start = path.basename(parent) === 'models' ? path.dirname(parent) : parent;
+  // Match the CLI's _app_dir_for: prefer an app marker found walking up, but
+  // fall back to the directory above the enclosing models/ package so nested
+  // modules stay with their siblings even without apps.py or migrations/.
+  const fallback = modelsParent(fsPath) ?? start;
+  let current = start;
+  while (!isAppDir(current)) {
+    const up = path.dirname(current);
+    if (up === current || !fs.existsSync(path.join(up, '__init__.py'))) {
+      return { dir: fallback, name: path.basename(fallback) };
+    }
+    current = up;
   }
-  return { dir: parent, name: parentName };
+  return { dir: current, name: path.basename(current) };
 }
 
 // Convert a "**/name/**" style glob prefix/segment into a simple test.
@@ -945,8 +1017,12 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         results.push(full);
         continue;
       }
-      // models/<something>.py — the split-package layout.
-      if (path.basename(dir) === 'models' && entry.name.endsWith('.py')) {
+      // Any module below a models/ folder is a model source, not just its
+      // direct children: PostHog keeps models in models/team/team.py. Include
+      // the root's own name so a workspace opened at models/ keeps its files.
+      const relParts = rel.split('/').filter(Boolean);
+      const dirParts = [path.basename(root), ...relParts.slice(0, -1)];
+      if (dirParts.includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }
@@ -1139,20 +1215,26 @@ export async function scanWorkspace(
   // Primary path: ask VS Code's file index. Fast when it's warm, honours
   // user files.exclude, works for multi-root workspaces.
   const results = await Promise.all(
-    folders.flatMap((folder) => [
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/models/*.py'),
-        excludePattern
-      ),
-    ])
+    folders.flatMap((folder) => {
+      const patterns = [
+        '**/{models,abstract_models}.py',
+        '{models,abstract_models}.py',
+        '**/models/*.py',
+        '**/models/**/*.py',
+      ];
+      // RelativePattern matches below its base. A workspace opened at the
+      // models/ folder has no "models" segment under it, so nested modules
+      // also need a plain recursive query.
+      if (path.basename(folder.uri.fsPath) === 'models') {
+        patterns.push('**/*.py');
+      }
+      return patterns.map((pattern) =>
+        vscode.workspace.findFiles(
+          new vscode.RelativePattern(folder, pattern),
+          excludePattern
+        )
+      );
+    })
   );
   const seen = new Set<string>();
   const uris: vscode.Uri[] = [];

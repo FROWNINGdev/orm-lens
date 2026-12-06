@@ -416,10 +416,11 @@ def _build_body_regexes(indent: int):
         "ALIASED_FIELD_RE": re.compile(
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
         ),
-        # ``a = None`` or chained ``a = b = None``; group 1 holds the targets.
+        # ``a = None``, chained ``a = b = None`` or ``a = cast(Any, None)``;
+        # group 1 holds the targets.
         "REMOVED_RE": re.compile(
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*(?:\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*)*){ann}"
-            r"\s*=\s*None\s*(?:#.*)?$"
+            r"\s*=\s*(?:None|(?:typing\.)?cast\([^()]*,\s*None\))\s*(?:#.*)?$"
         ),
         "META_START_RE": re.compile(rf"^{w}class\s+Meta\s*(?:\([^)]*\))?\s*:"),
         "META_ITEM_RE": re.compile(
@@ -774,6 +775,9 @@ def _looks_like_model(
     ``class TimeStampMixin(models.Model)`` is still seeded through its
     ``models.Model`` base.
     """
+    # An excluded name only beats the Mixin / Abstract* guesses; it must not
+    # beat a real model base such as ``models.Model``.
+    excluded = any(NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes)
     for b in base_classes:
         tail = b.split(".")[-1]
         if NON_MODEL_TAIL.match(tail):
@@ -795,11 +799,13 @@ def _looks_like_model(
             # subclasses into models (#249 follow-up).
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            if not excluded:
+                return True
         if re.search(r"Mixin$", tail):
             if is_workspace_defined is not None and is_workspace_defined(b):
                 continue
-            return True
+            if not excluded:
+                return True
     return False
 
 
@@ -1514,6 +1520,7 @@ _MODEL_ROOT_TAIL = re.compile(
 _DJANGO_MODEL_MODULE = re.compile(r"^django\.db\.models(\.base)?$")
 _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "solo.models": ("SingletonModel",),
+    "taggit.models": ("TagBase", "ItemBase", "TaggedItemBase", "GenericTaggedItemBase"),
     "tree_queries.models": ("TreeNode",),
     "treebeard.mp_tree": ("MP_Node",),
     "treebeard.ns_tree": ("NS_Node",),
@@ -1641,6 +1648,21 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
         _django_field("restored_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
         _django_field("transaction_id", "UUIDField", "blank=True, null=True", "SoftDeleteModel"),
     ),
+    ("polymorphic.models", "PolymorphicModel"): (
+        ParsedField(
+            name="polymorphic_ctype",
+            type="ForeignKey",
+            args='"contenttypes.ContentType", null=True, editable=False, '
+            'on_delete=models.CASCADE, related_name="polymorphic_%(app_label)s.%(class)s_set+"',
+            is_relation=True,
+            line_number=0,
+            related_model="contenttypes.ContentType",
+            relation_kind="ForeignKey",
+            related_name="polymorphic_%(app_label)s.%(class)s_set+",
+            on_delete="CASCADE",
+            inherited_from="PolymorphicModel",
+        ),
+    ),
     ("rest_framework_api_key.models", "AbstractAPIKey"): (
         _django_field("id", "CharField", "max_length=150, unique=True, primary_key=True, editable=False", "AbstractAPIKey"),
         _django_field("prefix", "CharField", "max_length=8, unique=True, editable=False", "AbstractAPIKey"),
@@ -1649,6 +1671,10 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
         _django_field("name", "CharField", "max_length=50, blank=False, default=None", "AbstractAPIKey"),
         _django_field("revoked", "BooleanField", "blank=True, default=False", "AbstractAPIKey"),
         _django_field("expiry_date", "DateTimeField", "blank=True, null=True", "AbstractAPIKey"),
+    ),
+    ("taggit.models", "TagBase"): (
+        _django_field("name", "CharField", "max_length=100, unique=True", "TagBase"),
+        _django_field("slug", "SlugField", "max_length=100, unique=True, allow_unicode=True", "TagBase"),
     ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
@@ -1733,6 +1759,7 @@ def _abstract_bases_fields(
     """
     out: list[ParsedField] = []
     taken: set[str] = set()
+    shadowed_by_mixins: set[str] = set()
     model_key = (
         str(resolver._resolved(Path(model.file_path)))
         if resolver is not None
@@ -1771,10 +1798,23 @@ def _abstract_bases_fields(
             if is_mptt_base:
                 contributed = _django_mptt_fields(mptt_names)
             elif third_party is not None:
-                contributed = [replace(f) for f in third_party]
+                contributed = [
+                    replace(f)
+                    for f in third_party
+                    if f.inherited_from != "TagBase" or f.name not in shadowed_by_mixins
+                ]
             else:
                 contributed = [replace(f) for f in DJANGO_ABSTRACT_BASES.get(target, ())]
         elif parent is model or not _is_abstract(parent):
+            if (
+                parent is not model
+                and parent.removed_fields
+                and not _has_model_ancestry(
+                    parent, by_name, resolver, frozenset({model_key}), known_non_models
+                )
+            ):
+                # An earlier plain base can hide a TagBase field without contributing fields.
+                shadowed_by_mixins.update(parent.removed_fields)
             continue
         else:
             parent_key = (
@@ -2053,6 +2093,10 @@ def _resolve_and_filter(
 
     result: list[ParsedModel] = []
     for m in all_defs:
+        # Bare classes can contain nested abstract models, so keep them
+        # during collection but never emit them as Django models.
+        if not m.base_classes or m.base_classes == ["object"]:
+            continue
         if m.name not in is_model_name:
             continue
         abstract_val = m.meta.get("abstract", "").strip()
@@ -2562,10 +2606,15 @@ def _iter_python_files(root: Path, excludes: Sequence[str]) -> Iterable[Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
+            # Big apps split models/ into sub-packages: PostHog keeps Team in
+            # models/team/team.py, Plane in db/models/integration/. Any .py
+            # below a models/ folder is a model source, not just its children.
+            # Include the root's own name: a workspace opened at the models/
+            # folder keeps its direct files as model sources.
+            parts = (root.name,) + Path(dirpath).relative_to(root).parts
+            under_models = "models" in parts
             if name in MODEL_SOURCE_FILES or (
-                os.path.basename(dirpath) == "models"
-                and name.endswith(".py")
-                and name != "__init__.py"
+                under_models and name.endswith(".py") and name != "__init__.py"
             ):
                 full = Path(dirpath) / name
                 rel_posix = full.relative_to(root).as_posix()
