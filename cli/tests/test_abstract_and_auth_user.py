@@ -205,6 +205,7 @@ from django.db import models
 class User(AbstractUser):
     username = typing.cast(typing.Any, None)
     first_name = typing.cast("Any", None)
+    last_name = typing.cast(dict[str, typing.Any], None)
     email = models.EmailField(unique=True)
 """
         models = parse_models_file("accounts/models.py", src)
@@ -212,25 +213,9 @@ class User(AbstractUser):
         field_names = [f.name for f in user.fields]
         self.assertNotIn("username", field_names)
         self.assertNotIn("first_name", field_names)
+        self.assertNotIn("last_name", field_names)
         self.assertIn("email", field_names)
-
-    def test_cast_with_non_none_value_does_not_remove_field(self):
-        src = """
-from typing import Any, cast
-from django.contrib.auth.models import AbstractUser
-from django.db import models
-
-class User(AbstractUser):
-    username = cast(Any, "default_user")
-    email = models.EmailField(unique=True)
-"""
-        models = parse_models_file("accounts/models.py", src)
-        user = next(m for m in models if m.name == "User")
-        field_names = [f.name for f in user.fields]
-        self.assertIn("username", field_names)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-

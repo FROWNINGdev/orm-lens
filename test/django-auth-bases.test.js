@@ -157,6 +157,25 @@ class User(AbstractUser):
   assert.ok(!names.includes('last_name'));
 });
 
+test('cast(..., None) removes the field like a plain None', () => {
+  const u = user(`from typing import Any, cast
+import typing
+from django.contrib.auth.models import AbstractUser
+
+
+
+class User(AbstractUser):
+    username = cast(Any, None)
+    first_name = typing.cast("Any", None)
+    last_name = cast(dict[str, Any], None)
+`);
+  const names = u.inheritedFields.map((f) => f.name);
+  assert.ok(!names.includes('username'));
+  assert.ok(!names.includes('first_name'));
+  assert.ok(!names.includes('last_name'));
+  assert.ok(names.includes('is_staff'));
+});
+
 test('a function after the model is not read as its body', () => {
   const u = user(`from django.contrib.auth.models import AbstractUser
 
