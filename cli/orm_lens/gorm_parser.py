@@ -366,6 +366,11 @@ class _File:
     """Types passed to ``AutoMigrate``: ``model.User``, ``User``."""
     module: Path | None = None
     """The directory of the Go module the file is in."""
+    name: str = ""
+    """The package clause: ``package catalog``."""
+    bare: dict[str, str] = field(default_factory=dict)
+    """Import path -> the name an import without an alias got from its path;
+    rebound to the package clause once the package is read."""
 
 
 _IMPORT_SPEC_RE = re.compile(r'^\s*(?:(' + _IDENT + r'|\.|_)\s+)?"([^"]+)"', re.M)
@@ -391,7 +396,7 @@ def _import_name(path: str) -> str:
     return re.sub(r"^go-", "", last.split(".")[0]).replace("-", "_")
 
 
-def _imports(text: str, code: str) -> dict[str, str]:
+def _imports(text: str, code: str, bare: dict[str, str] | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for m in re.finditer(r"\bimport\s*(\(|\"|" + _IDENT + r"|\.|_)", code):
         start = m.start(1)
@@ -404,6 +409,8 @@ def _imports(text: str, code: str) -> dict[str, str]:
             alias, path = spec.group(1), spec.group(2)
             if alias not in ("_", "."):
                 out[alias or _import_name(path)] = path
+                if not alias and bare is not None:
+                    bare[path] = _import_name(path)
     return out
 
 
@@ -440,7 +447,13 @@ def _parse_file(path: Path, text: str) -> _File:
 
     def spec(begin: int, end: int) -> None:
         """One type spec: ``Name[T any] struct {...}``, ``Name = X`` or ``Name X``."""
-        m = re.match(rf"\s*({_IDENT})\s*(\[[^\]]*\])?\s*(=\s*)?", code[begin:end])
+        # A type parameter list names a parameter and its constraint
+        # (``[T any]``, ``[K comparable, V any]``); ``[]`` and ``[16]`` start a
+        # slice or array type (``type Payload []byte``).
+        m = re.match(
+            rf"\s*({_IDENT})\s*(\[\s*{_IDENT}(?:\s*,\s*{_IDENT})*\s+[A-Za-z_~(*][^\]]*\])?\s*(=\s*)?",
+            code[begin:end],
+        )
         if not m:
             return
         rest = begin + m.end()
@@ -492,7 +505,11 @@ def _parse_file(path: Path, text: str) -> _File:
             arg = _MIGRATED_ARG_RE.match(code[a:b])
             if arg:
                 migrated.append(next(g for g in arg.groups() if g))
-    return _File(path, path.parent, _imports(text, code), structs, defined, methods, migrated)
+    bare: dict[str, str] = {}
+    imports = _imports(text, code, bare)
+    clause = re.search(rf"^\s*package\s+({_IDENT})", code, re.M)
+    return _File(path, path.parent, imports, structs, defined, methods, migrated,
+                 name=clause.group(1) if clause else "", bare=bare)
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +584,21 @@ class _Project:
                 self.defined.setdefault((f.package, name), (f, underlying))
             for (receiver, method), literal in f.methods.items():
                 self.methods[(f.package, receiver, method)] = literal
+        # Go binds an import without an alias to the imported package's own
+        # ``package`` clause, which need not match the last path element
+        # (``example.com/shop/store`` may say ``package catalog``).
+        names: dict[Path, str] = {}
+        for f in files:
+            if f.name and not f.name.endswith("_test"):
+                names.setdefault(f.package, f.name)
+        for f in files:
+            for path, guessed in f.bare.items():
+                directory = packages.get(path)
+                declared = names.get(directory) if directory is not None else None
+                if declared and declared != guessed:
+                    if f.imports.get(guessed) == path:
+                        del f.imports[guessed]
+                    f.imports.setdefault(declared, path)
 
     def lookup(self, f: _File, name: str) -> tuple[Path | None, str, str]:
         """(package directory, or ``None`` outside the modules read; import path; name)."""
@@ -815,6 +847,14 @@ class _Config:
     the module's own settings are applied."""
 
 
+_CONFIG_KEYS = (
+    "DisableForeignKeyConstraintWhenMigrating",
+    "IgnoreRelationshipsWhenMigrating",
+    "SingularTable",
+    "TablePrefix",
+)
+
+
 def _config(texts: list[str]) -> _Config:
     """The literal settings of ``gorm.Config`` and ``schema.NamingStrategy``.
     Any ``DisableForeignKeyConstraintWhenMigrating: true`` in the modules
@@ -898,7 +938,10 @@ def _guess(models: dict[int, _Model], model: _Model, rel: _Relation) -> _Key | N
         return None
     foreign = _names(rel.tags, "FOREIGNKEY")
     references = _names(rel.tags, "REFERENCES")
-    if rel.slice:
+    if rel.tags.get("BELONGSTO"):
+        # ``belongsTo:`` starts at the belongs side, then falls back to has.
+        levels = ["belongs", "has"]
+    elif rel.slice:
         levels = ["has"]
     elif target is model:
         levels = ["belongs", "has"]
@@ -1026,10 +1069,15 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
         rows_of[id(struct)] = rows
         out.append(parsed)
 
-    # When two keys use one column, the one GORM's default names give comes first.
-    for key in sorted(keys.values(), key=lambda k: k.named):
+    # A row holds one relation. Single-column keys go first, since they have
+    # no other column to use; a composite key then takes the first of its
+    # columns still free (``(tenant_id, scope_id)`` next to a ``Tenant`` key on
+    # ``tenant_id`` is held by ``scope_id``) and keeps its full tuples. When
+    # two keys use one column, the one GORM's default names give comes first.
+    for key in sorted(keys.values(), key=lambda k: (len(k.columns) > 1, k.named)):
         rows = rows_of[id(key.holder.struct)]
-        if any(rows[c.name].is_relation for c in key.columns[:1]):
+        carrier = next((c for c in key.columns if not rows[c.name].is_relation), None)
+        if carrier is None:
             # One column, two keys (``SysBaseMenu.Parameters`` and
             # ``SysMenu.Parameters`` on one ``sys_base_menu_id``): the first is shown.
             continue
@@ -1037,7 +1085,7 @@ def build_models(project: _Project, structs: list[_Struct], configs: dict[Path, 
             # GORM gives the key the data type of the column it points at.
             if "TYPE" not in column.tags:
                 rows[column.name].type = referenced.type
-        row = rows[key.columns[0].name]
+        row = rows[carrier.name]
         row.is_relation = True
         row.related_model = names[id(key.target.struct)]
         single = key.columns[0] if len(key.columns) == 1 else None
@@ -1124,6 +1172,7 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
     owner_names: set[str] = set()
     # GORM adds a join field only once: a name both sides give (``TenantID``) is one column.
     by_name: dict[str, ParsedField] = {}
+    sides: list[tuple[_Model, list[ParsedField], list[_Column]]] = []
     for side, option, join_names, is_owner in ((owner, "FOREIGNKEY", _names(rel.tags, "JOINFOREIGNKEY"), True),
                                                (target, "REFERENCES", _names(rel.tags, "JOINREFERENCES"), False)):
         side_keys = keys(side, option)
@@ -1146,8 +1195,13 @@ def _join_table(table: str, owner: _Model, target: _Model, rel: _Relation, names
                 by_name[go_name] = row
                 model.fields.append(row)
             side_rows.append(row)
-        # One constraint per side, over all its columns, as for a composite key of a
-        # model, held by its first column that holds no other.
+        sides.append((side, side_rows, side_keys))
+    # One constraint per side, over all its columns, as for a composite key of a
+    # model, held by its first row that holds no other. The side with fewer
+    # columns picks first: with ``(tenant_id, account_id)`` on the owner and
+    # ``tenant_id`` alone on the target, the target's goes on ``tenant_id`` and
+    # the owner's on ``account_id``, so both are shown.
+    for side, side_rows, side_keys in sorted(sides, key=lambda s: len(s[1])):
         first = next((r for r in side_rows if not r.is_relation), None)
         if first is not None:
             first.is_relation = True
@@ -1351,7 +1405,9 @@ def scan_gorm_models(
             read += 1
             rel = path.parent.relative_to(module).as_posix()
             packages[modules[module] if rel == "." else f"{modules[module]}/{rel}"] = path.parent
-            if "Config{" in text or "NamingStrategy" in text:
+            # The settings ``_config`` reads, whatever spacing the literal has
+            # (``&gorm.Config {...}``).
+            if any(key in text for key in _CONFIG_KEYS):
                 settings.setdefault(module, []).append(text)
             # ``type Status string`` alone in a file is still a type of the package.
             if any(word in text for word in ("type", "func", "AutoMigrate", "CreateTable")):

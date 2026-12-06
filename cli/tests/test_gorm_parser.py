@@ -647,6 +647,109 @@ def test_join_columns_both_sides_name_are_one(tmp_path: Path) -> None:
     ]
 
 
+ROUND5 = {
+    "go.mod": GO_MOD,
+    "store/item.go": """package catalog
+
+type Item struct {
+\tID   uint
+\tName string
+}
+""",
+    "main.go": """package main
+
+import (
+\t"example.com/shop/model"
+\t"example.com/shop/store"
+\t"gorm.io/gorm"
+)
+
+func migrate() {
+\tdb, _ := gorm.Open(nil, &gorm.Config {DisableForeignKeyConstraintWhenMigrating: true})
+\tdb.AutoMigrate(&catalog.Item{}, &model.Blob{})
+}
+""",
+    "model/models.go": """package model
+
+type Payload []byte
+
+type Hash [32]byte
+
+type Blob struct {
+\tID   uint `gorm:"primaryKey"`
+\tData Payload
+\tSum  Hash
+}
+
+type Company struct {
+\tID        uint `gorm:"primaryKey"`
+\tCompanyID uint
+}
+
+type Employee struct {
+\tID        uint `gorm:"primaryKey"`
+\tCompanyID uint
+\tCompany   Company `gorm:"belongsTo:Company;foreignKey:CompanyID"`
+}
+
+type Tenant struct {
+\tID uint `gorm:"primaryKey"`
+}
+
+type Scope struct {
+\tTenantID uint `gorm:"primaryKey"`
+\tID       uint `gorm:"primaryKey"`
+}
+
+type Assignment struct {
+\tID       uint `gorm:"primaryKey"`
+\tTenantID uint
+\tScopeID  uint
+\tTenant   Tenant
+\tScope    Scope `gorm:"foreignKey:TenantID,ScopeID;references:TenantID,ID"`
+}
+
+type Role struct {
+\tTenantID uint `gorm:"primaryKey"`
+}
+
+type Account struct {
+\tTenantID uint   `gorm:"primaryKey"`
+\tID       uint   `gorm:"primaryKey"`
+\tRoles    []Role `gorm:"many2many:account_roles;joinForeignKey:TenantID,AccountID;joinReferences:TenantID"`
+}
+""",
+}
+
+
+def _keys(model: ParsedModel) -> list[tuple[Any, ...]]:
+    return [(f.name, f.related_model, f.key_columns, f.references) for f in model.fields if f.is_relation]
+
+
+def test_package_clause_types_and_keys_as_gorm(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, ROUND5))
+    # An import without an alias is bound to the package clause, not the path.
+    assert "Item" in models
+    # ``type Payload []byte`` is a slice, not a type parameter list.
+    assert _row(models["Blob"], "data")[0] == "bytes"
+    assert _row(models["Blob"], "sum")[0] == "bytes"
+    # ``belongsTo:`` starts at the belongs side, though ``Company`` has a ``CompanyID`` too.
+    assert _keys(models["Employee"]) == [("company_id", "Company", ("company_id",), ("id",))]
+    assert _keys(models["Company"]) == []
+    # ``&gorm.Config {...}`` with a space is still read.
+    assert _fields(models["Assignment"])["tenant_id"].on_delete is None
+    # A composite key whose first column holds another key goes on a free one.
+    assert _keys(models["Assignment"]) == [
+        ("tenant_id", "Tenant", ("tenant_id",), ("id",)),
+        ("scope_id", "Scope", ("tenant_id", "scope_id"), ("tenant_id", "id")),
+    ]
+    # The join side with fewer columns picks first, so both constraints are shown.
+    assert _keys(models["account_roles"]) == [
+        ("tenant_id", "Role", ("tenant_id",), ("tenant_id",)),
+        ("account_id", "Account", ("tenant_id", "account_id"), ("tenant_id", "id")),
+    ]
+
+
 def test_scan_workspace_and_diagram(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _write(tmp_path, SHOP)
     index = scan_workspace(str(tmp_path), include_other_orms=True)
