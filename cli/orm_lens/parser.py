@@ -821,8 +821,12 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
         dropped: dict[str, list[str]] = {}
         defs = _collect_defs(file_path, content, non_models, keep=keep, dropped=dropped)
         resolver = _WorkspaceResolver(p.parent, ())
+        definitions: dict[str, list[ParsedModel]] = {}
+        for definition in defs:
+            definitions.setdefault(definition.name, []).append(definition)
         entry = _ModuleEntry(
             {d.name: d for d in defs},
+            {name: tuple(items) for name, items in definitions.items()},
             _parse_imports(content),
             tuple(module for _, module in _star_imports(str(path), content)),
             frozenset(non_models),
@@ -2359,7 +2363,7 @@ class _WorkspaceResolver:
         self.loaded: dict[Path, _ModuleEntry | None] = {}
         self._resolved_paths: dict[Path, Path] = {}
         self._lookups: dict[
-            tuple[Path, str], tuple[bool, ParsedModel | None]
+            tuple[Path, str, int | None], tuple[bool, ParsedModel | None]
         ] = {}
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
@@ -2472,8 +2476,15 @@ class _WorkspaceResolver:
                     ]
                     if visible:
                         return True, max(visible, key=lambda definition: definition.line_number)
-                    return False, None
-                return True, defs[name]
+                    # No earlier local definition is visible yet; the
+                    # name may still be bound by an import in this module.
+                    target = imports.get(name)
+                    if target is None or target[1] is None:
+                        return False, None
+                    module, imported_name = target
+                    name = imported_name
+                else:
+                    return True, defs[name]
             if name in non_models:
                 return True, None
             if name in entry.model_refs:
