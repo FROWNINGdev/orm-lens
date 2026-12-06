@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DOL001` through `DOL008` is now available in Spanish under
   `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
   to the translated pages. Refs #99.
+
 - **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
   the matching MCP tools now read `.prisma` files, including schemas split
   over several files, without Node, the Prisma CLI or a database. Foreign
@@ -75,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migrations and no Python project. See `docs/rules/sql-migrations.md`.
 
 ### Fixed
+
+- **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
+  DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
+  `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
+  the query, not on evaluation. The DOL007 list example had a one-line loop the
+  rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
+  differ on multi-valued relations.
 
 - **SARIF help links for Alembic rules.** They pointed at anchors in
   `docs/rules/migrations.md` that do not exist; they now open
