@@ -139,6 +139,62 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
                 ["test_only"],
             )
 
+
+    def test_testimonial_model_in_sample_app_is_not_filtered_by_name(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "tests" / "sample_reviews" / "models.py",
+                "from django.db import models\\n\\n"
+                "class Testimonial(models.Model):\\n"
+                "    body = models.TextField()\\n",
+            )
+            index = scan_workspace(str(root))
+            names = [model.name for app in index.apps for model in app.models]
+            self.assertEqual(names, ["Testimonial"])
+
+    def test_same_file_redefinition_uses_binding_visible_at_child(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\\n\\n"
+                "class Base(object):\\n"
+                "    pass\\n\\n"
+                "class Base(models.Model):\\n"
+                "    title = models.CharField(max_length=100)\\n\\n"
+                "class Child(Base):\\n"
+                "    sku = models.CharField(max_length=20)\\n",
+            )
+            index = scan_workspace(str(root))
+            models = {
+                model.name: model
+                for app in index.apps
+                for model in app.models
+            }
+            self.assertEqual(set(models), {"Base", "Child"})
+            self.assertEqual(
+                [field.name for field in models["Child"].inherited_fields],
+                ["title"],
+            )
+
+    def test_permissions_mixin_descendants_are_models(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "accounts" / "models.py",
+                "from django.contrib.auth.models import PermissionsMixin\\n"
+                "from django.db import models\\n\\n"
+                "class AbstractAccount(PermissionsMixin):\\n"
+                "    class Meta:\\n"
+                "        abstract = True\\n\\n"
+                "class Account(AbstractAccount):\\n"
+                "    email = models.EmailField()\\n",
+            )
+            index = scan_workspace(str(root))
+            names = [model.name for app in index.apps for model in app.models]
+            self.assertEqual(names, ["Account"])
+
     def test_api_testcase_named_like_model_is_not_a_model(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
