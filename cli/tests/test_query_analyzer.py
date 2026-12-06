@@ -103,6 +103,93 @@ class SuggestIndexesTest(unittest.TestCase):
             proposed_fieldsets = [p["fields"] for p in result["proposed_indexes"]]
             self.assertIn(["status", "user"], proposed_fieldsets)
 
+    def test_descending_meta_index_covers_composite_equality(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Watch(models.Model):\n"
+                "    user = models.IntegerField()\n"
+                "    thread = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["user", "-thread"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Watch\n"
+                "def watches(u, t):\n"
+                "    return Watch.objects.filter(user=u, thread=t)\n"
+                "def watch(u, t):\n"
+                "    return Watch.objects.get(user=u, thread=t)\n",
+            )
+
+            result = suggest_indexes("shop", "Watch", str(root))
+
+            self.assertEqual(result["existing_meta_indexes"], [["user", "-thread"]])
+            self.assertEqual([p["fields"] for p in result["proposed_indexes"]], [["thread"]])
+
+    def test_longer_index_covers_its_leftmost_prefix(self) -> None:
+        """A B-tree on (city, status, total) already answers a filter on
+        city and status, so no two-column index is proposed (#426)."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Order(models.Model):\n"
+                "    status = models.CharField(max_length=10)\n"
+                "    city = models.CharField(max_length=50)\n"
+                "    total = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["city", "status", "total"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Order\n"
+                "def a(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status)\n"
+                "def b(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status).count()\n",
+            )
+
+            result = suggest_indexes("shop", "Order", str(root))
+
+            proposed = [p["fields"] for p in result["proposed_indexes"]]
+            self.assertNotIn(["city", "status"], proposed)
+            # Columns are still counted one by one, which is deliberate.
+            self.assertEqual(proposed, [["status"]])
+
+    def test_index_not_led_by_the_filtered_columns_is_not_covering(self) -> None:
+        """(total, city, status) is led by a column the filter never
+        mentions, so its usable prefix is a different set and the
+        two-column index is still worth proposing (#426)."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "class Order(models.Model):\n"
+                "    status = models.CharField(max_length=10)\n"
+                "    city = models.CharField(max_length=50)\n"
+                "    total = models.IntegerField()\n"
+                "    class Meta:\n"
+                '        indexes = [models.Index(fields=["total", "city", "status"])]\n',
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Order\n"
+                "def a(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status)\n"
+                "def b(city, status):\n"
+                "    return Order.objects.filter(city=city, status=status).count()\n",
+            )
+
+            result = suggest_indexes("shop", "Order", str(root))
+
+            proposed = [p["fields"] for p in result["proposed_indexes"]]
+            self.assertIn(["city", "status"], proposed)
+
     def test_order_by_and_lookup_stripping(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -318,6 +405,37 @@ class SuggestIndexesTest(unittest.TestCase):
                 {u["field"]: u["sites"] for u in result["filter_usages"]},
                 {"code": 2, "tags": 2},
             )
+
+    def test_json_field_key_lookups_are_counted_but_not_indexed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "shop" / "models.py",
+                "from django.db import models\n"
+                "from django.db.models import JSONField as J\n"
+                "class Task(models.Model):\n"
+                "    result = models.JSONField(default=dict)\n"
+                "    context = J(default=dict)\n"
+                "    state = models.CharField(max_length=20)\n",
+            )
+            _write(
+                root / "shop" / "views.py",
+                "from shop.models import Task\n"
+                "def a():\n"
+                "    return Task.objects.filter(result__status='done')\n"
+                "def b():\n"
+                "    return Task.objects.exclude(result__status='failed')\n"
+                "def c():\n"
+                "    return Task.objects.filter(context__k='x', state='y')\n"
+                "def d():\n"
+                "    return Task.objects.filter(context__k='z', state='w')\n",
+            )
+
+            result = suggest_indexes("shop", "Task", str(root))
+            self.assertEqual([p["fields"] for p in result["proposed_indexes"]], [["state"]])
+            fields = [u["field"] for u in result["filter_usages"] if not u.get("composite")]
+            self.assertIn("result", fields)
+            self.assertIn("context", fields)
 
     def test_get_call_is_captured(self) -> None:
         with TemporaryDirectory() as tmp:

@@ -202,6 +202,17 @@
           ],
           "fields": [
             {
+              "args": "Comment, on_delete=models.CASCADE, related_name=\"replies\"",
+              "isRelation": true,
+              "lineNumber": 2805,
+              "name": "comment",
+              "onDelete": "CASCADE",
+              "relatedModel": "Comment",
+              "relatedName": "replies",
+              "relationKind": "ForeignKey",
+              "type": "ParentalKey"
+            },
+            {
               "args": "settings.AUTH_USER_MODEL,\n        on_delete=models.CASCADE,\n        related_name=\"comment_replies\",",
               "isRelation": true,
               "lineNumber": 2806,

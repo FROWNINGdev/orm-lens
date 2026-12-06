@@ -48,8 +48,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .drizzle_parser import has_drizzle_snapshot
+from .efcore_snapshot_parser import has_efcore_snapshot
 from .models import WorkspaceIndex
 from .parser import DEFAULT_EXCLUDES, scan_workspace
+from .prisma_parser import has_prisma_schema
+from .rails_schema_parser import has_rails_schema
+from .sequelize_parser import has_sequelize_project
+from .typeorm_parser import has_typeorm_project
 
 # ---------------------------------------------------------------------------
 # Tunables
@@ -326,17 +332,39 @@ def harden_path(raw: str) -> Path | WorkspaceError:
             ),
             path=str(resolved),
         )
-    if not _has_django_marker(resolved) and not _has_sqlalchemy_marker(resolved):
+    # Imported here: the SQL reader imports the Django analyzer, which this
+    # module must not load at import time.
+    from .sql_migration_risk import has_sql_migrations
+
+    if not (
+        _has_django_marker(resolved)
+        or _has_sqlalchemy_marker(resolved)
+        or has_prisma_schema(resolved)
+        or has_sql_migrations(resolved)
+        or has_drizzle_snapshot(resolved)
+        or has_rails_schema(resolved)
+        or has_efcore_snapshot(resolved)
+        or has_typeorm_project(resolved)
+        or has_sequelize_project(resolved)
+    ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
             message=(
                 f"No Django project markers (manage.py, django dep in "
-                f"pyproject.toml, or models.py) or SQLAlchemy markers "
-                f"(alembic.ini, sqlalchemy/sqlmodel dep) found under {resolved}."
+                f"pyproject.toml, or models.py), SQLAlchemy markers "
+                f"(alembic.ini, sqlalchemy/sqlmodel dep), Prisma schema "
+                f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb), EF Core "
+                f"model snapshot (*ModelSnapshot.cs), TypeORM or Sequelize package "
+                f"(in package.json) or SQL migrations (Prisma, "
+                f"Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
-                "containing manage.py, alembic.ini or pyproject.toml."
+                "containing manage.py, alembic.ini, pyproject.toml, prisma/, "
+                "drizzle/, db/schema.rb, Migrations/, a package.json or the migrations. "
+                "Prisma, Drizzle and Rails schemas, TypeORM and Sequelize packages and SQL "
+                "migrations are looked for at most four directories down, EF Core "
+                "snapshots at most five."
             ),
             path=str(resolved),
         )
@@ -376,7 +404,7 @@ def resolve_workspace(explicit: str | None = None) -> Path | WorkspaceError:
 # ---------------------------------------------------------------------------
 
 
-_INDEX_CACHE: dict[tuple[str, int, bool], tuple[WorkspaceIndex, int]] = {}
+_INDEX_CACHE: dict[tuple[str, int, bool, bool], tuple[WorkspaceIndex, int]] = {}
 
 
 def _manage_py_mtime(p: Path) -> int:
@@ -389,7 +417,9 @@ def _manage_py_mtime(p: Path) -> int:
     return 0
 
 
-def get_index(root: Path, include_sqlalchemy: bool = False) -> WorkspaceIndex:
+def get_index(
+    root: Path, include_sqlalchemy: bool = False, include_other_orms: bool = False
+) -> WorkspaceIndex:
     """Return a cached :class:`WorkspaceIndex` for the given resolved root.
 
     Keyed by ``(str(root), manage.py mtime)``. Editing ``manage.py`` bumps
@@ -397,16 +427,21 @@ def get_index(root: Path, include_sqlalchemy: bool = False) -> WorkspaceIndex:
     common "agent scaffolded a new app between tool calls" case without
     waiting for the TTL. Cache is LRU-capped to :data:`_CACHE_MAX` entries.
 
-    ``include_sqlalchemy`` adds SQLAlchemy mapped classes (see
-    :func:`~orm_lens.parser.scan_workspace`); the two variants are
+    ``include_sqlalchemy`` and ``include_other_orms`` add other ORMs' models
+    (see :func:`~orm_lens.parser.scan_workspace`); each combination is
     cached separately.
     """
     now_ms = int(time.time() * 1000)
-    key = (str(root), _manage_py_mtime(root), include_sqlalchemy)
+    key = (str(root), _manage_py_mtime(root), include_sqlalchemy, include_other_orms)
     entry = _INDEX_CACHE.get(key)
     if entry is not None and entry[1] > now_ms:
         return entry[0]
-    idx = scan_workspace(str(root), DEFAULT_EXCLUDES, include_sqlalchemy=include_sqlalchemy)
+    idx = scan_workspace(
+        str(root),
+        DEFAULT_EXCLUDES,
+        include_sqlalchemy=include_sqlalchemy,
+        include_other_orms=include_other_orms,
+    )
     _INDEX_CACHE[key] = (idx, now_ms + _CACHE_TTL_MS)
     if len(_INDEX_CACHE) > _CACHE_MAX:
         # Evict the entry closest to expiry — a proxy for "least recently used"

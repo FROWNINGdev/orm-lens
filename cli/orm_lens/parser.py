@@ -25,24 +25,30 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from fnmatch import fnmatch
 from pathlib import Path
 
 from ._paths import BROAD_SKIP_DIRS, _app_dir_for, _package_dir
+from .drizzle_parser import scan_drizzle_models
+from .efcore_snapshot_parser import scan_efcore_models
 from .models import (
     ParsedApp,
     ParsedField,
     ParsedModel,
     WorkspaceIndex,
 )
+from .prisma_parser import scan_prisma_models
+from .rails_schema_parser import scan_rails_models
+from .sequelize_parser import scan_sequelize_models
 from .sqlalchemy_parser import (
     declares_sqlalchemy,
     is_sqlalchemy_only_source,
     scan_sqlalchemy_models,
 )
+from .typeorm_parser import scan_typeorm_models
 
 RELATION_TYPES: tuple[str, ...] = ("ForeignKey", "ManyToManyField", "OneToOneField")
 
@@ -57,6 +63,12 @@ TREE_FIELD_ALIASES: dict[str, str] = {
     "TreeManyToManyField": "ManyToManyField",
     # django-sortedm2m: a ManyToManyField with an ordered through table.
     "SortedManyToManyField": "ManyToManyField",
+    # django-modelcluster (Wagtail): subclasses of ForeignKey / ManyToManyField.
+    "ParentalKey": "ForeignKey",
+    "ParentalManyToManyField": "ManyToManyField",
+    # django-annoying: a OneToOneField that creates the related row on first
+    # access. Baserow ships its own field of the same name.
+    "AutoOneToOneField": "OneToOneField",
 }
 
 # ``(?:\s*\[[^\]]*\])?`` — optional PEP-695 generic type parameter list
@@ -81,13 +93,14 @@ NON_MODEL_TAIL = re.compile(
     r"^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|"
     r"ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|"
     r"Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|"
-    r"Backend|Command|\w*TestCase)$"
+    r"Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$"
 )
 
-# ``name = models.Manager()`` declares a manager, not a column. FIELD_RE
-# matches any ``models.<Name>(``, so these need an explicit skip in
-# _collect_defs. TaggableManager is a real relation and must stay a field.
-_NOT_A_FIELD = frozenset({"Manager", "QuerySet"})
+# ``name = models.Manager()`` declares a manager and ``models.TextChoices(...)``
+# declares a functional choices enum, not columns. FIELD_RE matches any
+# ``models.<Name>(``, so these need an explicit skip in _collect_defs.
+# TaggableManager is a real relation and must stay a field.
+_NOT_A_FIELD = frozenset({"Manager", "QuerySet", "Choices", "TextChoices", "IntegerChoices"})
 
 BARE_FIELD_TYPES = "|".join(
     [
@@ -103,6 +116,9 @@ BARE_FIELD_TYPES = "|".join(
         "IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField",
         "DateRangeField", "DateTimeRangeField",
         "CICharField", "CIEmailField", "CITextField",
+        "GeometryField", "PointField", "LineStringField", "PolygonField",
+        "MultiPointField", "MultiLineStringField", "MultiPolygonField",
+        "GeometryCollectionField", "RasterField",
         "FileField", "ImageField", "FilePathField",
         "GenericIPAddressField",
         "AutoField", "BigAutoField", "SmallAutoField",
@@ -115,9 +131,14 @@ BARE_FIELD_TYPES = "|".join(
         # has to be known here.
         "I18nCharField", "I18nTextField",  # django-i18nfield
         "SortedManyToManyField",  # django-sortedm2m
+        "ParentalKey", "ParentalManyToManyField",  # django-modelcluster (Wagtail)
+        "AutoOneToOneField",  # django-annoying
         "PhoneNumberField",  # django-phonenumber-field
         "CountryField",  # django-countries
         "VectorField", "HalfVectorField", "SparseVectorField",  # pgvector
+        "ColorField",  # django-colorfield
+        "MultiSelectField",  # django-multiselectfield
+        "AutoSlugField",  # django-autoslug, django-extensions
     ]
 )
 _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
@@ -519,6 +540,62 @@ def _extract_on_delete(args_block: str, positional: bool = True) -> str | None:
     return None
 
 
+def _has_on_delete_arg(args_block: str, positional: bool = True) -> bool:
+    """True when the call passes ``on_delete``, by keyword or in slot 1.
+
+    Presence is separate from readability: ``on_delete=policies["x"]`` is
+    present even though :func:`_extract_on_delete` cannot name it.
+    """
+    posargs, kwargs = _parse_call_args(args_block)
+    if posargs is None or kwargs is None:
+        if re.search(r"\bon_delete\s*=", args_block):
+            return True
+        return positional and _count_positional_args(args_block) >= 2
+    return "on_delete" in kwargs or (positional and len(posargs) >= 2)
+
+
+def _count_positional_args(args_block: str) -> int:
+    """Top-level positional arguments in raw call text (regex-path helper).
+
+    Comments are dropped; quoted text is kept so its commas and ``#`` do not
+    split or truncate an argument.
+    """
+    depth, quote = 0, ""
+    parts: list[str] = [""]
+    k = 0
+    while k < len(args_block):
+        ch = args_block[k]
+        step = 1
+        if quote:
+            if ch == "\\":
+                step = 2
+            elif args_block.startswith(quote, k):
+                step = len(quote)
+                quote = ""
+        elif ch in "'\"":
+            quote = ch * 3 if args_block.startswith(ch * 3, k) else ch
+            step = len(quote)
+        elif ch == "#":
+            eol = args_block.find("\n", k)
+            k = len(args_block) if eol == -1 else eol
+            continue
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append("")
+            k += 1
+            continue
+        parts[-1] += args_block[k : k + step]
+        k += step
+    return sum(
+        1
+        for part in parts
+        if part.strip() and not re.match(r"\s*(?:\*|\w+\s*=(?!=))", part)
+    )
+
+
 def _extract_related_name(args_block: str) -> str | None:
     posargs, kwargs = _parse_call_args(args_block)
     if posargs is None or kwargs is None:
@@ -740,17 +817,24 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
     collects definitions across every file first and resolves the union
     once, so a base defined outside this file is still found.
     """
-    non_models: set[str] = set()
-    defs = _collect_defs(file_path, content, non_models)
-    resolver = _WorkspaceResolver(Path(file_path).parent, ())
-    entry = _ModuleEntry(
-        {d.name: d for d in defs},
-        _parse_imports(content),
-        frozenset(non_models),
-    )
     p = Path(file_path)
-    resolver.loaded[p] = entry
-    resolver.loaded[resolver._resolved(p)] = entry
+    keep: set[str] = set()
+    while True:
+        non_models: set[str] = set()
+        dropped: dict[str, list[str]] = {}
+        defs = _collect_defs(file_path, content, non_models, keep=keep, dropped=dropped)
+        resolver = _WorkspaceResolver(p.parent, ())
+        entry = _ModuleEntry(
+            {d.name: d for d in defs},
+            _parse_imports(content),
+            frozenset(non_models),
+        )
+        resolver.loaded[p] = entry
+        resolver.loaded[resolver._resolved(p)] = entry
+        children = _model_children(p, dropped, resolver)
+        if not children:
+            break
+        keep |= children
     return _resolve_and_filter(
         defs, resolver=resolver, known_non_models={file_path: non_models}
     )
@@ -839,6 +923,8 @@ def _collect_defs(
     non_model_names: set[str] | None = None,
     field_aliases: dict[str, str] | None = None,
     scope: str = "",
+    keep: Collection[str] = (),
+    dropped: dict[str, list[str]] | None = None,
 ) -> list[ParsedModel]:
     """Pass 1 only: collect every class def (name, bases, fields, Meta).
 
@@ -856,6 +942,11 @@ def _collect_defs(
     in the result, so the resolver needs those names to see that the chain
     ends in a non-model instead of falling back to the ``*Mixin`` guess
     (issue #249).
+
+    The names alone can be wrong: ``Response`` may be a model of the
+    workspace. ``dropped`` collects the bases of each dropped module-level
+    class, for :func:`_model_children` to check. Parsing the file again with
+    those names in ``keep`` leaves the classes in.
     """
     # Strip leading BOM (U+FEFF) — Windows editors (Notepad, VS Code with
     # certain settings) save UTF-8 files with a byte-order mark. Without this
@@ -915,7 +1006,9 @@ def _collect_defs(
         # in a model inheritance chain.
         if base_classes and all(
             NON_MODEL_TAIL.match(b.split(".")[-1]) for b in base_classes
-        ):
+        ) and (scope or model_name not in keep):
+            if dropped is not None and not scope:
+                dropped[model_name] = base_classes
             if non_model_names is not None:
                 non_model_names.add(f"{scope}{model_name}")
             i += 1
@@ -1017,7 +1110,20 @@ def _collect_defs(
             active_rx = rx if active_indent == indent else _build_body_regexes(active_indent)
 
             is_mptt_meta = line_indent == indent and bool(re.match(r"class\s+MPTTMeta\b", stripped))
+            if line_indent == active_indent and re.match(
+                r"(?:class\s+Meta\b|Meta\s*(?::[^=]+)?=(?!=))", stripped
+            ):
+                # Headers and direct/annotated bindings supply Meta even when
+                # their value cannot be resolved without executing source.
+                model.meta_bases = ["<unresolved>"]
             if not cond_stack and (rx["META_START_RE"].match(inner) or is_mptt_meta):
+                if not is_mptt_meta:
+                    try:
+                        header = ast.parse(stripped.split(":", 1)[0] + ": pass").body[0]
+                        if isinstance(header, ast.ClassDef) and not header.keywords:
+                            model.meta_bases = [ast.unparse(base) for base in header.bases]
+                    except SyntaxError:
+                        pass
                 meta_items = _inline_meta_items(stripped)
                 k = j + 1
                 while k < len(lines):
@@ -1116,8 +1222,14 @@ def _collect_defs(
                         if ftype == "TaggableManager"
                         else _extract_related(inner)
                     )
+                    positional_od = relation_kind != "ManyToManyField"
                     parsed_field.on_delete = _extract_on_delete(
-                        inner, positional=relation_kind != "ManyToManyField"
+                        inner, positional=positional_od
+                    ) or (
+                        "CASCADE"
+                        if ftype == "ParentalKey"
+                        and not _has_on_delete_arg(inner, positional_od)
+                        else None
                     )
                     parsed_field.related_name = _extract_related_name(inner)
                     if relation_kind == "ManyToManyField":
@@ -1402,10 +1514,13 @@ _MODEL_ROOT_TAIL = re.compile(
 _DJANGO_MODEL_MODULE = re.compile(r"^django\.db\.models(\.base)?$")
 _THIRD_PARTY_MODEL_ROOTS: dict[str, tuple[str, ...]] = {
     "solo.models": ("SingletonModel",),
+    "taggit.models": ("TagBase", "ItemBase", "TaggedItemBase", "GenericTaggedItemBase"),
     "tree_queries.models": ("TreeNode",),
     "treebeard.mp_tree": ("MP_Node",),
     "treebeard.ns_tree": ("NS_Node",),
     "treebeard.al_tree": ("AL_Node",),
+    "django_softdelete.models": ("SoftDeleteModel",),
+    "rest_framework_api_key.models": ("AbstractAPIKey",),
 }
 
 
@@ -1522,6 +1637,24 @@ _PERMISSIONS_MIXIN = (
 )
 
 _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
+    ("django_softdelete.models", "SoftDeleteModel"): (
+        _django_field("deleted_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
+        _django_field("restored_at", "DateTimeField", "blank=True, null=True", "SoftDeleteModel"),
+        _django_field("transaction_id", "UUIDField", "blank=True, null=True", "SoftDeleteModel"),
+    ),
+    ("rest_framework_api_key.models", "AbstractAPIKey"): (
+        _django_field("id", "CharField", "max_length=150, unique=True, primary_key=True, editable=False", "AbstractAPIKey"),
+        _django_field("prefix", "CharField", "max_length=8, unique=True, editable=False", "AbstractAPIKey"),
+        _django_field("hashed_key", "CharField", "max_length=150, editable=False", "AbstractAPIKey"),
+        _django_field("created", "DateTimeField", "auto_now_add=True, db_index=True", "AbstractAPIKey"),
+        _django_field("name", "CharField", "max_length=50, blank=False, default=None", "AbstractAPIKey"),
+        _django_field("revoked", "BooleanField", "blank=True, default=False", "AbstractAPIKey"),
+        _django_field("expiry_date", "DateTimeField", "blank=True, null=True", "AbstractAPIKey"),
+    ),
+    ("taggit.models", "TagBase"): (
+        _django_field("name", "CharField", "max_length=100, unique=True", "TagBase"),
+        _django_field("slug", "SlugField", "max_length=100, unique=True, allow_unicode=True", "TagBase"),
+    ),
     ("treebeard.mp_tree", "MP_Node"): (
         _django_field("path", "CharField", "max_length=255, unique=True", "MP_Node"),
         _django_field("depth", "PositiveIntegerField", "", "MP_Node"),
@@ -1549,7 +1682,7 @@ _THIRD_PARTY_BASE_FIELDS: dict[tuple[str, str], tuple[ParsedField, ...]] = {
     ),
 }
 
-# Fields of django.contrib.auth's abstract bases, which live in site-packages
+# Fields of Django's auth and session abstract bases, which live in site-packages
 # where a workspace scan never looks. ``is_active`` on AbstractBaseUser is a
 # plain class attribute, not a field. ``TimeStampedModel`` declares
 # ``created`` and ``modified`` in both django-extensions and django-model-utils.
@@ -1560,6 +1693,13 @@ DJANGO_ABSTRACT_BASES: dict[str, tuple[ParsedField, ...]] = {
         _django_field("modified", "DateTimeField", "auto_now=True", "TimeStampedModel"),
     ),
     "AbstractBaseUser": _ABSTRACT_BASE_USER,
+    "AbstractBaseSession": (
+        _django_field(
+            "session_key", "CharField", "max_length=40, primary_key=True", "AbstractBaseSession"
+        ),
+        _django_field("session_data", "TextField", "", "AbstractBaseSession"),
+        _django_field("expire_date", "DateTimeField", "db_index=True", "AbstractBaseSession"),
+    ),
     "PermissionsMixin": _PERMISSIONS_MIXIN,
     "AbstractUser": (
         *_ABSTRACT_BASE_USER,
@@ -1598,6 +1738,7 @@ def _abstract_bases_fields(
     """
     out: list[ParsedField] = []
     taken: set[str] = set()
+    shadowed_by_mixins: set[str] = set()
     model_key = (
         str(resolver._resolved(Path(model.file_path)))
         if resolver is not None
@@ -1636,10 +1777,23 @@ def _abstract_bases_fields(
             if is_mptt_base:
                 contributed = _django_mptt_fields(mptt_names)
             elif third_party is not None:
-                contributed = [replace(f) for f in third_party]
+                contributed = [
+                    replace(f)
+                    for f in third_party
+                    if f.inherited_from != "TagBase" or f.name not in shadowed_by_mixins
+                ]
             else:
                 contributed = [replace(f) for f in DJANGO_ABSTRACT_BASES.get(target, ())]
         elif parent is model or not _is_abstract(parent):
+            if (
+                parent is not model
+                and parent.removed_fields
+                and not _has_model_ancestry(
+                    parent, by_name, resolver, frozenset({model_key}), known_non_models
+                )
+            ):
+                # An earlier plain base can hide a TagBase field without contributing fields.
+                shadowed_by_mixins.update(parent.removed_fields)
             continue
         else:
             parent_key = (
@@ -1716,6 +1870,133 @@ def _attach_inherited_fields(
         ]
 
 
+def _attach_inherited_index_options(
+    all_defs: list[ParsedModel],
+    resolver: _WorkspaceResolver | None,
+    known_non_models: dict[str, set[str]] | None,
+) -> None:
+    """Resolve only index-bearing abstract Meta options, without changing own Meta.
+
+    Django exposes an abstract model's Meta for inheritance, resets abstract,
+    and looks up an inherited Meta unless the child explicitly subclasses Meta:
+    https://docs.djangoproject.com/en/5.2/topics/db/models/#meta-inheritance
+    Explicit multiple Meta bases use C3 order, not a union of flattened options.
+    Unresolved or inconsistent references contribute no inherited coverage.
+    """
+    by_name: dict[str, list[ParsedModel]] = {}
+    for model in all_defs:
+        by_name.setdefault(model.name, []).append(model)
+
+    def key(model: ParsedModel) -> tuple[str, str, int]:
+        return model.file_path, model.name, model.line_number
+
+    canonical = {key(model): model for model in all_defs}
+
+    def resolved_base(model: ParsedModel, reference: str) -> ParsedModel | None:
+        if resolver is not None:
+            parent = resolver.resolve(Path(model.file_path), reference)
+        else:
+            parent = _pick_base(by_name.get(reference, []), model)
+        if parent is None:
+            return None
+        return canonical.setdefault(key(parent), parent)
+
+    def abstract_base(model: ParsedModel, reference: str) -> ParsedModel | None:
+        parent = resolved_base(model, reference)
+        if parent is None:
+            return None
+        if not _is_abstract(parent) or not _has_model_ancestry(
+            parent, by_name, resolver, known_non_models=known_non_models
+        ):
+            return None
+        return parent
+
+    def known_without_meta(
+        model: ParsedModel, seen: frozenset[tuple[str, str, int]] = frozenset()
+    ) -> bool:
+        """Only skip a mixin when its entire known ancestry has no Meta."""
+        if model.meta_bases is not None or key(model) in seen:
+            return False
+        for reference in model.base_classes:
+            parent = resolved_base(model, reference)
+            if parent is None:
+                if reference == "object":
+                    continue
+                return False
+            if not known_without_meta(parent, seen | {key(model)}):
+                return False
+        return True
+
+    orders: dict[tuple[str, str, int], list[ParsedModel] | None] = {}
+
+    def meta_order(model: ParsedModel) -> list[ParsedModel] | None:
+        model_key = key(model)
+        if model_key in orders:
+            return orders[model_key]
+        orders[model_key] = None  # Also breaks cycles in malformed source.
+        parents: list[ParsedModel] = []
+        sequences: list[list[ParsedModel]] = []
+        for reference in model.meta_bases or []:
+            if reference == "object":
+                continue
+            if not reference.endswith(".Meta"):
+                return None
+            parent = abstract_base(model, reference[:-5])
+            if parent is None:
+                return None
+            order = meta_order(parent)
+            if order is None:
+                return None
+            parents.append(parent)
+            sequences.append(list(order))
+        sequences.append(parents)
+        result = [model]
+        while any(sequences):
+            candidate = next(
+                (
+                    sequence[0]
+                    for sequence in sequences
+                    if sequence and not any(
+                        sequence[0] is tail
+                        for other in sequences for tail in other[1:]
+                    )
+                ),
+                None,
+            )
+            if candidate is None:
+                return None
+            result.append(candidate)
+            for sequence in sequences:
+                if sequence and sequence[0] is candidate:
+                    sequence.pop(0)
+        orders[model_key] = result
+        return result
+
+    for model in all_defs:
+        model.inherited_index_options = {}
+        owner = model
+        if model.meta_bases is None:
+            # Known plain mixins without Meta do not mask a later base's Meta.
+            # Stop at a supplied/unknown Meta rather than unioning model bases.
+            parent = None
+            for reference in model.base_classes:
+                resolved = resolved_base(model, reference)
+                if resolved is not None and known_without_meta(resolved):
+                    continue
+                parent = abstract_base(model, reference)
+                break
+            if parent is None:
+                continue
+            owner = parent
+        order = meta_order(owner)
+        if order is None:
+            continue
+        for ancestor in order[1:] if owner is model else order:
+            for option in ("indexes", "constraints", "unique_together"):
+                if option not in model.meta and option in ancestor.meta:
+                    model.inherited_index_options.setdefault(option, ancestor.meta[option])
+
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -1739,6 +2020,7 @@ def _resolve_and_filter(
     workspace-defined too.
     """
     _attach_inherited_fields(all_defs, resolver, known_non_models)
+    _attach_inherited_index_options(all_defs, resolver, known_non_models)
     if resolver is None:
         names_by_file: dict[str, set[str]] = {}
         for m in all_defs:
@@ -1920,6 +2202,16 @@ class _WorkspaceResolver:
         ] = {}
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
+        self._keep: dict[Path, set[str]] = {}
+
+    def keep_classes(self, path: Path, names: set[str]) -> None:
+        """Read ``path`` again without dropping ``names`` (see ``_collect_defs``)."""
+        resolved = self._resolved(path)
+        self._keep.setdefault(resolved, set()).update(names)
+        self.loaded.pop(path, None)
+        self.loaded.pop(resolved, None)
+        self._lookups.clear()
+        self._model_roots.clear()
 
     def index_models(self, models: Sequence[ParsedModel]) -> None:
         """Index concrete classes by ``(app_label, lowercased name)``.
@@ -1970,7 +2262,8 @@ class _WorkspaceResolver:
             # A SQLAlchemy base (``class CoreModel(Model)`` on
             # Flask-AppBuilder) must not turn its importers into Django models.
             if not is_sqlalchemy_only_source(content):
-                for d in _collect_defs(str(path), content, non_models):
+                keep = self._keep.get(path, ())
+                for d in _collect_defs(str(path), content, non_models, keep=keep):
                     defs.setdefault(d.name, d)
         except Exception:
             return None
@@ -2122,6 +2415,75 @@ class _WorkspaceResolver:
         return self.model_root(path, base) is not None
 
 
+def _is_model_def(
+    model: ParsedModel,
+    resolver: _WorkspaceResolver,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+) -> bool:
+    """Does this class reach a model root through its own imports?
+
+    Each base is followed to its definition, so a class that only shares its
+    name with a model elsewhere in the workspace does not count.
+    """
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    if key in seen:
+        return False
+    if _looks_like_model(
+        model.base_classes,
+        lambda base: resolver.lookup(path, base)[0],
+        functools.partial(resolver.is_model_root, path),
+    ):
+        return True
+    parents = (resolver.resolve(path, base) for base in model.base_classes)
+    return any(p is not None and _is_model_def(p, resolver, seen | {key}) for p in parents)
+
+
+def _model_children(
+    path: Path, dropped: dict[str, list[str]], resolver: _WorkspaceResolver
+) -> set[str]:
+    """Classes dropped for their base names whose base is a workspace model."""
+    children = set()
+    for name, bases in dropped.items():
+        parents = (resolver.resolve(path, base) for base in bases)
+        if any(p is not None and _is_model_def(p, resolver) for p in parents):
+            children.add(name)
+    return children
+
+
+def _restore_model_children(
+    all_defs: list[ParsedModel],
+    sources: dict[Path, tuple[str, dict[str, list[str]]]],
+    resolver: _WorkspaceResolver,
+) -> None:
+    """Add the dropped classes that turn out to extend a workspace model.
+
+    ``sources`` maps each scanned file with dropped classes to its content and
+    their bases. A restored class can be the base of another dropped one, so
+    this repeats until nothing changes.
+    """
+    keep: dict[Path, set[str]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for path, (_content, dropped) in sources.items():
+            children = _model_children(path, dropped, resolver)
+            if not children:
+                continue
+            changed = True
+            keep.setdefault(path, set()).update(children)
+            for name in children:
+                del dropped[name]
+            resolver.keep_classes(path, children)
+    for path, names in keep.items():
+        # A restored class also brings the abstract models nested in its body.
+        all_defs.extend(
+            d
+            for d in _collect_defs(str(path), sources[path][0], keep=names)
+            if d.name.split(".")[0] in names
+        )
+
+
 def _pull_imported_bases(
     all_defs: list[ParsedModel],
     root: Path,
@@ -2263,7 +2625,11 @@ def iter_workspace_py_files(
 def _attach_implicit_parent_links(
     models: list[ParsedModel], resolver: _WorkspaceResolver
 ) -> None:
-    """Find the columns Django adds for direct, resolved concrete parents."""
+    """Record what each model gets from its resolved concrete parents.
+
+    That is the parent-link columns Django adds and the fields that stay on
+    the parents' tables.
+    """
     configured_labels = _configured_app_labels(models)
 
     def model_key(model: ParsedModel) -> tuple[Path, str]:
@@ -2297,7 +2663,7 @@ def _attach_implicit_parent_links(
                         pending.append(ancestor)
         return next(iter(resolved)) if len(resolved) == 1 else None
 
-    for model in concrete.values():
+    def concrete_parents(model: ParsedModel) -> dict[tuple[Path, str], ParsedModel]:
         path = Path(model.file_path)
         parents = {}
         for base in model.base_classes:
@@ -2307,6 +2673,22 @@ def _attach_implicit_parent_links(
             key = concrete_key(parent)
             if key is not None and concrete[key] is not model:
                 parents[key] = concrete[key]
+        return parents
+
+    direct_parents = {key: concrete_parents(model) for key, model in concrete.items()}
+    for key, model in (*concrete.items(), *proxies.items()):
+        pending = list((direct_parents[key] if key in concrete else concrete_parents(model)).items())
+        visited = {key}
+        while pending:
+            parent_key, parent = pending.pop(0)
+            if parent_key in visited:
+                continue
+            visited.add(parent_key)
+            model.parent_table_fields.extend(parent.all_fields())
+            pending.extend(direct_parents[parent_key].items())
+
+    for child_key, model in concrete.items():
+        parents = dict(direct_parents[child_key])
         if not parents:
             continue
 
@@ -2344,13 +2726,15 @@ def _attach_implicit_parent_links(
                 if related is not None:
                     parents.pop(model_key(related), None)
 
-        model.implicit_parent_links = {f"{parent.name.lower()}_ptr" for parent in parents.values()}
+        model.implicit_parents = list(parents.values())
+        model.implicit_parent_links = {f"{parent.name.lower()}_ptr" for parent in model.implicit_parents}
 
 
 def scan_workspace(
     root: str,
     exclude_globs: Sequence[str] = DEFAULT_EXCLUDES,
     include_sqlalchemy: bool = False,
+    include_other_orms: bool = False,
 ) -> WorkspaceIndex:
     """Walk ``root``, parse every ``models.py`` (or ``models/*.py``), return an index.
 
@@ -2366,10 +2750,18 @@ def scan_workspace(
     (drift, blast radius, cascade, signals, ...) must never see them. A
     ``models.py`` that is SQLAlchemy code without a Django import is never
     read as Django models, whichever way the flag is set.
+
+    ``include_other_orms`` adds the models of every other supported ORM:
+    SQLAlchemy as above, Prisma schemas (``orm = "prisma"``), the tables of
+    drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
+    files (``orm = "rails"``), of EF Core model snapshots (``orm = "efcore"``),
+    TypeORM entities (``orm = "typeorm"``) and Sequelize models
+    (``orm = "sequelize"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
     star_imports: list[tuple[str, str]] = []
+    with_dropped: dict[Path, tuple[str, dict[str, list[str]]]] = {}
     scanned_files = 0
     for py in _iter_python_files(root_path, exclude_globs):
         scanned_files += 1
@@ -2379,16 +2771,20 @@ def scan_workspace(
             continue
         if is_sqlalchemy_only_source(content):
             continue
+        dropped: dict[str, list[str]] = {}
         try:
-            all_defs.extend(_collect_defs(str(py), content))
+            all_defs.extend(_collect_defs(str(py), content, dropped=dropped))
         except Exception as exc:
             print(
                 f"warning: skipping {py}: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
             continue
+        if dropped:
+            with_dropped[py] = (content, dropped)
         star_imports.extend(_star_imports(str(py), content))
     resolver = _WorkspaceResolver(root_path, exclude_globs)
+    _restore_model_children(all_defs, with_dropped, resolver)
     all_defs.extend(_pull_star_imported_defs(star_imports, all_defs, resolver))
     resolver.index_models(all_defs)
     all_defs.extend(
@@ -2402,6 +2798,7 @@ def scan_workspace(
     # Finding SQLAlchemy models means reading every file, which a big Django
     # project should not pay for: look only when there are no Django models
     # or the project declares SQLAlchemy.
+    include_sqlalchemy = include_sqlalchemy or include_other_orms
     if include_sqlalchemy and (not found or declares_sqlalchemy(root_path)):
         sa_models, sa_files = scan_sqlalchemy_models(root_path, exclude_globs)
         found = [*found, *sa_models]
@@ -2415,6 +2812,24 @@ def scan_workspace(
             app = ParsedApp(name=app_name, path=app_dir)
             apps[app_dir] = app
         app.models.append(model)
+
+    if include_other_orms:
+        # ``app.Model`` has to name one model, so a schema never shares its
+        # app name with another schema or with a Python app.
+        for scan in (
+            scan_prisma_models, scan_drizzle_models, scan_rails_models, scan_efcore_models,
+            scan_typeorm_models, scan_sequelize_models,
+        ):
+            schema_models, schema_files = scan(
+                root_path, exclude_globs, {a.name for a in apps.values()}
+            )
+            scanned_files += schema_files
+            for schema_dir, model in schema_models:
+                key = (schema_dir, model.app_name)
+                app = apps.get(key)
+                if app is None:
+                    app = apps[key] = ParsedApp(name=model.app_name, path=schema_dir)
+                app.models.append(model)
 
     sorted_apps = sorted(apps.values(), key=lambda a: a.name)
     return WorkspaceIndex(

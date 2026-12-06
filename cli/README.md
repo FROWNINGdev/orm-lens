@@ -17,6 +17,30 @@ Flask-SQLAlchemy and SQLModel models, and `migration-risk` reads Alembic
 revisions — see [SQLAlchemy models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sqlalchemy.md)
 and [Alembic rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/alembic.md).
 
+Prisma (preview): `scan`, `list`, `describe`, `hover` and `er` read `.prisma`
+schemas, with no Node or Prisma CLI — see
+[Prisma schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/prisma.md).
+
+Drizzle (preview): the same commands read the snapshots `drizzle-kit generate`
+writes, both the 0.x `meta/` layout and 1.x migration folders — see
+[Drizzle schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/drizzle.md).
+
+Rails (preview): the same commands read `db/schema.rb`, with no Ruby — see
+[Rails schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/rails.md).
+
+EF Core (preview): the same commands read `*ModelSnapshot.cs`, with no .NET —
+see [EF Core schemas](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/efcore.md).
+
+TypeORM (preview): the same commands read `@Entity()` classes, with no Node —
+see [TypeORM entities](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/typeorm.md).
+
+Sequelize (preview): the same commands read `init`, `define` and sequelize-typescript
+models — see [Sequelize models](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sequelize.md).
+
+SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
+Flyway, golang-migrate, goose and dbmate migrations — see
+[SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).
+
 Listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.FROWNINGdev/orm-lens`.
 
 Ships with a zero-dependency parser, a JSON/Markdown/table CLI, and an optional
@@ -185,7 +209,7 @@ pre-commit users get two ready-made hooks:
 ```yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.5
+    rev: py-v1.18.8
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk

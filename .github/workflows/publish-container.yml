@@ -5,11 +5,15 @@ name: Publish container image to GHCR
 # and rejected: on a workflow_run event GITHUB_REF is the default branch, so
 # the tag — and with it the version to pin — is simply not available. The wait
 # below fixes the actual cause instead.
+#
+# Only Python tags build the image. Extension tags (v*) used to build it too,
+# without a pinned version. On 2026-11-30 both tags were pushed together: the
+# v0.22.6 build installed 1.18.5 before 1.18.6 was on PyPI, finished last and
+# moved `latest` back to 1.18.5.
 on:
   push:
     tags:
       - 'py-v*'
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -40,12 +44,7 @@ jobs:
         id: ver
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            case "$TAG" in
-              py-v*) VER="${TAG#py-v}" ;;
-              v*)    VER="" ;;
-              *)     VER="" ;;
-            esac
+            VER="${GITHUB_REF#refs/tags/py-v}"
           else
             VER="${{ inputs.version }}"
           fi

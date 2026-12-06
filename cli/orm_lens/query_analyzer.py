@@ -370,10 +370,10 @@ def _covered_field_groups(model: Any) -> list[list[str]]:
     ``<fk>_id`` column names are folded onto the relation's field name so a
     group written either way matches the lookups (#225).
     """
-    meta = model.meta
+    meta = model.index_options()
     aliases = _fk_column_aliases(model)
     return [
-        [aliases.get(f, f) for f in group]
+        [aliases.get(f, f) for f in (name.lstrip("-") for name in group)]
         for group in (
             *_existing_meta_indexes(meta),
             *_unique_together_tuples(meta),
@@ -557,8 +557,10 @@ def _propose_indexes(
     unique = unique_fields or set()
     existing_set = {tuple(x) for x in existing}
     # Every column group already backed by an index, whichever Meta option
-    # declared it — indexes, unique_together or a UniqueConstraint.
-    existing_sets = [set(x) for x in (covered_groups or existing)]
+    # declared it — indexes, unique_together or a UniqueConstraint. Kept in
+    # declared order, because a B-tree is usable by any leftmost prefix of
+    # its columns and that order is what says which prefixes exist (#426).
+    existing_groups = [list(x) for x in (covered_groups or existing)]
     proposed: list[dict[str, Any]] = []
     covered_leaders: set[str] = set()
     # Bare column names already proposed as a single-column index. ``-field``
@@ -575,9 +577,11 @@ def _propose_indexes(
         key = tuple(fields)
         if key in existing_set:
             continue
-        # An existing index over the same columns answers this combo whatever
-        # order it was declared in.
-        if any(set(fields) == grp for grp in existing_sets):
+        # An existing index answers this combo when the combo's columns are
+        # a leftmost prefix of it: (city, status, total) already serves a
+        # filter on city and status. Within the prefix the order is free —
+        # these are all equalities — so compare the prefix as a set (#426).
+        if any(set(fields) == set(grp[: len(fields)]) for grp in existing_groups):
             continue
         # The equality on a unique column already narrows the scan to one row,
         # so the columns after it are never reached.
@@ -728,12 +732,16 @@ def suggest_indexes(
     order_by_summary = _summarise_order_by(all_order_by)
     aggregate_summary = _summarise_order_by(all_aggregate)  # same shape
 
-    existing = _existing_meta_indexes(target_model.meta)
+    existing = _existing_meta_indexes(target_model.index_options())
     already_indexed = _indexed_single_fields(target_model)
     # Reverse lookups aren't declared fields; many-to-many fields use another
-    # table. Keep both in the usage counts, but never suggest indexing them.
+    # table, and a key lookup inside a JSON value needs a GIN or expression
+    # index, not a plain one. Keep all three in the usage counts, but never
+    # suggest indexing them.
     indexable_fields = {pk_name} | {
-        f.name for f in target_model.all_fields() if f.relation_kind != "ManyToManyField"
+        f.name
+        for f in target_model.all_fields()
+        if f.relation_kind != "ManyToManyField" and f.type != "JSONField"
     }
     proposed = _propose_indexes(
         filter_singles,
@@ -810,6 +818,12 @@ _QS_SOURCE_METHODS = frozenset({
 
 _PROJECTION_METHODS = frozenset({"values", "values_list"})
 
+_SUBQUERY_EXPRESSIONS = ("Subquery", "Exists")
+_LAZY_QS_METHODS = (_QS_SOURCE_METHODS - {"iterator"}) | {
+    "alias", "dates", "datetimes", "difference", "extra", "intersection", "prefetch_related",
+    "select_for_update", "select_related", "union",
+}
+
 # Documented QuerySet operations; manager factories and create/get-or-create/raw are excluded.
 _MANAGER_METHODS = frozenset({
     "aaggregate", "abulk_create", "abulk_update", "acontains", "acount", "adelete",
@@ -857,6 +871,23 @@ def _manager_chain_uses_prefetch_cache(operations: tuple[str, ...]) -> bool:
         or index == 0 and operation == "all"
         for index, operation in enumerate(operations)
     )
+
+
+def _manager_bypass_fix(path: str, operations: tuple[str, ...]) -> str:
+    """Suggest a stored list for simple filtered reads with a list equivalent."""
+    if operations[0] == "all":
+        operations = operations[1:]
+    takes_first = operations[-1] in ("first", "afirst")
+    filters = operations[:-1] if takes_first else operations
+    if filters and all(operation in ("filter", "exclude") for operation in filters):
+        fix = (
+            f'Batch the filtered `{path}` with `Prefetch("{path}", queryset=..., to_attr=...)`'
+            ' and read the stored list in the loop.'
+        )
+        if takes_first:
+            fix += " Preserve the original ordering and use None if the list is empty."
+        return fix
+    return f"Move or batch the per-row operation on `{path}`."
 
 
 # When the attribute name matches this suffix pattern we treat it as a
@@ -1101,11 +1132,22 @@ class _QuerySetTracker(ast.NodeVisitor):
         while isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
             receiver = receiver.value
         # Aliases and slices preserve model bindings. A projected receiver also
-        # stays projected through queryset chaining.
+        # stays projected through queryset chaining; otherwise new calls extend
+        # the bound chain, so `qs = qs.order_by(...)` keeps its select_related.
         if isinstance(receiver, ast.Name):
             binding = self.bindings.get(receiver.id)
-            if binding is not None and (not chain or _projects_rows(binding[0])):
-                return binding[0]
+            if binding is not None:
+                if not chain or _projects_rows(binding[0]):
+                    return binding[0]
+                # An unrooted binding with no preload, such as `self.get_queryset()`,
+                # adds nothing to check against; the new calls alone keep the loop checked.
+                if (
+                    binding[1] is None
+                    and _chain_source_method(binding[0]) not in _QS_SOURCE_METHODS
+                    and not any(_chain_prefetch_args(binding[0]))
+                ):
+                    return chain
+                return binding[0] + chain
         return chain
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -1339,6 +1381,7 @@ class NPlusOneScanner(ast.NodeVisitor):
         self._module_tracker = _QuerySetTracker()
         self._function_tracker: _QuerySetTracker | None = None
         self._function_node: ast.FunctionDef | None = None
+        self._subquery_wrappers: set[tuple[str, ...]] = set()
         # Module-wide map of helper name -> the QuerySet chain it returns, so
         # `for p in recent():` is analysable and not silently skipped.
         self._returns = _ReturnedQuerySetTracker()
@@ -1366,10 +1409,13 @@ class NPlusOneScanner(ast.NodeVisitor):
                 binding = local_tracker.bindings.get(name)
                 if lineno > node.lineno and binding is not None and _projects_rows(binding[0]):
                     local_tracker.bindings[name] = (chain, model_root)
+        wrappers = self._subquery_wrappers
         args = node.args
+        parameters = set()
         for parameter in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if parameter is not None:
                 local_tracker.bindings.pop(parameter.arg, None)
+                parameters.add(parameter.arg)
         prev = self._tracker
         prev_function = self._function_tracker
         prev_node = self._function_node
@@ -1377,6 +1423,7 @@ class NPlusOneScanner(ast.NodeVisitor):
         self._tracker = self._function_tracker = local_tracker
         self._function_node = node
         self._loops = []
+        self._subquery_wrappers = {path for path in wrappers if path[0] not in parameters}
         try:
             self.generic_visit(node)
         finally:
@@ -1384,18 +1431,38 @@ class NPlusOneScanner(ast.NodeVisitor):
             self._function_tracker = prev_function
             self._function_node = prev_node
             self._loops = prev_loops
+            self._subquery_wrappers = wrappers
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self.visit_FunctionDef(node)  # type: ignore[arg-type]
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         previous = self._tracker
+        wrappers = self._subquery_wrappers
+        self._subquery_wrappers = wrappers.copy()
         self._tracker = _QuerySetTracker()
         self._tracker.bindings = dict(previous.bindings)
         try:
             self.generic_visit(node)
         finally:
             self._tracker = previous
+            self._subquery_wrappers = wrappers
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.level:
+            return
+        for alias in node.names:
+            name = alias.asname or alias.name
+            if node.module == "django.db.models" and alias.name in _SUBQUERY_EXPRESSIONS:
+                self._subquery_wrappers.add((name,))
+            elif node.module == "django.db" and alias.name == "models":
+                self._subquery_wrappers.update((name, wrapper) for wrapper in _SUBQUERY_EXPRESSIONS)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name == "django.db.models":
+                module = (alias.asname,) if alias.asname else ("django", "db", "models")
+                self._subquery_wrappers.update((*module, wrapper) for wrapper in _SUBQUERY_EXPRESSIONS)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self._tracker.visit_Assign(node)
@@ -1506,13 +1573,13 @@ class NPlusOneScanner(ast.NodeVisitor):
         self._loops[-1] = (loop, model_root, eager_paths)
 
         # 2. Collect attribute-chain accesses against ``loop_var`` in body.
-        accesses = _collect_target_accesses(body, loop_var)
+        accesses = _collect_target_accesses(body, loop_var, self._subquery_wrappers)
         if not accesses:
             return
 
         # 3. Classify each access: is it a relation? Is it already covered?
         uncovered_fk: list[str] = []
-        uncovered_m2m: list[str] = []
+        uncovered_m2m: list[tuple[str, tuple[str, ...]]] = []
         confidence = "medium"
         unloaded: dict[str, str] = {}
         for access, kind_hint, manager_ops in accesses:
@@ -1532,11 +1599,25 @@ class NPlusOneScanner(ast.NodeVisitor):
                     confidence = "high"
                 continue
             hops = self._relation_hops(model_root, parts)
+            if kind_hint == "subquery":
+                # The terminal manager builds SQL. Traversing to its receiver can still load a FK.
+                terminal_kind = hops[-1][1] if len(hops) == len(parts) else None
+                if len(parts) == 1:
+                    terminal_kind = self._classify(model_root, attr, "m2m")
+                if terminal_kind in (None, "m2m", "reverse"):
+                    parts = parts[:-1]
+                    if not parts:
+                        continue
+                    access = "__".join(parts)
+                    hops = hops[:len(parts)]
+                kind_hint = "chain" if len(parts) > 1 else None
+                manager_ops = ()
             if hops and (
                 len(hops) != len(parts) or hops[-1][1] not in ("m2m", "reverse")
             ):
                 # Only operations on the terminal related manager can bypass its cache.
                 manager_ops = ()
+            bypass_ops = () if _manager_chain_uses_prefetch_cache(manager_ops) else manager_ops
             if hops and (len(hops) > 1 or inherited_paths):
                 relation_parts = [name for name, _kind, _target in hops]
                 path = "__".join(relation_parts)
@@ -1550,19 +1631,26 @@ class NPlusOneScanner(ast.NodeVisitor):
                     or first_kind in ("m2m", "reverse") and "*" in prefetch_set
                 ):
                     loaded = max(loaded, 1)
-                if not _manager_chain_uses_prefetch_cache(manager_ops):
+                if bypass_ops:
                     loaded = min(loaded, len(hops) - 1)
                 if loaded == len(hops):
                     continue
                 unloaded[path] = "__".join(relation_parts[loaded:])
                 if any(kind in ("m2m", "reverse") for _name, kind, _target in hops):
-                    uncovered_m2m.append(path)
+                    uncovered_m2m.append((path, bypass_ops))
                 else:
                     uncovered_fk.append(path)
                 confidence = "high"
                 continue
             kind = self._classify(model_root, attr, kind_hint)
             if kind == "scalar":
+                continue
+            if (
+                kind_hint == "m2m"
+                and model_root not in self.models_schema
+                and self._scalar_on_every_model(attr)
+            ):
+                # ``row.payload.get(key, [])`` on a JSONField, not a manager.
                 continue
             if kind in ("fk", "o2o", "reverse_o2o"):
                 # A single-valued relation is loaded by either clause:
@@ -1577,16 +1665,16 @@ class NPlusOneScanner(ast.NodeVisitor):
                 if model_root is not None:
                     confidence = "high"
             elif kind in ("m2m", "reverse"):
-                if _manager_chain_uses_prefetch_cache(manager_ops) and ("*" in prefetch_set or attr in prefetch_set):
+                if not bypass_ops and ("*" in prefetch_set or attr in prefetch_set):
                     continue
-                uncovered_m2m.append(attr)
+                uncovered_m2m.append((attr, bypass_ops))
                 if model_root is not None or kind_hint == "reverse":
                     confidence = "high"
             elif kind == "gfk":
                 # select_related() cannot follow a GenericForeignKey; only
                 # prefetch_related() loads it.
                 if attr not in prefetch_set:
-                    uncovered_m2m.append(attr)
+                    uncovered_m2m.append((attr, ()))
                     confidence = "high"
             else:
                 # unknown — treat as medium-confidence FK guess when the
@@ -1594,24 +1682,27 @@ class NPlusOneScanner(ast.NodeVisitor):
                 # or the ``.all()`` reverse-manager idiom.
                 if kind_hint == "reverse":
                     if "*" not in prefetch_set and attr not in prefetch_set:
-                        uncovered_m2m.append(attr)
+                        uncovered_m2m.append((attr, ()))
                         confidence = "high"
                 elif kind_hint == "chain" and self._kind_on_every_model(attr) == {"gfk"}:
                     if attr not in prefetch_set:
-                        uncovered_m2m.append(attr)
+                        uncovered_m2m.append((attr, ()))
                 elif (
                     kind_hint == "chain"
                     and "*" not in select_set
                     and attr not in select_set
-                    and not (model_root is None and self._scalar_on_every_model(attr))
+                    and not (
+                        model_root not in self.models_schema
+                        and self._scalar_on_every_model(attr)
+                    )
                 ):
                     uncovered_fk.append(attr)
 
         # One attribute is either single-valued or a manager, never both. A
         # schema-less guess from a method call (``x.user.delete()``) must not
-        # add a prefetch for what an attribute access already proved is a FK.
+        # add manager advice for what an attribute access already proved is a FK.
         single_valued = set(uncovered_fk)
-        uncovered_m2m = [a for a in uncovered_m2m if a not in single_valued]
+        uncovered_m2m = [(path, ops) for path, ops in uncovered_m2m if path not in single_valued]
         if not uncovered_fk and not uncovered_m2m:
             return
 
@@ -1622,13 +1713,21 @@ class NPlusOneScanner(ast.NodeVisitor):
                 + ", ".join(f'"{a}"' for a in _dedup_preserve(uncovered_fk))
                 + ")"
             )
-        if uncovered_m2m:
+        plain_prefetch = _dedup_preserve([path for path, ops in uncovered_m2m if not ops])
+        if plain_prefetch:
             fix_parts.append(
                 ".prefetch_related("
-                + ", ".join(f'"{a}"' for a in _dedup_preserve(uncovered_m2m))
+                + ", ".join(f'"{a}"' for a in plain_prefetch)
                 + ")"
             )
         suggested_fix = "".join(fix_parts)
+        manager_fixes = _dedup_preserve([
+            _manager_bypass_fix(path, ops) for path, ops in uncovered_m2m if ops
+        ])
+        if manager_fixes:
+            if suggested_fix:
+                suggested_fix += ". "
+            suggested_fix += " ".join(manager_fixes)
 
         self.findings.append(
             NPlusOneFinding(
@@ -1637,7 +1736,7 @@ class NPlusOneScanner(ast.NodeVisitor):
                 loop_var=loop_var,
                 queryset_var=qs_var,
                 accessed=_dedup_preserve([
-                    unloaded.get(path, path) for path in uncovered_fk + uncovered_m2m
+                    unloaded.get(path, path) for path in uncovered_fk + [path for path, _ in uncovered_m2m]
                 ]),
                 suggested_fix=suggested_fix,
                 confidence=confidence,
@@ -1754,6 +1853,7 @@ def _dedup_preserve(seq: Sequence[str]) -> list[str]:
 def _collect_target_accesses(
     body: Sequence[ast.stmt],
     loop_var: str,
+    subquery_wrappers: set[tuple[str, ...]] | None = None,
 ) -> list[tuple[str, str | None, tuple[str, ...]]]:
     """Walk ``body`` and find every attribute-chain access rooted at the
     loop target ``loop_var``. Returns ``(access_path, kind_hint, manager_operations)`` entries.
@@ -1769,7 +1869,7 @@ def _collect_target_accesses(
     """
     hits: list[tuple[str, str | None, tuple[str, ...]]] = []
     for stmt in body:
-        _walk_for_accesses(stmt, loop_var, hits)
+        _walk_for_accesses(stmt, loop_var, hits, subquery_wrappers)
     return hits
 
 
@@ -1777,6 +1877,9 @@ def _walk_for_accesses(
     node: ast.AST,
     loop_var: str,
     hits: list[tuple[str, str | None, tuple[str, ...]]],
+    subquery_wrappers: set[tuple[str, ...]] | None,
+    *,
+    in_subquery: bool = False,
 ) -> None:
     # Don't recurse into nested for-loops — the outer walker handles them
     # as their own top-level loop. Nested functions and class defs are
@@ -1787,10 +1890,26 @@ def _walk_for_accesses(
         # ``for tag in post.tags.all():`` counts as accessing ``tags``
         # on the outer loop_var.
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            _walk_for_accesses(node.iter, loop_var, hits)
+            _walk_for_accesses(node.iter, loop_var, hits, subquery_wrappers)
+        return
+
+    if in_subquery and isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        _walk_for_accesses(
+            node.value, loop_var, hits, subquery_wrappers, in_subquery=node.slice.step is None,
+        )
+        _walk_for_accesses(node.slice, loop_var, hits, subquery_wrappers)
         return
 
     if isinstance(node, ast.Call):
+        if subquery_wrappers and tuple(_attr_chain(node.func) or ()) in subquery_wrappers:
+            for index, arg in enumerate(node.args):
+                _walk_for_accesses(arg, loop_var, hits, subquery_wrappers, in_subquery=index == 0)
+            for keyword in node.keywords:
+                _walk_for_accesses(
+                    keyword.value, loop_var, hits, subquery_wrappers,
+                    in_subquery=not node.args and keyword.arg == "queryset",
+                )
+            return
         # target.method(...): a call on the instance itself (save(),
         # snapshot(), check.matches_tag_set(tags)) never reads a relation.
         # Relation managers are always one attribute deeper, target.rel.op().
@@ -1798,7 +1917,7 @@ def _walk_for_accesses(
             own = _attr_chain(node.func)
             if own and own[0] == loop_var and len(own) == 2:
                 for argument in (*node.args, *node.keywords):
-                    _walk_for_accesses(argument, loop_var, hits)
+                    _walk_for_accesses(argument, loop_var, hits, subquery_wrappers)
                 return
         # Method call: check if it's target.<attr>.<method>(...)
         method_name = _call_method_name(node)
@@ -1815,7 +1934,7 @@ def _walk_for_accesses(
                 hits.append(("__".join(chain[1:]), "write", ()))
                 for _method, call in calls:
                     for argument in (*call.args, *call.keywords):
-                        _walk_for_accesses(argument, loop_var, hits)
+                        _walk_for_accesses(argument, loop_var, hits, subquery_wrappers)
                 return
         if (
             method_name == "get"
@@ -1834,9 +1953,9 @@ def _walk_for_accesses(
             # The arguments can still read a relation.
             receiver = node.func.value
             if isinstance(receiver, ast.Attribute):
-                _walk_for_accesses(receiver.value, loop_var, hits)
+                _walk_for_accesses(receiver.value, loop_var, hits, subquery_wrappers)
             for argument in (*node.args, *node.keywords):
-                _walk_for_accesses(argument, loop_var, hits)
+                _walk_for_accesses(argument, loop_var, hits, subquery_wrappers)
             return
         if method_name in _MANAGER_METHODS and isinstance(node.func, ast.Attribute):
             calls = _collect_call_chain_methods(node)
@@ -1849,17 +1968,19 @@ def _walk_for_accesses(
                 if first_attr in _MODEL_INTERNALS or first_attr.startswith("__"):
                     for _method, call in calls:
                         for argument in (*call.args, *call.keywords):
-                            _walk_for_accesses(argument, loop_var, hits)
+                            _walk_for_accesses(argument, loop_var, hits, subquery_wrappers)
                     return
                 access_path = "__".join(chain[1:])
                 kind_hint = "reverse" if _REVERSE_MANAGER_SUFFIX.search(first_attr) else "m2m"
+                if in_subquery and _LAZY_QS_METHODS.issuperset(manager_ops):
+                    kind_hint = "subquery"
                 hits.append((access_path, kind_hint, manager_ops))
                 for _method, call in calls:
                     for argument in (*call.args, *call.keywords):
-                        _walk_for_accesses(argument, loop_var, hits)
+                        _walk_for_accesses(argument, loop_var, hits, subquery_wrappers)
                 return
         for child in ast.iter_child_nodes(node):
-            _walk_for_accesses(child, loop_var, hits)
+            _walk_for_accesses(child, loop_var, hits, subquery_wrappers)
         return
 
     if isinstance(node, ast.Attribute):
@@ -1885,7 +2006,46 @@ def _walk_for_accesses(
             return
 
     for child in ast.iter_child_nodes(node):
-        _walk_for_accesses(child, loop_var, hits)
+        _walk_for_accesses(child, loop_var, hits, subquery_wrappers)
+
+
+_FIELD_KINDS = {"ForeignKey": "fk", "OneToOneField": "o2o", "ManyToManyField": "m2m"}
+
+
+def _add_inherited_fields(
+    schema: _RelationSchema, index: WorkspaceIndex, user_model_name: str | None
+) -> None:
+    """Add fields from abstract bases and concrete parents to ``schema``.
+
+    Runs after every declared field is in: the schema is keyed by class name,
+    and an inherited field must not replace one that a class declares. Only
+    the forward side is added, so no reverse accessor is guessed here.
+    """
+    for app in index.apps:
+        for model in app.models:
+            attrs = schema[model.name]
+            from_abstract = getattr(model, "inherited_fields", ())
+            from_parents = getattr(model, "parent_table_fields", ())
+            inherited: list[tuple[Any, str | None]] = [(f, model.name) for f in from_abstract]
+            # "self" on a concrete parent means that parent, not this model.
+            inherited += [(f, None) for f in from_parents]
+            for f, self_target in inherited:
+                if f.name in attrs:
+                    continue
+                if f.type == "GenericForeignKey":
+                    attrs[f.name] = "gfk"
+                    continue
+                if not f.is_relation:
+                    attrs[f.name] = "scalar"
+                    continue
+                attrs[f.name] = _FIELD_KINDS.get(f.relation_kind or "", "fk")
+                if attrs[f.name] in ("fk", "o2o") and _NULL_TRUE.search(f.args or ""):
+                    schema.nullable.add((model.name, f.name))
+                target = resolve_related_tail(f.related_model, user_model_name) if f.related_model else None
+                if target == "self":
+                    target = self_target
+                if target is not None:
+                    schema.targets[(model.name, f.name)] = target
 
 
 def _build_schema_from_index(index: WorkspaceIndex) -> dict[str, dict[str, str]]:
@@ -1920,6 +2080,7 @@ def _build_schema_from_index(index: WorkspaceIndex) -> dict[str, dict[str, str]]
                     schema.nullable.add((model.name, f.name))
     user_model = find_user_model(index)
     user_model_name = user_model.name if user_model else None
+    _add_inherited_fields(schema, index, user_model_name)
     for app in index.apps:
         for model in app.models:
             for f in model.fields:

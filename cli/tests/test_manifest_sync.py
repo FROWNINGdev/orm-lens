@@ -75,6 +75,24 @@ def test_server_json_versions_match_pyproject() -> None:
     )
 
 
+GEMINI_EXTENSION_JSON = REPO_ROOT / "gemini-extension.json"
+
+
+def test_gemini_extension_version_matches_pyproject() -> None:
+    if not GEMINI_EXTENSION_JSON.is_file():
+        pytest.skip("gemini-extension.json not present (sdist has no repo root)")
+    version = _pyproject_version()
+    data = json.loads(GEMINI_EXTENSION_JSON.read_text(encoding="utf-8"))
+
+    assert data.get("version") == version, (
+        f"gemini-extension.json version is {data.get('version')!r} but "
+        f"pyproject.toml says {version!r} — bump both in the release commit"
+    )
+    server = data["mcpServers"]["orm-lens"]
+    assert server["args"][-1] == "orm-lens-mcp"
+    assert "orm-lens[mcp]" in server["args"]
+
+
 def test_smithery_yaml_version_matches_pyproject() -> None:
     if not SMITHERY_YAML.is_file():
         pytest.skip("smithery.yaml not present (sdist has no repo root)")

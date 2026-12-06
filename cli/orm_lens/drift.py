@@ -43,6 +43,7 @@ from .migrations_parser import (
     _find_migration_class,
     _iter_migration_files,
     _literal_or_none,
+    _read_migration_tree,
     _replay_order,
 )
 
@@ -66,6 +67,9 @@ _POSITIONAL = OPERATION_ARGS
 # Django adds these itself unless told otherwise, so a migration that omits
 # them is not drift.
 _IMPLICIT_FIELDS = frozenset({"id"})
+
+#: On every model django-simple-history generates for ``HistoricalRecords()``.
+_HISTORY_FIELDS = frozenset({"history_id", "history_date", "history_type"})
 
 
 @dataclass
@@ -304,16 +308,20 @@ def _module_level_lists(tree: ast.AST) -> dict[str, _ListBinding]:
     return _body_lists(getattr(tree, "body", []))
 
 
+_STATE_OPERATIONS_POSITION = {"SeparateDatabaseAndState": 1, "RunSQL": 2}
+
+
 def _state_operations(
     elts: list[ast.expr],
     constants: dict[str, _ListBinding],
     seen: frozenset[int] = frozenset(),
 ) -> list[ast.Call]:
-    """Flatten ``SeparateDatabaseAndState`` into the operations it wraps.
+    """Flatten ``SeparateDatabaseAndState`` and ``RunSQL`` into the state they carry.
 
     Django builds project state from ``state_operations`` only; the wrapper
     is the standard way to move a model between apps or to change state
-    without touching the table. ``database_operations`` is SQL-only and must
+    without touching the table, and ``RunSQL`` takes the same argument to say
+    what its raw SQL changed. ``database_operations`` is SQL-only and must
     not seed fields.
 
     A literal list, a tuple, or a name bound to one is replayed; anything else
@@ -326,12 +334,15 @@ def _state_operations(
     for elt in elts:
         if not isinstance(elt, ast.Call):
             continue
-        if _op_name(elt) != "SeparateDatabaseAndState":
+        # Positional index of ``state_operations``:
+        # SeparateDatabaseAndState(database_operations, state_operations) and
+        # RunSQL(sql, reverse_sql, state_operations). Real projects use the
+        # keyword form, but the positional one is cheap.
+        position = _STATE_OPERATIONS_POSITION.get(_op_name(elt) or "")
+        if position is None:
             out.append(elt)
             continue
-        # Signature: (database_operations, state_operations) — real
-        # projects use the keyword form, but the positional one is cheap.
-        state_node = elt.args[1] if len(elt.args) > 1 else None
+        state_node = elt.args[position] if len(elt.args) > position else None
         for kw in elt.keywords:
             if kw.arg == "state_operations":
                 state_node = kw.value
@@ -351,9 +362,13 @@ def _operations(tree: ast.AST) -> list[ast.Call]:
     out: list[ast.Call] = []
     module_constants = _module_level_lists(tree)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
+        if isinstance(node, ast.Assign):
+            assigned = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            assigned = [node.target]
+        else:
             continue
-        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        targets = [t.id for t in assigned if isinstance(t, ast.Name)]
         if "operations" not in targets:
             continue
         if not isinstance(node.value, (ast.List, ast.Tuple)):
@@ -427,9 +442,8 @@ def replay_app(
     state: dict[str, set[str]] = {}
     parsed: list[tuple[Path, ast.Module]] = []
     for path in _iter_migration_files(migrations_dir):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError):
+        tree = _read_migration_tree(path)
+        if tree is None:
             # A migration we cannot parse is skipped rather than fatal: one
             # bad file must not blank out the whole app's state.
             continue
@@ -524,6 +538,8 @@ def detect_drift(
         for model, migrated_fields in migrated.items():
             declared_fields = declared_app.get(model)
             if declared_fields is None:
+                if migrated_fields >= _HISTORY_FIELDS:
+                    continue  # generated at runtime, so never in models.py
                 report.drifted.append(
                     ModelDrift(app=app_label, model=model, only_in_migrations=True)
                 )

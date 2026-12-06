@@ -1,9 +1,10 @@
-"""Data classes for parsed Django and SQLAlchemy models.
+"""Data classes for parsed models, whichever ORM declares them.
 
 Mirrors the TypeScript ``types.ts`` shape so the CLI and the VS Code
-extension emit the same camelCase JSON schema. SQLAlchemy models reuse the
-same classes with ``orm = "sqlalchemy"``; the keys only they carry are added
-to their JSON, so a Django model serializes exactly as before.
+extension emit the same camelCase JSON schema. Models of the other ORMs in
+:data:`ORM_LABELS` reuse the same classes with their own ``orm``; the keys
+only they carry are added to their JSON, so a Django model serializes
+exactly as before.
 """
 
 from __future__ import annotations
@@ -14,6 +15,39 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 RelationKind = Literal["ForeignKey", "ManyToManyField", "OneToOneField"]
+
+#: Every supported ORM and the name shown for it, in display order.
+ORM_LABELS = {
+    "django": "Django",
+    "sqlalchemy": "SQLAlchemy",
+    "prisma": "Prisma",
+    "drizzle": "Drizzle",
+    "rails": "Rails",
+    "efcore": "EF Core",
+    "typeorm": "TypeORM",
+    "sequelize": "Sequelize",
+}
+
+#: ORMs whose models are read from a schema file or from TypeScript rather
+#: than from Python code. A Python relation never points at one of their models, every schema
+#: is an app of its own, and a foreign key is a column with its own type.
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize"})
+
+
+def schema_model_names(index: Any) -> dict[str, set[str]]:
+    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize) of each app. A key
+    in a schema file always points inside that same schema."""
+    out: dict[str, set[str]] = {}
+    for app in index.apps:
+        names = {m.name for m in app.models if is_schema_model(m)}
+        if names:
+            out.setdefault(app.name, set()).update(names)
+    return out
+
+
+def is_schema_model(model: Any) -> bool:
+    """True when ``model`` comes from a schema file (:data:`SCHEMA_ORMS`)."""
+    return getattr(model, "orm", "django") in SCHEMA_ORMS
 
 
 @dataclass
@@ -34,6 +68,19 @@ class ParsedField:
     the class declares itself."""
     declaration_file: str | None = field(default=None, repr=False, compare=False)
     """Source module for resolving class references in inherited fields."""
+    nullable: bool | None = None
+    """Whether the column is optional, for the parsers that record it
+    (Prisma, Drizzle). ``None``, and left out of the JSON, for the others."""
+    primary_key: bool = False
+    """Part of the primary key, for the parsers that record it here (Prisma,
+    Drizzle).
+    Django and SQLAlchemy keep ``primary_key=True`` in :attr:`args`."""
+    key_columns: tuple[str, ...] = ()
+    """All columns of the foreign key, in order, for the parsers that record
+    them (Prisma, Drizzle). Two keys on one column have a row each, so the row's name
+    is not always one of them."""
+    references: tuple[str, ...] = ()
+    """Columns of the related model that :attr:`key_columns` point at."""
 
     def to_dict(self) -> dict:
         out = {
@@ -53,12 +100,20 @@ class ParsedField:
             out["relatedName"] = self.related_name
         if self.through_model is not None:
             out["throughModel"] = self.through_model
+        if self.nullable is not None:
+            out["nullable"] = self.nullable
+        if self.primary_key:
+            out["primaryKey"] = True
+        if self.key_columns:
+            out["keyColumns"] = list(self.key_columns)
+        if self.references:
+            out["references"] = list(self.references)
         return out
 
 
 @dataclass
 class ParsedRelationship:
-    """A SQLAlchemy ``relationship()`` attribute.
+    """A SQLAlchemy ``relationship()`` attribute or a Prisma relation field.
 
     A navigation attribute, not a column: the foreign key lives on a
     :class:`ParsedField`. Kept apart from :attr:`ParsedModel.fields` so the
@@ -70,8 +125,8 @@ class ParsedRelationship:
     target: str | None
     """Class name of the related model, as written (``"Address"``)."""
     line_number: int
-    lazy: str = "select"
-    """Loader strategy: ``select`` (SQLAlchemy's default), ``selectin``,
+    lazy: str | None = "select"
+    """SQLAlchemy loader strategy (``None`` for other ORMs): ``select`` (SQLAlchemy's default), ``selectin``,
     ``joined``, ``subquery``, ``immediate``, ``raise``, ``raise_on_sql``,
     ``noload``, ``dynamic`` or ``write_only``."""
     collection: bool | None = None
@@ -91,8 +146,9 @@ class ParsedRelationship:
             "name": self.name,
             "target": self.target,
             "lineNumber": self.line_number,
-            "lazy": self.lazy,
         }
+        if self.lazy is not None:
+            out["lazy"] = self.lazy
         if self.collection is not None:
             out["collection"] = self.collection
         if self.secondary is not None:
@@ -134,20 +190,47 @@ class ParsedModel:
     :meth:`all_fields`, because they describe the table.
     """
     orm: str = "django"
-    """``"django"`` or ``"sqlalchemy"``."""
+    """A key of :data:`ORM_LABELS`."""
     table_name: str | None = None
-    """SQLAlchemy only: the mapped table, from ``__tablename__``, the naming
-    rule of the declarative base, or the parent's table under single-table
-    inheritance. ``None`` when the source does not determine it."""
+    """The mapped table; not set for Django. SQLAlchemy: ``__tablename__``,
+    the naming rule of the declarative base, or the parent's table under
+    single-table inheritance, and ``None`` when the source does not determine
+    it. Prisma: ``@@map``, or the model name. Drizzle: the table's name, after
+    its schema when that is not the default one. Rails: the table's name.
+    EF Core: ``ToTable``, after its schema when it names one. TypeORM: the
+    name ``@Entity`` gives, or the class name in snake_case, after its schema
+    (``auth.users``) when it names one; a join table is in its own schema or
+    its owner's, the same way. The schema is also ``meta["schema"]``.
+    Sequelize: ``tableName``, or the model name in the plural."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
-    """SQLAlchemy only: ``relationship()`` attributes, own and inherited."""
+    """Attributes that lead to other models without being columns:
+    SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
     removed_fields: list[str] = field(default_factory=list)
     """Names the class body sets to ``None``, which removes a field inherited
     from an abstract base (``username = None`` on an ``AbstractUser``)."""
     implicit_parent_links: set[str] = field(default_factory=set)
     """Auto-created Django parent-link columns that can suppress drift advisories."""
+    implicit_parents: list[ParsedModel] = field(default_factory=list, repr=False, compare=False)
+    """Concrete parents linked by those columns, used by ``cascade_preview``."""
+    parent_table_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
+    """Fields read from a concrete parent's table, nearest parent first.
+
+    Set for multi-table children and proxies. The child's own table has no
+    such columns, so :meth:`all_fields` leaves them out, but every instance
+    still has the attributes."""
     mptt_field_names: dict[str, str | None] = field(default_factory=dict, repr=False, compare=False)
     """Internal MPTTMeta names, with None for a dynamically set name."""
+    meta_bases: list[str] | None = field(default=None, repr=False, compare=False)
+    """Internal Meta declaration: None means absent, [] means a plain Meta.
+
+    Explicit bases are source references, not imported or executed classes.
+    """
+    inherited_index_options: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    """Abstract Meta options used only for index coverage, never serialized."""
+
+    def index_options(self) -> dict[str, str]:
+        """Meta for index coverage, with own declarations taking precedence."""
+        return {**self.inherited_index_options, **self.meta}
 
     def all_fields(self) -> list[ParsedField]:
         """Every field on this model's own table, parent-first.
@@ -212,8 +295,8 @@ class WorkspaceIndex:
         return sum(len(a.models) for a in self.apps)
 
     def only(self, orm: str) -> WorkspaceIndex:
-        """A copy holding just the models of one ORM (``"django"`` or
-        ``"sqlalchemy"``); apps left without models are dropped."""
+        """A copy holding just the models of one ORM (a key of
+        :data:`ORM_LABELS`); apps left without models are dropped."""
         apps: list[ParsedApp] = []
         for app in self.apps:
             models = [m for m in app.models if m.orm == orm]
@@ -235,18 +318,18 @@ def find_user_model(index: WorkspaceIndex) -> ParsedModel | None:
 
     Heuristic: 1) first model whose bases include ``AbstractUser`` /
     ``AbstractBaseUser`` (dotted or bare); 2) fall back to any model named
-    ``User``; 3) ``None`` if nothing matches. Used to resolve
+    ``User``; 3) ``None`` if nothing matches. A Prisma or Drizzle model is
+    never the Django user, even in a repository that has both. Used to resolve
     ``settings.AUTH_USER_MODEL`` references across parser/signals/query layers.
     """
-    for app in index.apps:
-        for m in app.models:
-            for b in m.base_classes:
-                if b.split(".")[-1] in _USER_BASE_MARKERS:
-                    return m
-    for app in index.apps:
-        for m in app.models:
-            if m.name == "User":
+    models = [m for app in index.apps for m in app.models if not is_schema_model(m)]
+    for m in models:
+        for b in m.base_classes:
+            if b.split(".")[-1] in _USER_BASE_MARKERS:
                 return m
+    for m in models:
+        if m.name == "User":
+            return m
     return None
 
 
@@ -354,8 +437,17 @@ def workspace_app_names(index: WorkspaceIndex) -> set[str]:
     ``wagtailimages``). Comparing the label against these names says whether
     it names a workspace app at all, which is what
     :func:`relation_points_at` needs to decide whether the label can filter.
+
+    Prisma and Drizzle schemas are left out: a Python relation never names
+    one, so a
+    schema in a directory called ``wagtailimages`` must not make that label
+    look like an app of its own.
     """
-    return {app.name for app in index.apps}
+    return {
+        app.name
+        for app in index.apps
+        if not app.models or any(not is_schema_model(m) for m in app.models)
+    }
 
 
 def relation_points_at(
@@ -407,7 +499,8 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     (FK nulled/reset), ``protected`` (delete blocked by PROTECT/RESTRICT),
     ``unhandled`` (DO_NOTHING: Django leaves the rows, so the FK constraint
     fails the delete; ``"db_constraint": false`` when there is none and the
-    rows are left pointing nowhere instead).
+    rows are left pointing nowhere instead), and ``custom`` (custom callables
+    whose behavior needs manual review).
     Django 6.1's ``DB_CASCADE`` / ``DB_SET_NULL`` / ``DB_SET_DEFAULT`` join
     the matching bucket with ``"db_level": true``. Static source analysis —
     ``count_hint`` stays ``"unknown"`` because we never touch a database.
@@ -431,6 +524,7 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
         "set_null": [],
         "protected": [],
         "unhandled": [],
+        "custom": [],
     }
     user_model = find_user_model(index)
     user_name = user_model.name if user_model is not None else None
@@ -438,6 +532,12 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
     for app in index.apps:
         for other in app.models:
             is_self = other is m
+            if any(parent is m for parent in other.implicit_parents):
+                out["cascade_kills"].append({
+                    "model": f"{app.name}.{other.name}",
+                    "via_field": f"{m.name.lower()}_ptr",
+                    "count_hint": "unknown",
+                })
             # Abstract-base fields are copied onto every concrete child's
             # table, so they are inbound relations too. ``fields`` alone
             # misses them: an Owned mixin's FK looked isolated.
@@ -477,6 +577,9 @@ def cascade_preview(index: WorkspaceIndex, ref: str) -> dict[str, Any]:
                     if _NO_DB_CONSTRAINT.search(f.args or ""):
                         entry["db_constraint"] = False
                     out["unhandled"].append(entry)
+                elif f.on_delete and f.relation_kind != "ManyToManyField":
+                    entry["on_delete"] = f.on_delete
+                    out["custom"].append(entry)
     return out
 
 

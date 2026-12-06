@@ -407,7 +407,7 @@ Las regresiones de esquema son más baratas de atrapar en el momento en que entr
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.5
+    rev: py-v1.18.8
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
@@ -577,6 +577,8 @@ Dieciséis comprobaciones del lado del editor (`DOL001`–`DOL032`) con códigos
 | [N+1 estático](../rules/nplusone.md) | 1 analizador | Acceso a FK/M2M en bucles sin `select_related` / `prefetch_related` |
 
 → **[Referencia completa de reglas](../rules/README.md)** — cada código con ejemplos malos/buenos, comportamiento del QuickFix y sintaxis de supresión.
+
+→ **[Referencia de reglas en español](rules/es/README.md)** — el índice de las reglas de queryset (`DOL001`–`DOL008`).
 
 ### Supresión en línea
 
