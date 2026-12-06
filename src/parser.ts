@@ -94,14 +94,16 @@ const NON_MODEL_TAIL =
 export function looksLikeModel(
   baseClasses: string[],
   isWorkspaceDefined?: (base: string) => boolean,
-  allowMixinGuess = true
+  allowMixinGuess = true,
+  isModelRoot?: (base: string) => boolean
 ): boolean {
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
+    if (isModelRoot?.(b)) return true;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel|PermissionsMixin)$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
       return true;
     }
@@ -969,7 +971,17 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
       looksLikeModel(
         model.baseClasses,
         (base) => resolveParent(model, base) !== undefined,
-        !isAbstract(model)
+        !isAbstract(model),
+        (base) => {
+          try {
+            const tail = base.split('.').pop() ?? '';
+            const binding = parseImports(fs.readFileSync(model.filePath, 'utf-8')).get(tail);
+            return binding?.name === 'PermissionsMixin' &&
+              binding.module === 'django.contrib.auth.models';
+          } catch {
+            return false;
+          }
+        }
       ) ||
       (modelSource && hasUnresolvedAbstractAncestry(model))
     ) {
