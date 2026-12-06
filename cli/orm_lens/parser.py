@@ -824,6 +824,7 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
         entry = _ModuleEntry(
             {d.name: d for d in defs},
             _parse_imports(content),
+            tuple(module for _, module in _star_imports(str(path), content)),
             frozenset(non_models),
         )
         resolver.loaded[p] = entry
@@ -2325,6 +2326,7 @@ class _ModuleEntry:
     defs: dict[str, ParsedModel]
     definitions: dict[str, tuple[ParsedModel, ...]]
     imports: dict[str, tuple[str, str | None]]
+    star_imports: tuple[str, ...]
     non_models: frozenset[str]
     model_refs: dict[str, tuple[str, str]] = dataclass_field(default_factory=dict)
     """Names bound by ``get_model``, to ``(app_label, lowercased model name)``."""
@@ -2473,7 +2475,14 @@ class _WorkspaceResolver:
                 model = self.models_by_label.get(entry.model_refs[name])
                 return model is not None, model
             target = imports.get(name)
-            if target is None or target[1] is None:
+            if target is None:
+                for star_module in entry.star_imports:
+                    for candidate in _module_files(star_module, str(path), self.root):
+                        found = self._lookup(candidate, name, hops + 1)
+                        if found[0]:
+                            return found
+                return False, None
+            if target[1] is None:
                 return False, None
             module, name = target[0], target[1]
         else:
