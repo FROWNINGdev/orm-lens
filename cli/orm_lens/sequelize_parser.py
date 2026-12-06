@@ -1071,6 +1071,8 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         )
         rows: dict[str, ParsedField] = {}
         for attr in model.attrs.values():
+            if re.match(r"(?:new\s+)?VIRTUAL(?:\s*\(|$)", attr.type):
+                continue
             rows[attr.name] = _row(attr)
             parsed.fields.append(rows[attr.name])
         primary = model.primary()

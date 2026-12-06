@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Sequelize virtual attributes are no longer exported as database columns.**
+  `VIRTUAL` fields stay available for inheritance resolution but are omitted
+  from schema output and ER diagrams, matching Sequelize. Fixes #494.
+
 - **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
   DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
   `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
