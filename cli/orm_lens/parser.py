@@ -2129,7 +2129,7 @@ def _resolve_and_filter(
             path = resolver._resolved(path)
         return str(path), model.name, model.line_number
 
-    ancestry_cache: dict[tuple[tuple[str, str], bool], bool] = {}
+    ancestry_cache: dict[tuple[tuple[str, str, int], bool], bool] = {}
     is_model_ids = {
         model_identity(m)
         for m in candidates
@@ -2139,7 +2139,7 @@ def _resolve_and_filter(
             is_model_root=functools.partial(resolver.is_model_root, Path(m.file_path))
             if resolver is not None
             else None,
-            allow_mixin_guess=not _is_abstract(m),
+            allow_mixin_guess=True,
         )
         or (
             resolver is not None
