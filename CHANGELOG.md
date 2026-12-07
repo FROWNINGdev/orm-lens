@@ -114,7 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binds a Django operation name to a function or other non-operation is not
   replayed as that operation, a circular re-export keeps the operation
   already defined, and a named list passed to ``SeparateDatabaseAndState``
-  keeps the bindings it was built with. (#491).
+  keeps the bindings it was built with. A subclass whose base is an operation
+  on a module imported under another name stays structural when that operation
+  does not override state, and ``AddField = dm.AddField`` does too when ``dm``
+  is ``django.db.migrations``. Circular helpers are resolved in import order.
+  A dead operations list does not replay a helper imported inside ``if True``,
+  and the lists that do run are replayed in source order. (#491).
 
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted

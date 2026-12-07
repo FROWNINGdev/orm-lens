@@ -223,6 +223,12 @@ def _class_operation(node: ast.ClassDef, ops: _OpMap) -> _OpBinding:
     Only a name nothing here bound may be Django's operation of the same
     spelling. An imported ``AddField`` stays an import until it is resolved,
     so a no-op class of that name is not replayed on the spelling alone.
+
+    ``class Op(migrations.AddField)`` is Django's operation when that name is
+    bound to ``django.db.migrations``, whatever the name is spelled. The same
+    attribute on another imported module is that module's class: a subclass
+    that does not override state stays structural, and one that does is
+    excluded when the import is resolved.
     """
     if not (
         len(node.bases) == 1
@@ -236,26 +242,33 @@ def _class_operation(node: ast.ClassDef, ops: _OpMap) -> _OpBinding:
         if base.id in ops:
             return ops[base.id]
         return base.id if base.id in _STRUCTURAL_OPS else None
-    if (
+    if not (
         isinstance(base, ast.Attribute)
         and isinstance(base.value, ast.Name)
-        and base.value.id == "migrations"
         and base.attr in _STRUCTURAL_OPS
-        and _bound_django_migrations(ops, base.value.id)
     ):
+        return None
+    if _bound_django_migrations(ops, base.value.id):
         return base.attr
-    return None
+    receiver = ops.get(base.value.id)
+    if not isinstance(receiver, _Imported):
+        return None
+    module = receiver.module
+    if receiver.name is not None:
+        module = _join_module(module, receiver.name)
+    return _Imported(module, base.attr)
 
 
 def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> _OpBinding:
     """``AddField = migrations.AddField`` as that operation, else None.
 
     A plain assignment of one or more names to Django's operation, or to a
-    name already bound to it, keeps replaying. ``migrations`` counts only
-    when that name is bound to ``django.db.migrations``. An assignment from
-    an import keeps that import, so ``AddField = DjangoAddField`` still
-    resolves, and a target that is not structural stays excluded. A function
-    and every other assignment are not that alias.
+    name already bound to it, keeps replaying. The receiver counts when it is
+    bound to ``django.db.migrations``, including ``migrations`` imported as
+    ``dm``. An assignment from an import keeps that import, so
+    ``AddField = DjangoAddField`` still resolves, and a target that is not
+    structural stays excluded. A function and every other assignment are not
+    that alias.
     """
     if isinstance(node, ast.Assign):
         targets: list[ast.expr] = list(node.targets)
@@ -270,7 +283,6 @@ def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> _OpBinding:
     if (
         isinstance(value, ast.Attribute)
         and isinstance(value.value, ast.Name)
-        and value.value.id == "migrations"
         and value.attr in _STRUCTURAL_OPS
         and _bound_django_migrations(ops, value.value.id)
     ):
@@ -684,6 +696,22 @@ class _HelperModules:
         self._ops[path] = self._ops[resolved]
         return self._ops[path]
 
+    def prime_imports(self, tree: ast.Module, from_file: Path) -> None:
+        """Resolve project imports in the order ``tree`` executes them.
+
+        Replay then reads calls from the operations list, which may name a
+        later import first. For two helpers that import each other, that
+        order caches the back edge before the class the earlier import
+        captured. Python bound the names when the imports ran.
+        """
+        _ops, imports = _module_bindings(tree)
+        for module, imported in imports.values():
+            if imported is None or _django_migration_module(module):
+                continue
+            if module == "django" or module.startswith("django."):
+                continue
+            self.operation(module, imported, from_file)
+
     def operation(self, module: str, name: str, from_file: Path) -> str | None:
         """The structural operation that ``name`` in ``module`` subclasses.
 
@@ -944,17 +972,35 @@ class _ListBinding:
     imports: _ImportMap
 
 
+def _surface_bindings(tree: ast.Module) -> tuple[_OpMap, _ImportMap]:
+    """Bindings from the module body, without entering an ``if``.
+
+    A dead operations list has no snapshot of its own. The import map main
+    uses for that list does not enter ``if`` either, so a helper imported
+    inside ``if True`` does not make a call in ``if False`` replayable. A
+    Django operation in the dead list is still recognized from the call.
+    """
+    ops: _OpMap = {}
+    imports: _ImportMap = {}
+    for node in tree.body:
+        if isinstance(node, ast.If):
+            continue
+        _bind_statement(node, ops, imports)
+    return ops, imports
+
+
 def _list_bindings(tree: ast.Module | None, stmt: ast.stmt) -> tuple[_OpMap, _ImportMap]:
     """Operation bindings in force where ``stmt`` builds a list.
 
-    A constant-false branch has no snapshot of its own. The module bindings
-    are what a name defined outside that branch still refers to.
+    A constant-false branch has no snapshot of its own. Names bound in the
+    module body still count. An import that is only visible because an
+    ``if True`` block ran does not: the dead list must not replay that helper.
     """
     if tree is None:
         return {}, {}
     found = _bindings_before(tree, stmt)
     if found is None:
-        return _module_bindings(tree)
+        return _surface_bindings(tree)
     return found
 
 
@@ -1089,14 +1135,27 @@ def _state_operations(
     return out
 
 
+def _walk_source_order(node: ast.AST):
+    """``node`` and its descendants in source order.
+
+    ``ast.walk`` is breadth-first, so a list nested in ``if`` is visited
+    after a later sibling. ``operations = FIRST + operations`` then removes
+    a field that the following addition was supposed to put back.
+    """
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _walk_source_order(child)
+
+
 def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
     """Every call inside an ``operations = [...]`` list, with that list's bindings.
 
-    Every such assignment is read, including one at module scope and one the
-    ``Migration`` class does not bind. A later assignment does not replace an
-    earlier literal: both are replayed. ``operations = operations + []`` and
-    ``operations = SAVED`` are not literals, so they contribute no calls of
-    their own and do not drop the list written above them.
+    Every such assignment is read, in source order, including one at module
+    scope and one the ``Migration`` class does not bind. A later assignment
+    does not replace an earlier literal: both are replayed.
+    ``operations = operations + []`` and ``operations = SAVED`` are not
+    literals, so they contribute no calls of their own and do not drop the
+    list written above them.
 
     Each call is paired with the operation and import bindings in force when
     its literal was built. A name rebound after that assignment still refers
@@ -1108,7 +1167,7 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
     out: list[tuple[ast.Call, _OpMap, _ImportMap]] = []
     module_constants = _module_level_lists(tree)
     module = tree if isinstance(tree, ast.Module) else None
-    for node in ast.walk(tree):
+    for node in _walk_source_order(tree):
         if isinstance(node, ast.Assign):
             assigned = node.targets
         elif isinstance(node, ast.AnnAssign):
@@ -1249,6 +1308,7 @@ def replay_app(
         app_label=app_label if app_label is not None else migrations_dir.parent.name,
         infer_label=infer_label,
     ):
+        helpers.prime_imports(tree, path)
         for call, ops, imports in _operations(tree):
             # Not a class defined here: it may be a subclass imported
             # from a helper (#463). Resolve that before trusting the

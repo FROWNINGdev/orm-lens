@@ -1015,7 +1015,9 @@ class ReplayTest(unittest.TestCase):
         # Op to RemoveField. b therefore holds the class. A later import of
         # the finished Op must remove, not add, and the back edge must still
         # add even if the finished export was resolved first. One cache entry
-        # for both answers gets one of the two calls wrong.
+        # for both answers gets one of the two calls wrong. ``ghost`` starts
+        # on the model: skipping RemoveField would leave it, and the two
+        # orders would still match if the field had never been there.
         helpers = self.root / "helpers"
         helpers.mkdir()
         (helpers / "__init__.py").touch()
@@ -1031,7 +1033,9 @@ class ReplayTest(unittest.TestCase):
         (helpers / "c.py").write_text(HEADER + "from .a import Op\n", encoding="utf-8")
         self._write(
             "0001_initial.py",
-            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+            '        migrations.CreateModel(\n'
+            '            name="Post", fields=[("title", None), ("ghost", None)],\n'
+            "        ),\n",
         )
         partial_first = (
             "from helpers.a import Other\n"
@@ -1040,7 +1044,7 @@ class ReplayTest(unittest.TestCase):
             '    dependencies = [("blog", "0001_initial")]\n'
             "    operations = [\n"
             '        Other(model_name="post", name="extra", field=None),\n'
-            '        RemoveOp(model_name="post", name="ghost", field=None),\n'
+            '        RemoveOp(model_name="post", name="ghost"),\n'
             "    ]\n"
         )
         final_first = (
@@ -1049,7 +1053,7 @@ class ReplayTest(unittest.TestCase):
             "class Migration(migrations.Migration):\n"
             '    dependencies = [("blog", "0001_initial")]\n'
             "    operations = [\n"
-            '        RemoveOp(model_name="post", name="ghost", field=None),\n'
+            '        RemoveOp(model_name="post", name="ghost"),\n'
             '        Other(model_name="post", name="extra", field=None),\n'
             "    ]\n"
         )
@@ -1177,6 +1181,174 @@ class ReplayTest(unittest.TestCase):
         state, replayed = replay_app(self.migrations)
         self.assertEqual(replayed, 2)
         self.assertEqual(state, {"post": {"title", "extra"}})
+
+    def test_helper_base_through_a_module_alias_is_replayed(self) -> None:
+        # custom_ops.AddField subclasses Django's AddField and does not
+        # override state. The helper imports that module as ``migrations``
+        # and subclasses ``migrations.AddField``. That subclass still adds
+        # note. Treating the base as unrelated reports the field missing.
+        custom = self.root / "helpers" / "custom_ops.py"
+        custom.parent.mkdir(parents=True)
+        (custom.parent / "__init__.py").touch()
+        custom.write_text(
+            HEADER + "class AddField(migrations.AddField):\n    pass\n",
+            encoding="utf-8",
+        )
+        helper = (
+            "from . import custom_ops as migrations\n"
+            "class Op(migrations.AddField):\n"
+            "    pass\n"
+        )
+        report = self._drift_with_helper(helper, "from helpers.ops import Op", "Op")
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual([d.missing_in_migrations for d in report.drifted], [])
+
+    def test_renamed_django_migrations_import_keeps_an_operation_alias(self) -> None:
+        # ``migrations`` is not the only spelling of django.db.migrations.
+        # ``AddField = dm.AddField`` and ``class Op(dm.AddField)`` both add
+        # the field.
+        cases = (
+            (
+                "alias",
+                "from django.db import migrations as dm\nAddField = dm.AddField\n",
+                "AddField",
+            ),
+            (
+                "class",
+                "from django.db import migrations as dm\nclass Op(dm.AddField):\n    pass\n",
+                "Op",
+            ),
+        )
+        for label, helper, call in cases:
+            with self.subTest(label=label):
+                report = self._drift_with_helper(
+                    helper, f"from helpers.ops import {call}", call
+                )
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [])
+
+    def test_circular_helpers_called_in_reverse_import_order_keep_the_field(self) -> None:
+        # a defines a structural Op, then imports b.Other as Op. b imports
+        # a.Op as Other. The migration imports a before b, so both names are
+        # that class. Calling B before A must not skip the addition.
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "a.py").write_text(
+            HEADER
+            + "class Op(migrations.AddField):\n"
+            + "    pass\n"
+            + "from .b import Other as Op\n",
+            encoding="utf-8",
+        )
+        (helpers / "b.py").write_text(
+            HEADER + "from .a import Op as Other\n",
+            encoding="utf-8",
+        )
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        orders = {
+            "b-first": (
+                '        B(model_name="post", name="extra", field=None),\n'
+                '        A(model_name="post", name="note", field=None),\n'
+            ),
+            "a-first": (
+                '        A(model_name="post", name="note", field=None),\n'
+                '        B(model_name="post", name="extra", field=None),\n'
+            ),
+        }
+        for label, calls in orders.items():
+            with self.subTest(label=label):
+                (self.migrations / "0002_note.py").write_text(
+                    HEADER
+                    + "from helpers.a import Op as A\n"
+                    + "from helpers.b import Other as B\n\n\n"
+                    + "class Migration(migrations.Migration):\n"
+                    + '    dependencies = [("blog", "0001_initial")]\n'
+                    + "    operations = [\n"
+                    + calls
+                    + "    ]\n",
+                    encoding="utf-8",
+                )
+                state, replayed = replay_app(self.migrations)
+                self.assertEqual(replayed, 2)
+                self.assertEqual(state, {"post": {"title", "extra", "note"}})
+
+    def test_dead_list_does_not_replay_a_helper_imported_under_if_true(self) -> None:
+        # The import runs. The list in ``if False`` does not. That list is
+        # still read, so Django's AddField there counts, but Op was imported
+        # in ``if True`` and the dead call through it does not add note.
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "ops.py").write_text(
+            HEADER + "class Op(migrations.AddField):\n    pass\n",
+            encoding="utf-8",
+        )
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        (self.migrations / "0002_note.py").write_text(
+            HEADER
+            + "if True:\n"
+            + "    from helpers.ops import Op\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    if False:\n"
+            + "        operations = [\n"
+            + '            Op(model_name="post", name="note", field=None),\n'
+            + '            migrations.AddField(model_name="post", name="slug", field=None),\n'
+            + "        ]\n"
+            + "    operations = []\n",
+            encoding="utf-8",
+        )
+        report = detect_drift(
+            self.root, declared={"blog": {"post": {"title", "note", "slug"}}}
+        )
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_first_concatenation_replays_lists_in_source_order(self) -> None:
+        # note exists on 0001. The class removes it, then adds it back, and
+        # ``operations = FIRST + operations`` is that order. RemoveNote is
+        # imported under ``if True``, so the removal is replayable, and it
+        # has to run before the addition.
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "ops.py").write_text(
+            HEADER + "class RemoveNote(migrations.RemoveField):\n    pass\n",
+            encoding="utf-8",
+        )
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(\n'
+            '            name="Post", fields=[("title", None), ("note", None)],\n'
+            "        ),\n",
+        )
+        (self.migrations / "0002_note.py").write_text(
+            HEADER
+            + "if True:\n"
+            + "    from helpers.ops import RemoveNote\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    if True:\n"
+            + "        operations = [\n"
+            + '            RemoveNote(model_name="post", name="note"),\n'
+            + "        ]\n"
+            + "        FIRST = operations\n"
+            + "    operations = [\n"
+            + '        migrations.AddField(model_name="post", name="note", field=None),\n'
+            + "    ]\n"
+            + "    operations = FIRST + operations\n",
+            encoding="utf-8",
+        )
+        state, replayed = replay_app(self.migrations)
+        self.assertEqual(replayed, 2)
+        self.assertEqual(state, {"post": {"title", "note"}})
 
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(
