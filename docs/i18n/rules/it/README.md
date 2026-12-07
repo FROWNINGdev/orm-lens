@@ -23,6 +23,6 @@ Per le regole non ancora tradotte, consulta il [riferimento completo in inglese]
 |---|---|---|---|---|
 | [DOL011](DOL011.md) | `null=True` su CharField/TextField | model | warning | suggestion |
 | [DOL012](DOL012.md) | Modello privo del metodo `__str__` | model | info | suggestion |
-| [DOL013](DOL013.md) | ForeignKey senza `on_delete` | model | error | suggestion |
+| [DOL013](DOL013.md) | ForeignKey o OneToOneField senza `on_delete` | model | error | suggestion |
 | [DOL014](DOL014.md) | CharField senza `max_length` | model | error | suggestion |
 | [DOL015](DOL015.md) | `max_length` su TextField non ha effetto sul database | model | hint | suggestion |

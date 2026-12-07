@@ -1071,13 +1071,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         )
         rows: dict[str, ParsedField] = {}
         for attr in model.attrs.values():
+            if re.match(r"(?:new\s+)?VIRTUAL(?:\s*\(|$)", attr.type):
+                continue
             rows[attr.name] = _row(attr)
             parsed.fields.append(rows[attr.name])
         primary = model.primary()
         if len(primary) > 1:
             parsed.meta["primaryKey"] = ", ".join(a.field for a in primary)
         for (holder_id, attr_name), k in keys.items():
-            if holder_id != id(model):
+            if holder_id != id(model) or attr_name not in rows:
                 continue
             attr = model.attrs[attr_name]
             row = rows[attr_name]

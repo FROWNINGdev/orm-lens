@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete policy it gives each constraint. Checked on PeerTube, Outline, the
   Open Collective API and Juice Shop (192 models, 426 foreign keys). See
   [Sequelize models](docs/rules/sequelize.md).
+- **GORM models (preview).** The same commands and MCP tools read the Go
+  structs of the modules that require `gorm.io/gorm`: the tables
+  `AutoMigrate` builds, with embedded structs, GORM's names (`TableName()`,
+  snake_case and plural) and the belongs-to, has-one, has-many and
+  many2many keys it finds, with their `constraint:` delete policy. Checked
+  on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
+  tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
@@ -85,12 +92,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier local class, and an absolute import with more than one defining
   module stays unresolved. (#491).
 
+- **Sequelize virtual attributes are no longer exported as database columns.**
+  `VIRTUAL` fields stay available for inheritance resolution but are omitted
+  from schema output and ER diagrams, matching Sequelize. Fixes #494.
+
 - **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
   DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
   `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
   the query, not on evaluation. The DOL007 list example had a one-line loop the
   rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
   differ on multi-valued relations.
+
+- **Rule pages DOL011, DOL013, DOL014, DOL015 and DOL021 corrected in every language.**
+  They now say that a call split across lines is not checked, and DOL013 that
+  a positional `on_delete` counts. DOL014 notes that PostgreSQL (Django 4.2+)
+  and SQLite (Django 5.2+) accept a `CharField` without `max_length`. DOL015
+  says that only the generated form enforces a `TextField` limit, not
+  `full_clean()`, and that SQLite does not enforce `varchar(n)`. DOL021 no
+  longer claims that `==` between naive and aware datetimes raises, or that
+  `startproject` has set `USE_TZ = True` only since Django 4.0. The Vietnamese rule index listed rules that
+  don't exist: it now matches the pages, DOL021 is retranslated, and five
+  Vietnamese pages that described other rules are removed.
 
 - **SARIF help links for Alembic rules.** They pointed at anchors in
   `docs/rules/migrations.md` that do not exist; they now open

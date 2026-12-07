@@ -2,42 +2,35 @@
 
 Mỗi mã `DOL` là một rule lint mà extension VS Code áp dụng ngay khi bạn gõ code. Các lệnh CLI (`nplusone`, `migration-risk`, `blast-radius`) chạy cùng phân tích đó ở quy mô toàn dự án.
 
+Các quy tắc chưa được dịch có trong [tài liệu tham khảo đầy đủ bằng tiếng Anh](../../../rules/README.md).
+
 ## Quy tắc queryset
 
-| Mã | Tiêu đề | Mức độ | Khả năng áp dụng |
-|----|---------|--------|------------------|
-| [DOL001](DOL001.md) | Ưu tiên `.exists()` thay vì `.count() > 0` | info | safe |
-| [DOL002](DOL002.md) | Ưu tiên `.count()` thay vì `len(queryset)` | info | safe |
-| [DOL003](DOL003.md) | Tránh `list(queryset)` trong ngữ cảnh boolean | info | safe |
-| [DOL004](DOL004.md) | Dùng `.only()` / `.defer()` để giới hạn trường được tải | info | unsafe |
-| [DOL005](DOL005.md) | Tránh gọi `.all()` trước `.filter()` | info | safe |
-| [DOL006](DOL006.md) | Bỏ `list()` khi duyệt QuerySet | info | suggestion |
-| [DOL007](DOL007.md) | Có thể xảy ra N+1: truy cập thuộc tính bên trong vòng lặp for | warning | unsafe |
-| [DOL008](DOL008.md) | Dùng `flat=True` khi gọi `.values_list()` với một trường duy nhất | info | safe |
+| Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
+|---|---|---|---|---|
+| [DOL001](DOL001.md) | Ưu tiên `.exists()` thay vì `.count() > 0` | queryset | info | safe |
+| [DOL002](DOL002.md) | Ưu tiên `not .exists()` thay vì `.count() == 0` | queryset | info | safe |
+| [DOL003](DOL003.md) | Ưu tiên `not .exists()` thay vì `.first() is None` | queryset | info | safe |
+| [DOL004](DOL004.md) | Ưu tiên `.exists()` thay vì `.first() is not None` | queryset | info | safe |
+| [DOL005](DOL005.md) | Cân nhắc dùng `Q(...)` thay vì chuỗi `.filter().exclude()` | queryset | hint | suggestion |
+| [DOL006](DOL006.md) | Bỏ `list()` bọc ngoài QuerySet trong vòng lặp for | queryset | info | suggestion |
+| [DOL007](DOL007.md) | Có thể xảy ra N+1: truy cập thuộc tính bên trong vòng lặp for | queryset | warning | unsafe |
 
 ## Quy tắc định nghĩa model
 
-| Mã | Tiêu đề | Mức độ | Khả năng áp dụng |
-|----|---------|--------|------------------|
-| [DOL011](DOL011.md) | Thêm `db_index=True` cho trường FK dùng trong filter | warning | unsafe |
-| [DOL012](DOL012.md) | Thêm `db_index=True` cho trường dùng trong `order_by()` | info | unsafe |
-| [DOL013](DOL013.md) | Dùng `select_related` cho các truy cập FK trong serializer | warning | unsafe |
-| [DOL014](DOL014.md) | Dùng `prefetch_related` cho các truy cập FK ngược / M2M | warning | unsafe |
-| [DOL015](DOL015.md) | Tránh lưu dữ liệu lớn trực tiếp trên model | info | unsafe |
+| Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
+|---|---|---|---|---|
+| [DOL011](DOL011.md) | `null=True` trên CharField/TextField | model | warning | suggestion |
+| [DOL012](DOL012.md) | Model không có phương thức `__str__` | model | info | suggestion |
+| [DOL013](DOL013.md) | ForeignKey hoặc OneToOneField thiếu `on_delete` | model | error | suggestion |
+| [DOL014](DOL014.md) | CharField thiếu `max_length` | model | error | suggestion |
+| [DOL015](DOL015.md) | TextField có `max_length` không tác động đến DB | model | hint | suggestion |
 
 ## Quy tắc datetime
 
-| Mã | Tiêu đề | Mức độ | Khả năng áp dụng |
-|----|---------|--------|------------------|
-| [DOL021](DOL021.md) | Dùng `timezone.now()` thay vì `datetime.now()` | warning | safe |
-| [DOL022](DOL022.md) | Dùng `timezone.now()` để so sánh với `DateTimeField` | warning | safe |
-
-## Quy tắc forms / views
-
-| Mã | Tiêu đề | Mức độ | Khả năng áp dụng |
-|----|---------|--------|------------------|
-| [DOL031](DOL031.md) | Dùng `get_object_or_404()` thay vì `.get()` trực tiếp | info | safe |
-| [DOL032](DOL032.md) | Tránh truyền dữ liệu request thô vào queryset | warning | unsafe |
+| Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
+|---|---|---|---|---|
+| [DOL021](DOL021.md) | `datetime.now()` nên được thay bằng `timezone.now()` | datetime | warning | suggestion |
 
 ## Công cụ phân tích CLI
 
@@ -46,4 +39,4 @@ Mỗi mã `DOL` là một rule lint mà extension VS Code áp dụng ngay khi b�
 | [nplusone](nplusone.md) | Phát hiện các pattern N+1 trên toàn dự án |
 | [migration-risk](migrations.md) | Đánh giá file migration theo 16 quy tắc an toàn |
 | [blast-radius](blast-radius.md) | Kết hợp migration risk với phân tích tham chiếu toàn codebase |
-| [drift](drift.md) | Phát hiện khi `db_table` hoặc tên cột lệch khỏi convention Django |
+| [drift](../../../rules/drift.md) (tiếng Anh) | Kiểm tra xem migration còn mô tả đúng các model hay không, như `makemigrations --check` nhưng không cần khởi động Django |

@@ -803,3 +803,60 @@ def test_named_imports_through_barrels(tmp_path: Path) -> None:
     doc = _fields(models["Doc"])
     assert doc["ownerId"].is_relation
     assert "accountId" not in doc
+
+
+@pytest.mark.parametrize("declaration", [
+    '''const { DataTypes } = require("sequelize");
+const User = sequelize.define("User", {
+  firstName: { type: DataTypes.STRING, get() { return this.getDataValue("firstName"); } },
+  virtuality: DataTypes.STRING,
+  fullName: { type: DataTypes.VIRTUAL },
+}, { timestamps: false });''',
+    '''const { DataTypes, Model } = require("sequelize");
+class User extends Model {}
+User.init({
+  firstName: DataTypes.STRING,
+  virtuality: DataTypes.STRING,
+  fullName: { type: DataTypes.VIRTUAL(DataTypes.STRING, ["firstName"]) },
+}, { sequelize, timestamps: false });''',
+    '''import { Column, DataType, Model, Table } from "sequelize-typescript";
+class Base extends Model {
+  @Column(DataType.STRING) fullName: string;
+  @Column(DataType.VIRTUAL) inheritedVirtual: string;
+}
+@Table({ timestamps: false })
+class User extends Base {
+  @Column(DataType.STRING) firstName: string;
+  @Column(DataType.STRING) virtuality: string;
+  @Column(new DataType.VIRTUAL(DataType.STRING)) fullName: string;
+}''',
+], ids=["define", "init", "decorated-override"])
+def test_virtual_attributes_are_not_columns(tmp_path: Path, declaration: str) -> None:
+    _write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.7", "sequelize-typescript": "^2.1.6"}}',
+        "models.ts": declaration,
+    })
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    user = next(m for app in index.apps for m in app.models if m.name == "User")
+    assert [f.name for f in user.fields] == ["id", "firstName", "virtuality"]
+    assert "fullName" not in build_dbml(index)
+
+
+def test_virtual_references_are_not_database_keys(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+        "models.js": '''const { DataTypes } = require("sequelize");
+const User = sequelize.define("User", {}, { tableName: "users", timestamps: false });
+const Post = sequelize.define("Post", {
+  authorRef: { type: DataTypes.VIRTUAL, references: { model: "users", key: "id" } },
+  authorId: { type: DataTypes.INTEGER, references: { model: "users", key: "id" } },
+}, { timestamps: false });''',
+    })
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    post = next(m for app in index.apps for m in app.models if m.name == "Post")
+    fields = _fields(post)
+    assert set(fields) == {"id", "authorId"}
+    assert (fields["authorId"].related_model, fields["authorId"].references) == ("User", ("id",))
+    dbml = build_dbml(index)
+    assert "authorRef" not in dbml
+    assert dbml.count("Ref:") == 1
