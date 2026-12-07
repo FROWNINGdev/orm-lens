@@ -2208,20 +2208,39 @@ def _module(here: Path, filenames: list[str], root: Path) -> _Module | None:
         parent_artifact = _xml_tag(parent_block.group(1), "artifactId") if parent_block else None
         parent_group = _xml_tag(parent_block.group(1), "groupId") if parent_block else None
         own = _strip_xml(clean, "parent", "dependencies", "profiles", "modules", "properties")
+        # The POM's own ``<properties>`` (not a profile's), for ``${core.group}``.
+        properties_block = re.search(r"<properties>(.*?)</properties>", _strip_xml(clean, "profiles"), re.S)
+        properties = dict(
+            re.findall(r"<([\w.-]+)>\s*([^<]*?)\s*</\1>", properties_block.group(1))
+        ) if properties_block else {}
+
+        def expand(raw: str | None) -> str | None:
+            """``raw`` with the local properties it uses filled in, or ``None`` when one is unknown."""
+            if raw is None:
+                return None
+            for _ in range(5):
+                if "${" not in raw:
+                    return raw
+                raw = re.sub(
+                    r"\$\{([\w.-]+)\}", lambda m: properties.get(m.group(1), m.group(0)), raw
+                )
+            return None if "${" in raw else raw
+
         artifact = _xml_tag(own, "artifactId")
-        group = _xml_tag(own, "groupId") or parent_group
+        own_group = _xml_tag(own, "groupId")
+        group = expand(own_group) if own_group else parent_group
 
         def dependency_group(raw: str | None) -> str | None:
             if raw in ("${project.groupId}", "${pom.groupId}", "${groupId}"):
                 return group
             if raw == "${project.parent.groupId}":
                 return parent_group
-            return None if raw is None or raw.startswith("${") else raw
+            return expand(raw)
 
         depends = {
             (dependency_group(_xml_tag(block, "groupId")), a)
             for block in re.findall(r"<dependency>(.*?)</dependency>", clean, re.S)
-            for a in [_xml_tag(block, "artifactId")] if a
+            for a in [expand(_xml_tag(block, "artifactId"))] if a
         }
         dependencies = "\n".join(re.findall(r"<dependencies>(.*?)</dependencies>", clean, re.S))
         return _Module(

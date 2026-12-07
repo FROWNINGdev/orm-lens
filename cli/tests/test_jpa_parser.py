@@ -1384,3 +1384,20 @@ def test_catalog_aliases_count_by_what_they_resolve_to(tmp_path: Path) -> None:
         "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
     })
     assert not has_jpa_project(tmp_path)
+
+
+def test_maven_dependency_group_from_a_local_property(tmp_path: Path) -> None:
+    def pom(group: str, artifact: str, deps: str = "", properties: str = "") -> str:
+        return (f"<project><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
+                f"<properties>{properties}</properties><dependencies>{deps}</dependencies></project>")
+
+    def dep(group: str, artifact: str) -> str:
+        return f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId></dependency>"
+
+    _write(tmp_path, {
+        "a/core/pom.xml": pom("org.a", "core", dep("jakarta.persistence", "jakarta.persistence-api")),
+        "z/core/pom.xml": pom("org.z", "core"),
+        "app/pom.xml": pom("org.app", "app", dep("${core.group}", "core"), "<core.group>org.a</core.group>"),
+        "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
+    })
+    assert "Thing" in _models(tmp_path)
