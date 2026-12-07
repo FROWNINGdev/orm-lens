@@ -843,8 +843,8 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
     const file = normalized.split('/').pop()?.toLowerCase() ?? '';
     if (
       file === 'tests.py' ||
-      /^test_.*\\.py$/.test(file) ||
-      /_test\\.py$/.test(file)
+      /^test_.*\.py$/.test(file) ||
+      /_test\.py$/.test(file)
     ) {
       return true;
     }
@@ -856,7 +856,7 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
       .filter((root) => isInside(path.dirname(absolute), root))
       .sort((left, right) => right.length - left.length);
     const relative = roots.length
-      ? path.relative(roots[0], absolute).replace(/\\\\/g, '/')
+      ? path.relative(roots[0], absolute).replace(/\\/g, '/')
       : path.basename(absolute);
     const parts = relative.toLowerCase().split('/');
     const inTestPackage = parts.slice(0, -1).some(
@@ -894,7 +894,7 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
       const binding = imports.get(tail);
       if (binding?.name) {
         const module = binding.module;
-        const dots = module.length - module.replace(/^\\.+/, '').length;
+        const dots = module.length - module.replace(/^\.+/, '').length;
         const parts = module.slice(dots).split('.').filter(Boolean);
         let baseDir = path.dirname(path.resolve(model.filePath));
         for (let i = 1; i < dots; i++) baseDir = path.dirname(baseDir);
