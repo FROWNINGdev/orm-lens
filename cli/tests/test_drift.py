@@ -677,6 +677,153 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(report.migrations_replayed, 2)
         self.assertEqual(report.drifted, [])
 
+    def test_module_level_aliases_are_valid_on_python_3_9(self) -> None:
+        # ``str | None`` in a module-level assignment runs at import time.
+        # Python 3.9 raises TypeError, so ``import orm_lens.drift`` dies
+        # before any migration is read. ``from __future__ import annotations``
+        # does not cover that assignment. The ``name: str | None`` on
+        # ``_Imported`` is stored as a string and is not evaluated.
+        import ast
+
+        from orm_lens import drift as drift_module
+
+        source = Path(drift_module.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        bad: list[str] = []
+        for node in tree.body:
+            value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+            if value is None:
+                continue
+            if any(
+                isinstance(child, ast.BinOp) and isinstance(child.op, ast.BitOr)
+                for child in ast.walk(value)
+            ):
+                segment = ast.get_source_segment(source, node) or ""
+                bad.append(segment.splitlines()[0])
+        self.assertEqual(bad, [])
+
+    def test_first_structural_name_binding_is_not_replayed_as_django(self) -> None:
+        # A helper that only defines ``def AddField`` does not add the field.
+        # The name was left out of the map, so lookup missed it and replay
+        # fell back to Django's AddField. A plain assignment does the same.
+        # ``AddField = migrations.AddField`` is that operation and still adds.
+        cases = (
+            ("function", "def AddField(**kwargs):\n    return None\n", [["note"]]),
+            ("assignment", "AddField = None\n", [["note"]]),
+            ("alias", "AddField = migrations.AddField\n", []),
+        )
+        for label, helper, missing in cases:
+            with self.subTest(label=label):
+                report = self._drift_with_helper(
+                    helper, "from helpers.ops import AddField", "AddField"
+                )
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
+    def test_first_binding_makes_an_absolute_import_ambiguous(self) -> None:
+        # The nearer file defines a structural AddField. The other only
+        # defines a function of that name. Both bind it, so neither replay
+        # is safe. Counting only the class replayed the field.
+        nearer = self.root / "blog" / "helpers" / "ops.py"
+        nearer.parent.mkdir(parents=True)
+        (nearer.parent / "__init__.py").touch()
+        nearer.write_text(
+            HEADER + "class AddField(migrations.AddField):\n    pass\n",
+            encoding="utf-8",
+        )
+        report = self._drift_with_helper(
+            "def AddField(**kwargs):\n    return None\n",
+            "from helpers.ops import AddField",
+            "AddField",
+        )
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_operations_in_a_constant_false_branch_are_not_replayed(self) -> None:
+        # ``if False`` does not run. Replaying the list inside it applies Op
+        # and hides a missing field. The executed branch still replays, and a
+        # condition that is not a constant is not known-dead, so that list
+        # keeps the bindings the module did make.
+        helper = "class Op(migrations.AddField):\n    pass\n"
+        call = '            Op(model_name="post", name="note", field=None),\n'
+        dead = (
+            "if True:\n"
+            "    from helpers.ops import Op\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    operations = []\n"
+            "    if False:\n"
+            "        operations = [\n"
+            f"{call}"
+            "        ]\n"
+        )
+        executed = (
+            "if True:\n"
+            "    from helpers.ops import Op\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    if False:\n"
+            "        operations = []\n"
+            "    else:\n"
+            "        operations = [\n"
+            f"{call}"
+            "        ]\n"
+        )
+        unmodeled = (
+            "if True:\n"
+            "    from helpers.ops import Op\n\n\n"
+            "CONDITION = True\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    if CONDITION:\n"
+            "        operations = [\n"
+            f"{call}"
+            "        ]\n"
+        )
+        cases = (
+            ("dead", dead, [["note"]]),
+            ("executed", executed, []),
+            ("unmodeled", unmodeled, []),
+        )
+        for label, body, missing in cases:
+            with self.subTest(label=label):
+                path = self.root / "helpers" / "ops.py"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (path.parent / "__init__.py").touch()
+                path.write_text(HEADER + helper, encoding="utf-8")
+                self._write(
+                    "0001_initial.py",
+                    '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+                )
+                (self.migrations / "0002_note.py").write_text(HEADER + body, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
+    def test_circular_reexport_uses_the_binding_already_defined(self) -> None:
+        # a defines Op, then re-exports it through b, while b imports Op
+        # from a. Python binds b to the class a has already executed. A
+        # cycle with nothing bound yet still resolves to no operation.
+        defined = (
+            "class Op(migrations.AddField):\n"
+            "    pass\n"
+            "from .b import Op\n"
+        )
+        cases = (
+            ("defined", defined, []),
+            ("not-yet-defined", "from .b import Op\n", [["note"]]),
+        )
+        for label, source, missing in cases:
+            with self.subTest(label=label):
+                helpers = self.root / "helpers"
+                helpers.mkdir(exist_ok=True)
+                (helpers / "__init__.py").touch()
+                (helpers / "a.py").write_text(HEADER + source, encoding="utf-8")
+                (helpers / "b.py").write_text(HEADER + "from .a import Op\n", encoding="utf-8")
+                report = self._drift_with_helper(None, "from helpers.a import Op", "Op")
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(
             "0001_initial.py",
@@ -957,6 +1104,53 @@ class ReplayTest(unittest.TestCase):
         )
         state, _ = replay_app(self.migrations)
         self.assertEqual(state, {"entry": {"action"}})
+
+    def test_named_state_list_keeps_the_bindings_it_was_built_with(self) -> None:
+        # STATE is built while Op subclasses AddField. The Migration class
+        # then defines a no-op Op and passes STATE through
+        # SeparateDatabaseAndState. The instance already constructed is the
+        # structural one. An inline list is built in the class, so the no-op
+        # is what that call runs.
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        module_op = "class Op(migrations.AddField):\n    pass\n\n\n"
+        shadow = (
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    class Op(migrations.AddField):\n"
+            "        def state_forwards(self, app_label, state):\n"
+            "            pass\n"
+        )
+        named = (
+            module_op
+            + "STATE = [\n"
+            + '    Op(model_name="post", name="note", field=None),\n'
+            + "]\n\n\n"
+            + shadow
+            + "    operations = [\n"
+            + "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
+            + "    ]\n"
+        )
+        inline = (
+            module_op
+            + shadow
+            + "    operations = [\n"
+            + "        migrations.SeparateDatabaseAndState(\n"
+            + "            state_operations=[\n"
+            + '                Op(model_name="post", name="note", field=None),\n'
+            + "            ],\n"
+            + "        ),\n"
+            + "    ]\n"
+        )
+        cases = (("named", named, []), ("inline", inline, [["note"]]))
+        for label, source, missing in cases:
+            with self.subTest(label=label):
+                (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
 
     def test_delete_model_drops_it(self) -> None:
         self._write(

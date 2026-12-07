@@ -96,7 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not drop an instance already constructed. An imported base is not treated
   as structural from its name alone, and one helper file reached through two
   paths counts once. A ``state_forwards`` or ``__init__`` written in a
-  class-body branch counts only when that branch runs. (#491).
+  class-body branch counts only when that branch runs. A helper that first
+  binds a Django operation name to a function or other non-operation is not
+  replayed as that operation, an ``operations`` list under ``if False`` is
+  skipped, a circular re-export keeps the operation already defined, and a
+  named list passed to ``SeparateDatabaseAndState`` keeps the bindings it
+  was built with. (#491).
 
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
