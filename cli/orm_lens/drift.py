@@ -202,6 +202,21 @@ def _django_migration_module(module: str) -> bool:
     return module == "django.db.migrations" or module.startswith("django.db.migrations.")
 
 
+def _bound_django_migrations(ops: _OpMap, name: str) -> bool:
+    """Whether ``name`` currently refers to the ``django.db.migrations`` module.
+
+    ``from django.db import migrations`` and
+    ``import django.db.migrations as migrations`` both do. Another module
+    imported under the same spelling does not.
+    """
+    binding = ops.get(name)
+    if not isinstance(binding, _Imported) or binding.module.startswith("."):
+        return False
+    if binding.name is None:
+        return binding.module == "django.db.migrations"
+    return _join_module(binding.module, binding.name) == "django.db.migrations"
+
+
 def _class_operation(node: ast.ClassDef, ops: _OpMap) -> _OpBinding:
     """The operation ``node`` subclasses, using the bindings already in force.
 
@@ -227,17 +242,21 @@ def _class_operation(node: ast.ClassDef, ops: _OpMap) -> _OpBinding:
         and isinstance(base.value, ast.Name)
         and base.value.id == "migrations"
         and base.attr in _STRUCTURAL_OPS
+        and _bound_django_migrations(ops, base.value.id)
     ):
         return base.attr
     return None
 
 
-def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> str | None:
+def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> _OpBinding:
     """``AddField = migrations.AddField`` as that operation, else None.
 
     A plain assignment of one or more names to Django's operation, or to a
-    name already bound to it, keeps replaying. A function and every other
-    assignment are not that alias.
+    name already bound to it, keeps replaying. ``migrations`` counts only
+    when that name is bound to ``django.db.migrations``. An assignment from
+    an import keeps that import, so ``AddField = DjangoAddField`` still
+    resolves, and a target that is not structural stays excluded. A function
+    and every other assignment are not that alias.
     """
     if isinstance(node, ast.Assign):
         targets: list[ast.expr] = list(node.targets)
@@ -254,11 +273,17 @@ def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> str | None:
         and isinstance(value.value, ast.Name)
         and value.value.id == "migrations"
         and value.attr in _STRUCTURAL_OPS
+        and _bound_django_migrations(ops, value.value.id)
     ):
         return value.attr
     if isinstance(value, ast.Name):
         bound = ops.get(value.id)
         if isinstance(bound, str) and bound in _STRUCTURAL_OPS:
+            return bound
+        # ``AddField = DjangoAddField`` after importing Django's operation
+        # under the other name. A nonstructural import stays an import and
+        # resolves to nothing later.
+        if isinstance(bound, _Imported):
             return bound
     return None
 
@@ -270,7 +295,8 @@ def _bind_statement(node: ast.stmt, ops: _OpMap, imports: _ImportMap) -> None:
     assignment does too, the first time included, and stays in ``ops`` as
     not structural so another module cannot supply the name and a structural
     spelling is not replayed in its place. A plain assignment of Django's
-    own operation (``AddField = migrations.AddField``) keeps that operation.
+    own operation (``AddField = migrations.AddField``), or of an imported
+    operation, keeps that operation.
     An import becomes the binding: Django's operation and a project class
     are resolved later, and a name that is not structural is not put back.
     """
@@ -658,14 +684,19 @@ class _HelperModules:
         """
         resolved = from_file.resolve()
         key = (module, name, resolved.parent)
-        if key in self._found:
-            return self._found[key]
         if key in self._resolving:
             return (None, True)
+        # A hit while some module is still initializing may be the other
+        # side of that import. The binding seen mid-import and the export
+        # the module has once it finishes must not share an entry, or
+        # whichever was read first is reused for the other.
+        if key in self._found and not self._initializing:
+            return self._found[key]
         self._resolving.add(key)
         try:
             matches: list[str | None] = []
             seen: set[Path] = set()
+            partial = False
             for candidate in _module_files(module, str(resolved), self.root):
                 ops = self._module_ops(candidate)
                 if ops is None or name not in ops:
@@ -678,7 +709,9 @@ class _HelperModules:
                 if real in self._initializing and isinstance(value, _Imported):
                     # The import that re-exports ``name`` has not finished.
                     # Python sees whatever this module already bound. A name
-                    # nothing has bound yet stays unresolved.
+                    # nothing has bound yet stays unresolved. This answer is
+                    # not the export the module has after that import.
+                    partial = True
                     established = _established_binding(self._trees.get(real), name)
                     if established is _UNBOUND:
                         matches.append(None)
@@ -689,7 +722,8 @@ class _HelperModules:
             # defines the name; several stay unresolved, since a nearer file
             # is not the one Python loads from the import root.
             found = (matches[0], True) if len(matches) == 1 else (None, bool(matches))
-            self._found[key] = found
+            if not partial:
+                self._found[key] = found
             return found
         finally:
             self._resolving.discard(key)
@@ -845,15 +879,27 @@ def _body_lists(
     return lists
 
 
-def _module_level_lists(tree: ast.AST) -> dict[str, _ListBinding]:
-    """Module-scope ``NAME = [...]`` bindings, by name.
+def _shadowed_operation_stmts(body: list[ast.stmt]) -> set[int]:
+    """``operations`` assignments replaced by a later one that does run.
 
-    Hand-written migrations sometimes hoist a shared operations list into a
-    constant and pass it as ``state_operations=NAME``. Those are statically
-    determinable, so resolve them instead of dropping the wrapper contents.
+    Python keeps the last assignment on the path that runs. Only statements
+    ``_executed_statements`` yields are known to run, so a later assignment
+    under a non-constant condition does not retire the earlier list. An
+    assignment under ``if False`` is not in that list.
     """
-    module = tree if isinstance(tree, ast.Module) else None
-    return _body_lists(getattr(tree, "body", []), tree=module)
+    bound = [stmt for stmt in _executed_statements(body) if _statement_binds(stmt, "operations")]
+    return {id(stmt) for stmt in bound[:-1]}
+
+
+def _shadowed_operations(tree: ast.AST) -> set[int]:
+    """Assignments hidden by a later executed ``operations`` in the same body."""
+    if not isinstance(tree, ast.Module):
+        return set()
+    shadowed = _shadowed_operation_stmts(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            shadowed.update(_shadowed_operation_stmts(node.body))
+    return shadowed
 
 
 _STATE_OPERATIONS_POSITION = {"SeparateDatabaseAndState": 1, "RunSQL": 2}
@@ -927,14 +973,22 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
     Each call is paired with the operation and import bindings in force when
     its list was built. A name rebound after that assignment still refers to
     the instance already stored; a name rebound before it is what the call
-    runs. A named list passed into a wrapper carries the bindings from where
-    that list was written; a list written inline keeps this assignment's.
-    An assignment in a constant-false branch is skipped. Helper modules keep
-    their final bindings separately.
+    runs. A named list passed into a wrapper is the list visible where it is
+    read: module names as of the class statement, or as of the assignment
+    itself when ``operations`` is set at module scope. A later assignment of
+    that name is a different object.
+
+    A body that assigns ``operations`` more than once on the path that runs
+    keeps the last of those assignments. An assignment in a constant-false
+    branch is skipped. Helper modules keep their final bindings separately.
     """
     out: list[tuple[ast.Call, _OpMap, _ImportMap]] = []
-    module_constants = _module_level_lists(tree)
+    module = tree if isinstance(tree, ast.Module) else None
+    body = getattr(tree, "body", [])
+    shadowed = _shadowed_operations(tree)
     for node in ast.walk(tree):
+        if id(node) in shadowed:
+            continue
         if isinstance(node, ast.Assign):
             assigned = node.targets
         elif isinstance(node, ast.AnnAssign):
@@ -951,11 +1005,14 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
         # shadow (and extend) the module-level ones for this assignment. Only
         # the ones made before it: a name bound again below is a different
         # object by then, and the wrapper keeps the one it was given.
-        constants = module_constants
-        module = tree if isinstance(tree, ast.Module) else None
+        # Module names are those in force at this read, not the last
+        # assignment in the file. Inside a class, that moment is the class
+        # statement; at module scope it is this assignment.
+        constants = _body_lists(body, before=node, tree=module)
         for cls in ast.walk(tree):
             if isinstance(cls, ast.ClassDef) and any(stmt is node for stmt in cls.body):
-                constants = _body_lists(cls.body, before=node, base=module_constants, tree=module)
+                outer = _body_lists(body, before=cls, tree=module)
+                constants = _body_lists(cls.body, before=node, base=outer, tree=module)
                 break
         if module is not None:
             found = _bindings_before(module, node)
