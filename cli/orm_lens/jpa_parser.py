@@ -359,13 +359,23 @@ def _unquote(name: str) -> str:
     return name
 
 
+def _split_default(args: str) -> tuple[str, str]:
+    """``args`` as its flags and the ``DEFAULT ...`` that ends it, kept verbatim
+    (a default literal may hold any text, ``UNIQUE`` included)."""
+    if args.startswith("DEFAULT "):
+        return "", args
+    at = args.find(" DEFAULT ")
+    return (args, "") if at < 0 else (args[:at], args[at + 1:])
+
+
 def _add_word(row: ParsedField, word: str) -> None:
     """Add ``UNIQUE`` to a row's ``args``, after ``NOT NULL`` and before the rest."""
-    if word in row.args.split():
+    flags, default = _split_default(row.args)
+    words = flags.split()
+    if word in words:
         return
-    words = row.args.split(" ") if row.args else []
-    at = 2 if row.args.startswith("NOT NULL") else 0
-    row.args = " ".join([*words[:at], word, *words[at:]])
+    at = 2 if flags.startswith("NOT NULL") else 0
+    row.args = " ".join([*words[:at], word, *words[at:], *([default] if default else [])])
 
 
 class _Source:
@@ -1064,8 +1074,11 @@ def _drop_key_unique(model: ParsedModel) -> None:
     A column of a composite key keeps the ``UNIQUE`` it was given, which the
     key alone does not make."""
     keys = [f for f in model.fields if f.primary_key]
-    if len(keys) == 1 and "UNIQUE" in keys[0].args.split():
-        keys[0].args = " ".join(w for w in keys[0].args.split(" ") if w and w != "UNIQUE")
+    if len(keys) == 1:
+        flags, default = _split_default(keys[0].args)
+        if "UNIQUE" in flags.split():
+            words = [w for w in flags.split() if w != "UNIQUE"]
+            keys[0].args = " ".join([*words, *([default] if default else [])])
 
 
 def _class_access(cls: _Class, default: str) -> str:

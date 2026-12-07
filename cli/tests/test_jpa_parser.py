@@ -1428,6 +1428,30 @@ public class Item {
     assert _row(models["Solo"], "id")[1:] == ("NOT NULL", False, True)
 
 
+def test_unique_flag_leaves_a_default_literal_alone(tmp_path: Path) -> None:
+    # A default literal can hold the word UNIQUE: only the flags before
+    # ``DEFAULT`` are read and changed, the literal is kept verbatim.
+    imports = "import jakarta.persistence.*;\nimport org.hibernate.annotations.ColumnDefault;\n"
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Solo.java": _java("com.shop", """@Entity
+public class Solo {
+    @Id @Column(unique = true) @ColumnDefault("' UNIQUE  x'") private String id;
+}
+""", imports),
+        SRC + "Tag.java": _java("com.shop", """@Entity
+@Table(uniqueConstraints = @UniqueConstraint(columnNames = "code"))
+public class Tag {
+    @Id private Long id;
+    @ColumnDefault("'a UNIQUE b'") private String code;
+}
+""", imports),
+    })
+    models = _models(tmp_path)
+    assert _row(models["Solo"], "id")[1] == "NOT NULL DEFAULT ' UNIQUE  x'"
+    assert _row(models["Tag"], "code")[1] == "UNIQUE DEFAULT 'a UNIQUE b'"
+
+
 def test_joined_key_mapped_read_only_keeps_its_unique_constraint(tmp_path: Path) -> None:
     _write(tmp_path, {
         "pom.xml": HIBERNATE_POM,
