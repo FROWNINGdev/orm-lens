@@ -166,49 +166,160 @@ def _overrides_operation_state(node: ast.ClassDef) -> bool:
     return False
 
 
-def _local_structural_ops(tree: ast.Module) -> dict[str, str | None]:
-    """Recognize simple local subclasses of structural migration operations.
+@dataclass(frozen=True)
+class _Imported:
+    """A name bound by an import, not yet resolved to an operation.
+
+    ``name`` is ``None`` when the binding is a module (``import helpers.ops``
+    or ``import helpers.ops as ops``) rather than a class.
+    """
+
+    module: str
+    name: str | None
+
+
+_OpBinding = str | None | _Imported
+_OpMap = dict[str, _OpBinding]
+_ImportMap = dict[str, tuple[str, str | None]]
+
+
+def _django_migration_module(module: str) -> bool:
+    """True for ``django.db.migrations`` and the modules under it."""
+    return module == "django.db.migrations" or module.startswith("django.db.migrations.")
+
+
+def _class_operation(node: ast.ClassDef, ops: _OpMap) -> _OpBinding:
+    """The operation ``node`` subclasses, using the bindings already in force.
+
+    A base that this module bound — including an import — is that binding.
+    Only a name nothing here bound may be Django's operation of the same
+    spelling. An imported ``AddField`` stays an import until it is resolved,
+    so a no-op class of that name is not replayed on the spelling alone.
+    """
+    if not (
+        len(node.bases) == 1
+        and not node.decorator_list
+        and not node.keywords
+        and not _overrides_operation_state(node)
+    ):
+        return None
+    base = node.bases[0]
+    if isinstance(base, ast.Name):
+        if base.id in ops:
+            return ops[base.id]
+        return base.id if base.id in _STRUCTURAL_OPS else None
+    if (
+        isinstance(base, ast.Attribute)
+        and isinstance(base.value, ast.Name)
+        and base.value.id == "migrations"
+        and base.attr in _STRUCTURAL_OPS
+    ):
+        return base.attr
+    return None
+
+
+def _bind_statement(node: ast.stmt, ops: _OpMap, imports: _ImportMap) -> None:
+    """Record what one executed statement does to ``ops`` and ``imports``.
+
+    A class replaces any earlier binding of its name. A function or
+    assignment does too, and stays in ``ops`` as not structural so another
+    module cannot supply the name. An import becomes the binding: Django's
+    operation and a project class are resolved later, and a name that is
+    not structural is not put back.
+    """
+    if isinstance(node, ast.ClassDef):
+        imports.pop(node.name, None)
+        ops[node.name] = _class_operation(node, ops)
+        return
+    for name in _rebound_names(node):
+        imports.pop(name, None)
+        if name in ops:
+            ops[name] = None
+    if isinstance(node, ast.ImportFrom):
+        module = "." * node.level + (node.module or "")
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local = alias.asname or alias.name
+            ops[local] = _Imported(module, alias.name)
+            imports[local] = (module, alias.name)
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.asname:
+                ops[alias.asname] = _Imported(alias.name, None)
+                imports[alias.asname] = (alias.name, None)
+            else:
+                head = alias.name.split(".")[0]
+                ops[head] = _Imported(head, None)
+                imports[head] = (head, None)
+
+
+def _body_contains(body: list[ast.stmt], stop: ast.stmt) -> bool:
+    """Whether ``stop`` is a statement in ``body`` or nested in a class or ``if``."""
+    for node in body:
+        if node is stop:
+            return True
+        nested: list[ast.stmt] = []
+        if isinstance(node, ast.ClassDef):
+            nested = node.body
+        elif isinstance(node, ast.If):
+            nested = [*node.body, *node.orelse]
+        if nested and _body_contains(nested, stop):
+            return True
+    return False
+
+
+def _bindings_in(body: list[ast.stmt], stop: ast.stmt | None, ops: _OpMap, imports: _ImportMap) -> bool:
+    """Walk ``body`` until ``stop``, updating the maps. True when ``stop`` was reached.
+
+    ``stop`` inside a class is resolved against the bindings in force when
+    that class body runs: the module so far, then the class body up to the
+    statement. The class's own name is not bound yet. ``stop is None`` reads
+    the whole body and does not enter classes.
+    """
+    for node in _executed_statements(body):
+        if stop is not None and node is stop:
+            return True
+        if stop is not None and isinstance(node, ast.ClassDef) and _body_contains(node.body, stop):
+            nested_ops, nested_imports = dict(ops), dict(imports)
+            if _bindings_in(node.body, stop, nested_ops, nested_imports):
+                ops.clear()
+                ops.update(nested_ops)
+                imports.clear()
+                imports.update(nested_imports)
+                return True
+        _bind_statement(node, ops, imports)
+    return False
+
+
+def _local_structural_ops(tree: ast.Module) -> _OpMap:
+    """Final bindings of a helper module: what an import of it receives.
 
     Read in source order, and only through blocks that run at import. A later
     function or assignment replaces the class, so the name is no longer
-    structural: ``class Op(AddField)`` followed by ``def Op(...)`` calls the
-    function. A later import replaces it too and is dropped here, so the call
-    resolves through that import, which is what Python runs.
+    structural: ``class Op(AddField)`` followed by ``def Op(...)`` exports the
+    function. A later import replaces it with that import. Django's own
+    operation resolves directly; a project import is resolved by the lookup,
+    and a replacement that is not structural stays excluded.
     """
-    resolved: dict[str, str | None] = {}
-    for node in _executed_statements(tree.body):
-        if isinstance(node, ast.ClassDef):
-            operation = None
-            if (
-                len(node.bases) == 1
-                and not node.decorator_list
-                and not node.keywords
-                and not _overrides_operation_state(node)
-            ):
-                base = node.bases[0]
-                if isinstance(base, ast.Name):
-                    operation = resolved.get(
-                        base.id, base.id if base.id in _STRUCTURAL_OPS else None
-                    )
-                elif (
-                    isinstance(base, ast.Attribute)
-                    and isinstance(base.value, ast.Name)
-                    and base.value.id == "migrations"
-                    and base.attr in _STRUCTURAL_OPS
-                ):
-                    operation = base.attr
-            resolved[node.name] = operation
-            continue
-        # A def or assignment still binds the name, just not to the class.
-        # Keeping the entry stops a later candidate module from supplying it.
-        for name in _rebound_names(node):
-            if name in resolved:
-                resolved[name] = None
-        # An import replaces the class. Drop it so the call resolves
-        # through the import instead of this earlier class.
-        for name in _imported_names(node):
-            resolved.pop(name, None)
-    return resolved
+    ops: _OpMap = {}
+    _bindings_in(tree.body, None, ops, {})
+    return ops
+
+
+def _bindings_before(tree: ast.Module, stop: ast.stmt) -> tuple[_OpMap, _ImportMap]:
+    """Bindings in force just before ``stop`` runs.
+
+    A migration builds ``operations`` where it is written. A function placed
+    below that list rebinds the name too late to change the instance the list
+    already holds; one placed above it is what the call runs. When ``stop``
+    sits in a block this walk does not execute, the maps are the module's
+    final bindings.
+    """
+    ops: _OpMap = {}
+    imports: _ImportMap = {}
+    _bindings_in(tree.body, stop, ops, imports)
+    return ops, imports
 
 
 def _rebound_names(node: ast.stmt) -> list[str]:
@@ -241,15 +352,6 @@ def _rebound_names(node: ast.stmt) -> list[str]:
     return names
 
 
-def _imported_names(node: ast.stmt) -> list[str]:
-    """Names an ``import`` or ``from ... import`` binds."""
-    if isinstance(node, ast.ImportFrom):
-        return [alias.asname or alias.name for alias in node.names if alias.name != "*"]
-    if isinstance(node, ast.Import):
-        return [alias.asname or alias.name.split(".")[0] for alias in node.names]
-    return []
-
-
 def _constant_truth(node: ast.expr) -> bool | None:
     """The bool a constant condition folds to, ``not`` of one included."""
     if isinstance(node, ast.Constant):
@@ -279,39 +381,6 @@ def _executed_statements(body: list[ast.stmt]) -> list[ast.stmt]:
                 out.extend(_executed_statements(branch))
             continue
         out.append(node)
-    return out
-
-
-def _import_bindings(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
-    """Map each name a migration binds by import to ``(module, imported_name)``.
-
-    The same shape as ``_parse_imports`` in the parser:
-    ``from helpers.ops import AddFieldIfMissing as Add`` gives
-    ``Add -> ("helpers.ops", "AddFieldIfMissing")``, ``import helpers.ops as
-    ops`` gives ``ops -> ("helpers.ops", None)``, and a bare ``import
-    helpers.ops`` binds its head, ``helpers -> ("helpers", None)``. Only
-    statements that run at import count, ``if True`` included, and the latest
-    binding of a name wins, as it does when Python runs the module: a later
-    ``def``, ``class`` or assignment to an imported name drops it, since a
-    call through that name no longer reaches the imported class. A condition
-    that is not a constant is left unseen.
-    """
-    out: dict[str, tuple[str, str | None]] = {}
-    for node in _executed_statements(tree.body):
-        for name in _rebound_names(node):
-            out.pop(name, None)
-        if isinstance(node, ast.ImportFrom):
-            module = "." * node.level + (node.module or "")
-            for alias in node.names:
-                if alias.name != "*":
-                    out[alias.asname or alias.name] = (module, alias.name)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    out[alias.asname] = (alias.name, None)
-                else:
-                    head = alias.name.split(".")[0]
-                    out[head] = (head, None)
     return out
 
 
@@ -363,12 +432,15 @@ class _HelperModules:
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
-        self._ops: dict[Path, dict[str, str | None] | None] = {}
+        self._ops: dict[Path, _OpMap | None] = {}
         # ``(operation, bound)``. ``bound`` is true when one or more project
         # modules bind the name, including a class that is not structural.
         self._found: dict[tuple[str, str, Path], tuple[str | None, bool]] = {}
+        # Lookups currently being resolved. A re-export cycle returns unbound
+        # rather than recursing, and is not cached over the outer result.
+        self._resolving: set[tuple[str, str, Path]] = set()
 
-    def _module_ops(self, path: Path) -> dict[str, str | None] | None:
+    def _module_ops(self, path: Path) -> _OpMap | None:
         if path in self._ops:
             return self._ops[path]
         if not path.is_file():
@@ -419,23 +491,58 @@ class _HelperModules:
         An absolute import is tried from every directory between the file
         and the root. When more than one of those binds ``name``, the
         operation stays unresolved. The nearer file is not the one Python
-        loads when the import root is further out.
+        loads when the import root is further out. Two paths that resolve
+        to the same file count once, so a helper package linked into the
+        app is not ambiguous; two different files still are.
         """
         resolved = from_file.resolve()
         key = (module, name, resolved.parent)
-        found = self._found.get(key)
-        if found is None:
+        if key in self._found:
+            return self._found[key]
+        if key in self._resolving:
+            return (None, True)
+        self._resolving.add(key)
+        try:
             matches: list[str | None] = []
+            seen: set[Path] = set()
             for candidate in _module_files(module, str(resolved), self.root):
                 ops = self._module_ops(candidate)
-                if ops is not None and name in ops:
-                    matches.append(ops[name])
+                if ops is None or name not in ops:
+                    continue
+                real = candidate.resolve()
+                if real in seen:
+                    continue
+                seen.add(real)
+                matches.append(self._stored_operation(ops[name], real))
             # One binding is that module's operation. None means nothing
             # defines the name; several stay unresolved, since a nearer file
             # is not the one Python loads from the import root.
             found = (matches[0], True) if len(matches) == 1 else (None, bool(matches))
             self._found[key] = found
-        return found
+            return found
+        finally:
+            self._resolving.discard(key)
+
+    def _stored_operation(self, value: _OpBinding, from_file: Path) -> str | None:
+        """Resolve one helper binding to a structural operation, or ``None``."""
+        if isinstance(value, _Imported):
+            return self._resolve_imported(value, from_file)
+        return value
+
+    def _resolve_imported(self, binding: _Imported, from_file: Path) -> str | None:
+        """The operation an import binds. No fallback to the imported spelling.
+
+        Django's own structural operations resolve directly. A project module
+        goes through :meth:`operation`, with the same root limit and the same
+        cycle cut. A missing module, an ambiguous one, or a class that is not
+        structural stays unresolved: an imported base named ``AddField`` is
+        not replayed just because of the name.
+        """
+        if binding.name is None:
+            return None
+        if _django_migration_module(binding.module):
+            return binding.name if binding.name in _STRUCTURAL_OPS else None
+        return self.operation(binding.module, binding.name, from_file)
 
 
 def _arg_node(call: ast.Call, op: str | None, name: str) -> ast.expr | None:
@@ -603,9 +710,15 @@ def _state_operations(
     return out
 
 
-def _operations(tree: ast.AST) -> list[ast.Call]:
-    """Every call inside a ``Migration.operations = [...]`` list."""
-    out: list[ast.Call] = []
+def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
+    """Calls inside ``Migration.operations`` lists, with the bindings of each list.
+
+    Each call is paired with the operation and import bindings in force when
+    its list was built. A name rebound after that assignment still refers to
+    the instance already stored; a name rebound before it is what the call
+    runs. Helper modules keep their final bindings separately.
+    """
+    out: list[tuple[ast.Call, _OpMap, _ImportMap]] = []
     module_constants = _module_level_lists(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -629,8 +742,43 @@ def _operations(tree: ast.AST) -> list[ast.Call]:
             if isinstance(cls, ast.ClassDef) and any(stmt is node for stmt in cls.body):
                 constants = _body_lists(cls.body, before=node, base=module_constants)
                 break
-        out.extend(_state_operations(node.value.elts, constants))
+        if isinstance(tree, ast.Module):
+            ops, imports = _bindings_before(tree, node)
+        else:
+            ops, imports = {}, {}
+        for call in _state_operations(node.value.elts, constants):
+            out.append((call, ops, imports))
     return out
+
+
+def _call_operation(
+    call: ast.Call,
+    ops: _OpMap,
+    imports: _ImportMap,
+    helpers: _HelperModules,
+    path: Path,
+) -> str | None:
+    """The structural operation ``call`` runs, or ``None`` when it does not.
+
+    A local class uses the binding it had when the list was built. A class
+    whose base is an import resolves that import, with no fallback to the
+    base's spelling. A call of an imported name goes through the import, and
+    a structural name that no project module binds is still Django's own.
+    """
+    op = _op_name(call)
+    func = call.func
+    if isinstance(func, ast.Name) and func.id in ops:
+        binding = ops[func.id]
+        if isinstance(binding, _Imported):
+            # The class copied an imported base. The name itself is not imported.
+            if func.id not in imports:
+                return helpers._resolve_imported(binding, path)
+        else:
+            return binding
+    target = _imported_class(func, imports)
+    if target is not None and (op not in _STRUCTURAL_OPS or helpers.binds(*target, path)):
+        return helpers.operation(*target, path)
+    return op
 
 
 def _apply(state: dict[str, set[str]], op: str, call: ast.Call) -> None:
@@ -713,26 +861,15 @@ def replay_app(
         app_label=app_label if app_label is not None else migrations_dir.parent.name,
         infer_label=infer_label,
     ):
-        local_ops = _local_structural_ops(tree)
-        imports: dict[str, tuple[str, str | None]] | None = None
-        for call in _operations(tree):
-            op = _op_name(call)
-            if isinstance(call.func, ast.Name) and call.func.id in local_ops:
-                op = local_ops[call.func.id]
-            else:
-                # Not a class defined here: it may be a subclass imported
-                # from a helper (#463). Resolve that before trusting the
-                # name. A helper can export a subclass literally named
-                # AddField that overrides state_forwards, which Django's
-                # AddField does not. A structural name that no project
-                # module binds is still Django's own operation.
-                if imports is None:
-                    imports = _import_bindings(tree)
-                target = _imported_class(call.func, imports)
-                if target is not None and (
-                    op not in _STRUCTURAL_OPS or helpers.binds(*target, path)
-                ):
-                    op = helpers.operation(*target, path)
+        for call, ops, imports in _operations(tree):
+            # Not a class defined here: it may be a subclass imported
+            # from a helper (#463). Resolve that before trusting the
+            # name. A helper can export a subclass literally named
+            # AddField that overrides state_forwards, which Django's
+            # AddField does not. A structural name that no project
+            # module binds is still Django's own operation. The bindings
+            # are the ones in force when this list was built.
+            op = _call_operation(call, ops, imports, helpers, path)
             if op in _STRUCTURAL_OPS:
                 _apply(state, op, call)
     return state, replayed

@@ -37,6 +37,19 @@ from tests.test_nested_abstract_bases import write_project
 HEADER = "from django.db import migrations, models\n\n\n"
 
 
+def _symlinks_supported() -> bool:
+    """Whether this process can create a directory symlink."""
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target"
+            target.mkdir()
+            (root / "link").symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
 def _migration(body: str, deps: str = "[]") -> str:
     return (
         f"{HEADER}class Migration(migrations.Migration):\n"
@@ -515,6 +528,128 @@ class ReplayTest(unittest.TestCase):
         )
         self.assertEqual(report.migrations_replayed, 2)
         self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_helper_rebind_to_an_imported_operation_is_resolved(self) -> None:
+        # ``class Op`` then ``from ... import AddField as Op`` exports the
+        # import. Dropping that import leaves the migration's ``Op(...)``
+        # unresolved, so ``note`` is reported missing.
+        cases = (
+            (
+                "django",
+                "class Op(migrations.AddField):\n"
+                "    pass\n"
+                "from django.db.migrations import AddField as Op\n",
+                None,
+            ),
+            (
+                "project",
+                "class Op(migrations.AddField):\n"
+                "    def state_forwards(self, app_label, state):\n"
+                "        pass\n"
+                "from helpers.real import Op\n",
+                "class Op(migrations.AddField):\n    pass\n",
+            ),
+        )
+        for label, helper, real in cases:
+            with self.subTest(label=label):
+                if real is not None:
+                    target = self.root / "helpers" / "real.py"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    (target.parent / "__init__.py").touch()
+                    target.write_text(HEADER + real, encoding="utf-8")
+                report = self._drift_with_helper(helper, "from helpers.ops import Op", "Op")
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual(report.drifted, [])
+
+    def test_rebind_after_operations_keeps_the_constructed_call(self) -> None:
+        # The operations list already holds the class instance. A function
+        # of the same name below Migration must not drop it. A function
+        # written before the list is what the call runs, and that stays out.
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        late = (
+            HEADER
+            + "class Op(migrations.AddField):\n"
+            + "    pass\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    operations = [\n"
+            + '        Op(model_name="post", name="note", field=None),\n'
+            + "    ]\n\n\n"
+            + "def Op(**kwargs):\n"
+            + "    return None\n"
+        )
+        early = (
+            HEADER
+            + "class Op(migrations.AddField):\n"
+            + "    pass\n\n\n"
+            + "def Op(**kwargs):\n"
+            + "    return None\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    operations = [\n"
+            + '        Op(model_name="post", name="note", field=None),\n'
+            + "    ]\n"
+        )
+        cases = (("after", late, []), ("before", early, [["note"]]))
+        for label, source, missing in cases:
+            with self.subTest(label=label):
+                (self.migrations / "0002_note.py").write_text(source, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
+    def test_imported_noop_base_named_addfield_is_not_structural(self) -> None:
+        # The local ``AddField`` is replaced by an import whose
+        # ``state_forwards`` does nothing. ``class Op(AddField)`` must not
+        # become structural just because the base is spelled AddField.
+        # Django's own AddField, imported and subclassed, still adds the field.
+        real = self.root / "helpers" / "real.py"
+        real.parent.mkdir(parents=True, exist_ok=True)
+        (real.parent / "__init__.py").touch()
+        real.write_text(
+            HEADER
+            + "class AddField(migrations.AddField):\n"
+            + "    def state_forwards(self, app_label, state):\n"
+            + "        pass\n",
+            encoding="utf-8",
+        )
+        shadowed = (
+            "class AddField:\n"
+            "    pass\n"
+            "from helpers.real import AddField\n"
+            "class Op(AddField):\n"
+            "    pass\n"
+        )
+        django = (
+            "from django.db.migrations import AddField\n"
+            "class Op(AddField):\n"
+            "    pass\n"
+        )
+        cases = (("imported-noop", shadowed, [["note"]]), ("django", django, []))
+        for label, helper, missing in cases:
+            with self.subTest(label=label):
+                report = self._drift_with_helper(helper, "from helpers.ops import Op", "Op")
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
+    @unittest.skipIf(not _symlinks_supported(), "symlinks are not supported here")
+    def test_symlinked_helper_path_is_counted_once(self) -> None:
+        # ``blog/helpers`` is the project ``helpers`` package. An absolute
+        # import is tried from both directories and both are the same file.
+        # Counting it twice marked the operation ambiguous and dropped it.
+        helper_dir = self.root / "helpers"
+        helper_dir.mkdir()
+        (helper_dir / "__init__.py").touch()
+        (helper_dir / "ops.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        self._link(self.root / "blog" / "helpers", helper_dir)
+        report = self._drift_with_helper(
+            None, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+        )
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual(report.drifted, [])
 
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(

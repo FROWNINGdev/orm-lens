@@ -90,7 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports inside constant module-level blocks are collected, an imported
   `AddField` is resolved before the name shortcut, a later import replaces an
   earlier local class, and an absolute import with more than one defining
-  module stays unresolved. (#491).
+  module stays unresolved. A helper that rebinds a name with an import keeps
+  that import's operation. A migration call keeps the binding in force when
+  its operations list was built, so a later function of the same name does
+  not drop an instance already constructed. An imported base is not treated
+  as structural from its name alone, and one helper file reached through two
+  paths counts once. (#491).
 
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
