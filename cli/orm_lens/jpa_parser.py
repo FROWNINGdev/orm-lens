@@ -1055,6 +1055,8 @@ class _Rel:
     joins: list[_Ann] | None = None
     """``@AssociationOverride`` join columns, which win over the attribute's."""
     primary: bool = False
+    override: _Ann | None = None
+    """The ``@AssociationOverride`` that applies: its ``foreignKey`` goes with its join columns."""
 
 
 def _drop_key_unique(model: ParsedModel) -> None:
@@ -1089,12 +1091,15 @@ def _join_specs(attr: _Attr, f: _File, kind: str = "JoinColumn") -> list[_Ann]:
     return _repeated(attr.anns, kind)
 
 
-def _no_constraint(specs: list[_Ann], attr: _Attr, f: _File) -> bool:
+def _no_constraint(specs: list[_Ann], attr: _Attr, f: _File, override: _Ann | None = None) -> bool:
     """Whether the key is made without a constraint: ``@ForeignKey(NO_CONSTRAINT)``
+    (on the join columns, or the ``@AssociationOverride`` that gives them)
     or Hibernate's ``@NotFound``."""
     if attr.has("hibernate.NotFound"):
         return True
     holders = list(specs) + [a for a in attr.anns if a.kind in ("JoinColumns", "JoinTable", "CollectionTable")]
+    if override is not None:
+        holders.append(override)
     for a in holders:
         for fk in a.nested("foreignKey", "ForeignKey"):
             if _enum(fk.get("value")) == "NO_CONSTRAINT":
@@ -1515,9 +1520,10 @@ class _Builder:
         full = f"{path}{attr.name}"
         for kind in ("ManyToOne", "OneToOne", "OneToMany", "ManyToMany", "ElementCollection"):
             if attr.has(kind):
-                joins = associations[full].nested("joinColumns", "JoinColumn") if full in associations else []
+                override = associations.get(full)
+                joins = override.nested("joinColumns", "JoinColumn") if override is not None else []
                 primary = embedded_id or attr.has("Id")
-                self.relations.append(_Rel(t, e, attr, kind, force_null, joins or None, primary))
+                self.relations.append(_Rel(t, e, attr, kind, force_null, joins or None, primary, override))
                 return
         target = self.p.resolve(attr.owner, attr.type)
         embeddable = target is not None and target.ann("Embeddable") is not None
@@ -1761,7 +1767,7 @@ class _Builder:
         not_null = (explicit is False and not rel.force_null) or (
             attr.has("bv.NotNull") and not rel.force_null
         ) or primary
-        constrained = not _no_constraint(specs, attr, f)
+        constrained = not _no_constraint(specs, attr, f, rel.override)
         given = self.on_delete(attr.anns)
         policy = (given or "NO_ACTION") if constrained else None
         rows: list[ParsedField] = []
@@ -1834,7 +1840,7 @@ class _Builder:
             # The key is in the target's table.
             pairs = self.pairs(specs, attr.name, t, attr.owner)
             given = self.on_delete(attr.anns)
-            policy = (given or "NO_ACTION") if not _no_constraint(specs, attr, f) else None
+            policy = (given or "NO_ACTION") if not _no_constraint(specs, attr, f, rel.override) else None
             rows = []
             for logical, ref, spec in pairs:
                 physical = tt.naming.name(logical)
@@ -1904,7 +1910,7 @@ class _Builder:
             holders += spec.nested(key, "ForeignKey") if spec else []
             return any(_enum(fk.get("value")) == "NO_CONSTRAINT" for fk in holders)
 
-        owner_side = not unconstrained(key_specs, "foreignKey")
+        owner_side = not unconstrained(key_specs + ([rel.override] if rel.override else []), "foreignKey")
         # ``@NotFound`` concerns the target: the key to it has no constraint.
         target_side = not unconstrained(element_specs, "inverseForeignKey") and not attr.has("hibernate.NotFound")
         given = self.on_delete(attr.anns)

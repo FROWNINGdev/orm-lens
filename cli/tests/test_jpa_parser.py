@@ -1455,3 +1455,57 @@ public class Person extends Party {
     assert list(_fields(person)) == ["tenantId", "localId"]
     assert _row(person, "tenantId")[1:] == ("NOT NULL UNIQUE", False, True)
     assert _row(person, "localId")[1:] == ("NOT NULL", False, True)
+
+
+ASSIGNMENT = _java("com.shop", """@Embeddable
+public class Assignment {
+    private String note;
+
+    @ManyToOne
+    @JoinColumn(name = "role_id")
+    private Role role;
+}
+""")
+NO_CONSTRAINT = "foreignKey = @ForeignKey(ConstraintMode.NO_CONSTRAINT)"
+
+
+@pytest.mark.parametrize(
+    ("member", "model", "column"),
+    [
+        (f"""@Entity
+public class Member {{
+    @Id private Long id;
+
+    @Embedded
+    @AssociationOverride(name = "role", joinColumns = @JoinColumn(name = "member_role_id"), {NO_CONSTRAINT})
+    private Assignment assignment;
+}}
+""", "Member", "member_role_id"),
+        (f"""@Entity
+@AssociationOverride(name = "assignment.role", {NO_CONSTRAINT})
+public class Member {{
+    @Id private Long id;
+
+    @Embedded
+    private Assignment assignment;
+}}
+""", "Member", "role_id"),
+        (f"""@Entity
+public class Member {{
+    @Id private Long id;
+
+    @ElementCollection
+    @AssociationOverride(name = "value.role", joinColumns = @JoinColumn(name = "member_role_id"), {NO_CONSTRAINT})
+    private java.util.Map<String, Assignment> assignments;
+}}
+""", "Member_assignments", "member_role_id"),
+    ],
+)
+def test_association_override_without_a_constraint(tmp_path: Path, member: str, model: str, column: str) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", "@Entity\npublic class Role { @Id private Long id; }\n"),
+        SRC + "Assignment.java": ASSIGNMENT,
+        SRC + "Member.java": _java("com.shop", member),
+    })
+    assert _fk(_models(tmp_path)[model], column)[:3] == ("Role", "ForeignKey", None)
