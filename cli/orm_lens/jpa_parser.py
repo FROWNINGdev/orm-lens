@@ -2120,18 +2120,38 @@ def _xml_tag(block: str, tag: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _toml_uncomment(line: str) -> str:
+    """A TOML line without its comment: a ``#`` outside quotes to the end."""
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
 def _catalog(path: Path, root: Path) -> dict[str, list[str]]:
     """A Gradle version catalog: each accessor (``orm.core`` for the alias
     ``orm-core``, ``bundles.persistence``) and the coordinates it stands for."""
     text = _read(path) if path.is_file() and _inside(path, root) else None
     if not text:
         return {}
-    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    text = "\n".join(_toml_uncomment(line) for line in text.splitlines())
     # An array may run over several lines.
     text = re.sub(r"\[([^\[\]]*)\]", lambda m: "[" + " ".join(m.group(1).split()) + "]", text)
     section = ""
     versions: dict[str, str] = {}
-    libraries: dict[str, str] = {}
+    # alias -> (module, version, version.ref); the ``[versions]`` table may come later.
+    entries: dict[str, tuple[str, str, str]] = {}
     bundles: dict[str, list[str]] = {}
 
     def key(alias: str) -> str:
@@ -2153,17 +2173,20 @@ def _catalog(path: Path, root: Path) -> dict[str, list[str]]:
         elif section == "libraries":
             plain = re.match(r"[\"']([^\"']*)[\"']", value)
             if plain:
-                libraries[alias] = plain.group(1)
+                entries[alias] = (plain.group(1), "", "")
                 continue
             fields = dict(re.findall(r"([\w.]+)\s*=\s*[\"']([^\"']*)[\"']", value))
             module = fields.get("module") or (
                 f"{fields['group']}:{fields['name']}" if "group" in fields and "name" in fields else None
             )
             if module:
-                version = fields.get("version") or versions.get(key(fields.get("version.ref", "")), "")
-                libraries[alias] = f"{module}:{version}" if version else module
+                entries[alias] = (module, fields.get("version", ""), fields.get("version.ref", ""))
         elif section == "bundles":
             bundles[alias] = [key(x) for x in re.findall(r"[\"']([^\"']+)[\"']", value)]
+    libraries: dict[str, str] = {}
+    for alias, (module, version, ref) in entries.items():
+        version = version or (versions.get(key(ref), "") if ref else "")
+        libraries[alias] = f"{module}:{version}" if version else module
     out = {alias: [coordinates] for alias, coordinates in libraries.items()}
     for alias, members in bundles.items():
         out[f"bundles.{alias}"] = [libraries[x] for x in members if x in libraries]
@@ -2225,16 +2248,19 @@ def _module(here: Path, filenames: list[str], root: Path) -> _Module | None:
         for m in re.finditer(r"project\s*\(\s*(?:path\s*[:=]\s*)?[\"']:?([\w.:-]+)[\"']", clean)
     }
     # ``implementation(libs.orm.core)``: the coordinates the version catalog
-    # gives the aliases the script uses.
+    # gives the alias stand in its place, so the module is classified by
+    # them and not by how the alias is spelled. An alias the catalog does not
+    # have stays as written.
     catalog = _catalog(base / "gradle" / "libs.versions.toml", root)
     if catalog:
-        used = []
-        for m in re.finditer(r"\blibs\.((?:[A-Za-z]\w*)(?:\.[A-Za-z]\w*)*)", clean):
+        def coordinates(m: re.Match[str]) -> str:
             accessor = re.sub(r"\.(?:get|asProvider)$", "", m.group(1)).lower()
-            used.extend(catalog.get(accessor, []))
-        if used:
-            clean += "\n" + "\n".join(used)
-            text += "\n" + "\n".join(used)
+            found = catalog.get(accessor)
+            return m.group(0) if found is None else " ".join(found)
+
+        accessor_re = re.compile(r"\blibs\.((?:[A-Za-z]\w*)(?:\.[A-Za-z]\w*)*)")
+        clean = accessor_re.sub(coordinates, clean)
+        text = accessor_re.sub(coordinates, text)
     return _Module(
         here, text, here.name, None, set(), projects,
         bool(_JPA_MARKER_RE.search(clean)), bool(_SPRING_JPA_RE.search(clean)),

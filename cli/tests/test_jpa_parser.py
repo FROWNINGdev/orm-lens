@@ -9,7 +9,7 @@ import pytest
 
 from orm_lens.cli import main
 from orm_lens.er_formats import build_dbml
-from orm_lens.jpa_parser import has_jpa_project, scan_jpa_models, snake_case
+from orm_lens.jpa_parser import _catalog, has_jpa_project, scan_jpa_models, snake_case
 from orm_lens.models import ParsedModel
 from orm_lens.parser import scan_workspace
 
@@ -1185,6 +1185,8 @@ public class Member {
         ('[libraries]\njpa-api = "jakarta.persistence:jakarta.persistence-api:3.1.0"\n'
          '[bundles]\npersistence = ["jpa-api"]\n',
          "dependencies {\n    implementation(libs.bundles.persistence)\n}\n"),
+        ('[libraries] # persistence dependencies\norm-core = "org.hibernate.orm:hibernate-core:6.6.1.Final"\n',
+         "dependencies {\n    implementation(libs.orm.core)\n}\n"),
     ],
 )
 def test_gradle_version_catalog(tmp_path: Path, catalog: str, script: str) -> None:
@@ -1343,3 +1345,42 @@ public class Member {
     assert "member_role_id" in _fields(table)
     assert "role_id" not in _fields(table)
     assert _fk(table, "member_role_id")[:3] == ("Role", "ForeignKey", "NO_ACTION")
+
+
+def test_catalog_comments_keep_hashes_in_strings(tmp_path: Path) -> None:
+    path = tmp_path / "libs.versions.toml"
+    path.write_text(
+        '[versions] # pinned\nrc = "1.0#rc" # not "this"\n'
+        '[libraries] # persistence\nx = { module = "a:b", version.ref = "rc" } # the API\n'
+        '[bundles]\nall = [\n    "x", # first\n    "y",\n]\n',
+        encoding="utf-8",
+    )
+    catalog = _catalog(path, tmp_path)
+    assert catalog["x"] == ["a:b:1.0#rc"]
+    assert catalog["bundles.all"] == ["a:b:1.0#rc"]
+
+
+def test_catalog_versions_after_libraries(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "settings.gradle.kts": 'include(":app")\n',
+        "gradle/libs.versions.toml": (
+            '[libraries]\norm-core = { module = "org.hibernate.orm:hibernate-core", version.ref = "orm" }\n'
+            'starter-db = "org.springframework.boot:spring-boot-starter-data-jpa"\n'
+            '[versions]\norm = "7.0.0.Final"\n'
+        ),
+        "app/build.gradle.kts": "dependencies {\n    implementation(libs.starter.db)\n    implementation(libs.orm.core)\n}\n",
+        "app/src/main/java/com/shop/Place.java": _java(
+            "com.shop", "@Entity\npublic class Place {\n    @Id private Long id;\n    private String address1Line;\n}\n"
+        ),
+    })
+    assert "address1_line" in _fields(_models(tmp_path)["Place"])
+
+
+def test_catalog_aliases_count_by_what_they_resolve_to(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "settings.gradle.kts": 'include(":app")\n',
+        "gradle/libs.versions.toml": '[libraries]\nhibernate-core = "com.example:utilities:1.0"\n',
+        "app/build.gradle.kts": "dependencies {\n    implementation(libs.hibernate.core)\n}\n",
+        "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
+    })
+    assert not has_jpa_project(tmp_path)
