@@ -69,6 +69,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   many2many keys it finds, with their `constraint:` delete policy. Checked
   on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
   tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
+- **JPA entities (preview).** The same commands and MCP tools read the
+  `@Entity` classes of the Maven and Gradle modules that depend on JPA
+  (Hibernate, Spring Data JPA, EclipseLink): their tables with
+  `@MappedSuperclass` columns, `@Embedded` values, the three inheritance
+  strategies, join tables and `@ElementCollection` tables, and the keys of
+  `@ManyToOne`, `@OneToOne`, `@OneToMany` and `@ManyToMany` with their
+  `@OnDelete` policy (`cascade` is listed apart, as it isn't the
+  database's). Names follow Hibernate's default strategies or Spring
+  Boot's snake_case, and the strategy the configuration names. Checked
+  against the schemas of PetClinic, JHipster, eladmin, Keycloak,
+  ThingsBoard and Fineract: all 446 tables that have an entity, 4139 of
+  4197 columns and 384 of 579 foreign keys (the others are on columns the
+  entities map as plain ids). Kotlin entities are not read yet. See
+  [JPA entities](docs/rules/jpa.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

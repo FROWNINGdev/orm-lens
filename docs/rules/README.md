@@ -71,3 +71,4 @@ These run from the Python CLI, not the editor. Both exit non-zero on findings (s
 - **[TypeORM entities](typeorm.md)** (preview) — the same commands read `@Entity()` classes.
 - **[Sequelize models](sequelize.md)** (preview) — the same commands read `init`, `define` and sequelize-typescript models.
 - **[GORM models](gorm.md)** (preview) — the same commands read the Go structs `AutoMigrate` builds tables from.
+- **[JPA entities](jpa.md)** (preview) — the same commands read the `@Entity` classes of Maven and Gradle modules.

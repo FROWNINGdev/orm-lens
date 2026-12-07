@@ -168,8 +168,9 @@ def _load_index(
                     "      and EF Core entities from *ModelSnapshot.cs, TypeORM\n"
                     "      entities from the packages that depend on typeorm, and\n"
                     "      Sequelize models from the ones that depend on sequelize\n"
-                    "      or sequelize-typescript, and GORM models from the Go\n"
-                    "      modules that require gorm.io/gorm; none were found either.",
+                    "      or sequelize-typescript, GORM models from the Go modules\n"
+                    "      that require gorm.io/gorm, and JPA entities from the Maven\n"
+                    "      and Gradle modules that depend on JPA; none were found either.",
                     file=sys.stderr,
                 )
     return index
@@ -810,7 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     p.set_defaults(func=_cmd_hello)
 
-    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize and GORM models")
+    scan = sub.add_parser("scan", help="Scan a workspace for Django, SQLAlchemy, Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM and JPA models")
     _add_scan_flags(scan)
     scan.add_argument(
         "--format", "-f", choices=("json", "markdown", "table"), default="json"
