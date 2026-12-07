@@ -1531,7 +1531,7 @@ def _has_model_ancestry(
     model: ParsedModel,
     by_name: dict[str, list[ParsedModel]],
     resolver: _WorkspaceResolver | None,
-    seen: frozenset[tuple[str, str, int]] = frozenset(),
+    seen: frozenset[tuple[str, str]] = frozenset(),
     known_non_models: dict[str, set[str]] | None = None,
 ) -> bool:
     """Whether ``model``'s base chain can reach a Django model root.
@@ -2139,7 +2139,7 @@ def _resolve_and_filter(
             is_model_root=functools.partial(resolver.is_model_root, Path(m.file_path))
             if resolver is not None
             else None,
-            allow_mixin_guess=True,
+            allow_mixin_guess=not _is_abstract(m),
         )
         or (
             resolver is not None
@@ -2607,7 +2607,7 @@ class _WorkspaceResolver:
 def _is_model_def(
     model: ParsedModel,
     resolver: _WorkspaceResolver,
-    seen: frozenset[tuple[str, str, int]] = frozenset(),
+    seen: frozenset[tuple[str, str]] = frozenset(),
 ) -> bool:
     """Does this class reach a model root through its own imports?
 
@@ -2620,11 +2620,15 @@ def _is_model_def(
         return False
     if _looks_like_model(
         model.base_classes,
-        lambda base: resolver.lookup(path, base)[0],
+        lambda base: resolver.lookup(path, base, model.line_number)[0],
         functools.partial(resolver.is_model_root, path),
+        allow_mixin_guess=not _is_abstract(model),
     ):
         return True
-    parents = (resolver.resolve(path, base) for base in model.base_classes)
+    parents = (
+        resolver.resolve(path, base, before_line=model.line_number)
+        for base in model.base_classes
+    )
     return any(p is not None and _is_model_def(p, resolver, seen | {key}) for p in parents)
 
 

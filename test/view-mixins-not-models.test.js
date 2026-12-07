@@ -1,4 +1,7 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const Module = require('node:module');
 const test = require('node:test');
 
@@ -123,4 +126,37 @@ class Config(AbstractConfig):
     name = models.CharField(max_length=100)
 `);
   assert.deepEqual(resolveAndFilter(defs).map((model) => model.name), []);
+});
+
+
+test('wildcard imports resolve the final definition from the imported module', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orm-lens-wildcard-'));
+  try {
+    const modelsPath = path.join(root, 'shop', 'models.py');
+    const basesPath = path.join(root, 'shop', 'bases.py');
+    fs.mkdirSync(path.dirname(modelsPath), { recursive: true });
+    fs.writeFileSync(modelsPath, 'from .bases import *\\n\\nclass Child(Base):\\n    value = models.CharField(max_length=20)\\n');
+    fs.writeFileSync(basesPath, 'class Base(object):\\n    pass\\n\\nclass Base(models.Model):\\n    title = models.CharField(max_length=20)\\n');
+    const defs = [
+      ...collectDefs(modelsPath, fs.readFileSync(modelsPath, 'utf-8')),
+      ...collectDefs(basesPath, fs.readFileSync(basesPath, 'utf-8'))
+    ];
+    const models = resolveAndFilter(defs, [root]);
+    assert.deepEqual(models.map((model) => model.name), ['Base', 'Child']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a local PermissionsMixin definition shadows the Django import', () => {
+  const source = `
+from django.contrib.auth.models import PermissionsMixin
+
+class PermissionsMixin:
+    pass
+
+class Account(PermissionsMixin):
+    email = models.EmailField()
+`;
+  assert.deepEqual(modelNames(source), []);
 });

@@ -911,11 +911,30 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
             candidates.push(rooted + '.py', path.join(rooted, '__init__.py'));
           }
         }
-        const imported = allDefs.find((candidate) =>
-          candidates.includes(path.resolve(candidate.filePath)) &&
-          candidate.name === binding.name
-        );
+        const imported = allDefs
+          .filter((candidate) =>
+            candidates.includes(path.resolve(candidate.filePath)) &&
+            candidate.name === binding.name
+          )
+          .sort((a, b) => b.lineNumber - a.lineNumber)[0];
         if (imported) return imported;
+      }
+
+      // A wildcard import binds names from its target module too. Resolve it
+      // before falling back to app/name heuristics, which may be ambiguous.
+      const content = fs.readFileSync(model.filePath, 'utf-8');
+      for (const match of content.matchAll(FROM_IMPORT_RE)) {
+        const names = match[2] ?? match[3] ?? '';
+        if (!names.split(',').some((item) => item.trim().split(/\\s+/)[0] === '*')) continue;
+        for (const root of workspaceRoots) {
+          const importedPaths = moduleFiles(match[1], model.filePath, path.resolve(root));
+          const imported = allDefs
+            .filter((candidate) =>
+              importedPaths.includes(path.resolve(candidate.filePath)) && candidate.name === tail
+            )
+            .sort((a, b) => b.lineNumber - a.lineNumber)[0];
+          if (imported) return imported;
+        }
       }
     } catch {
       // Parsing an unavailable source file must not prevent conservative fallback.
@@ -985,7 +1004,11 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
           try {
             const tail = base.split('.').pop() ?? '';
             const binding = parseImports(fs.readFileSync(model.filePath, 'utf-8')).get(tail);
-            return binding?.name === 'PermissionsMixin' &&
+            const localShadow = (byName.get(tail) ?? []).some(
+              (candidate) => candidate.filePath === model.filePath &&
+                candidate.lineNumber < model.lineNumber
+            );
+            return !localShadow && binding?.name === 'PermissionsMixin' &&
               binding.module === 'django.contrib.auth.models';
           } catch {
             return false;
