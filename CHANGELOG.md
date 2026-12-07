@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Vietnamese rule and schema-drift translations.** Restore the Vietnamese
+  references for `DOL008`, `DOL022`, `DOL031`, `DOL032` and `drift` under
+  `docs/i18n/rules/vi/` and link to them from the Vietnamese rule index.
+  Refs #499.
+
 - **Spanish translations for the queryset rules.** The documentation for
   `DOL001` through `DOL008` is now available in Spanish under
   `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
