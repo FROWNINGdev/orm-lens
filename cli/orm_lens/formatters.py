@@ -97,6 +97,13 @@ def _declaration(model: ParsedModel) -> str:
         if "joinTable" in model.meta:
             return f"many2many {table} ({model.meta['joinTable']})"
         return f"type {model.name} struct (table {table})"
+    if model.orm == "jpa":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if "joinTable" in model.meta:
+            return f"@JoinTable {table} ({model.meta['joinTable']})"
+        if "collectionTable" in model.meta:
+            return f"@CollectionTable {table} ({model.meta['collectionTable']})"
+        return f"@Entity class {model.name} (table {table})"
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"

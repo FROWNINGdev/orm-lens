@@ -129,7 +129,7 @@ def _pk_field(model: ParsedModel) -> ParsedField | None:
 
 
 def _is_unique(model: ParsedModel, f: ParsedField) -> bool:
-    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm"):
+    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa"):
         return is_unique_column(f)
     return bool(re.search(r"(?<!@)@unique\b", f.args))
 

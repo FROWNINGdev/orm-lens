@@ -27,16 +27,17 @@ ORM_LABELS = {
     "typeorm": "TypeORM",
     "sequelize": "Sequelize",
     "gorm": "GORM",
+    "jpa": "JPA",
 }
 
-#: ORMs whose models are read from a schema file, TypeScript or Go rather
+#: ORMs whose models are read from a schema file, TypeScript, Go or Java rather
 #: than from Python code. A Python relation never points at one of their models, every schema
 #: is an app of its own, and a foreign key is a column with its own type.
-SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm"})
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa"})
 
 
 def schema_model_names(index: Any) -> dict[str, set[str]]:
-    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM) of each app. A key
+    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA) of each app. A key
     in a schema file always points inside that same schema."""
     out: dict[str, set[str]] = {}
     for app in index.apps:
@@ -204,7 +205,9 @@ class ParsedModel:
     its owner's, the same way. The schema is also ``meta["schema"]``.
     Sequelize: ``tableName``, or the model name in the plural. GORM: what
     ``TableName()`` returns, or the struct name in snake_case and plural,
-    or singular with ``SingularTable: true``, after a ``TablePrefix``."""
+    or singular with ``SingularTable: true``, after a ``TablePrefix``. JPA:
+    ``@Table(name)``, or the entity name, as the naming strategy writes it
+    (snake_case under Spring Boot), after its schema when it names one."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
