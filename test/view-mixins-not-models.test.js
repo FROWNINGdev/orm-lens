@@ -135,8 +135,8 @@ test('wildcard imports resolve the final definition from the imported module', (
     const modelsPath = path.join(root, 'shop', 'models.py');
     const basesPath = path.join(root, 'shop', 'bases.py');
     fs.mkdirSync(path.dirname(modelsPath), { recursive: true });
-    fs.writeFileSync(modelsPath, 'from .bases import *\\n\\nclass Child(Base):\\n    value = models.CharField(max_length=20)\\n');
-    fs.writeFileSync(basesPath, 'class Base(object):\\n    pass\\n\\nclass Base(models.Model):\\n    title = models.CharField(max_length=20)\\n');
+    fs.writeFileSync(modelsPath, 'from .bases import *\n\nclass Child(Base):\n    value = models.CharField(max_length=20)\n');
+    fs.writeFileSync(basesPath, 'class Base(object):\n    pass\n\nclass Base(models.Model):\n    title = models.CharField(max_length=20)\n');
     const defs = [
       ...collectDefs(modelsPath, fs.readFileSync(modelsPath, 'utf-8')),
       ...collectDefs(basesPath, fs.readFileSync(basesPath, 'utf-8'))

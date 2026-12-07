@@ -899,41 +899,68 @@ export function resolveAndFilter(allDefs: ParsedModel[], workspaceRoots: string[
         let baseDir = path.dirname(path.resolve(model.filePath));
         for (let i = 1; i < dots; i++) baseDir = path.dirname(baseDir);
         const relative = path.resolve(baseDir, ...parts);
-        const candidates = [
-          relative + '.py',
-          path.join(relative, '__init__.py'),
-        ];
-        // Absolute imports are rooted at a workspace folder, not beside the
-        // importing file. Try each workspace root before name-based fallback.
-        if (dots === 0) {
-          for (const root of workspaceRoots) {
+        const candidates: string[] = [];
+        if (dots > 0) {
+          candidates.push(relative + '.py', path.join(relative, '__init__.py'));
+        } else {
+          // Prefer the workspace root containing the importing file. Other
+          // roots are fallbacks, never competing sources for the same import.
+          const containingRoots = workspaceRoots
+            .map((root) => path.resolve(root))
+            .filter((root) => isInside(path.dirname(path.resolve(model.filePath)), root))
+            .sort((a, b) => b.length - a.length);
+          const orderedRoots = [
+            ...containingRoots,
+            ...workspaceRoots.map((root) => path.resolve(root))
+              .filter((root) => !containingRoots.includes(root))
+          ];
+          for (const root of orderedRoots) {
             const rooted = path.resolve(root, ...parts);
             candidates.push(rooted + '.py', path.join(rooted, '__init__.py'));
           }
         }
-        const imported = allDefs
-          .filter((candidate) =>
-            candidates.includes(path.resolve(candidate.filePath)) &&
-            candidate.name === binding.name
-          )
-          .sort((a, b) => b.lineNumber - a.lineNumber)[0];
-        if (imported) return imported;
+        for (const candidatePath of candidates) {
+          const imported = allDefs
+            .filter((candidate) =>
+              path.resolve(candidate.filePath) === candidatePath &&
+              candidate.name === binding.name
+            )
+            .sort((a, b) => b.lineNumber - a.lineNumber)[0];
+          if (imported) return imported;
+        }
       }
 
       // A wildcard import binds names from its target module too. Resolve it
       // before falling back to app/name heuristics, which may be ambiguous.
       const content = fs.readFileSync(model.filePath, 'utf-8');
-      for (const match of content.matchAll(FROM_IMPORT_RE)) {
-        const names = match[2] ?? match[3] ?? '';
-        if (!names.split(',').some((item) => item.trim().split(/\\s+/)[0] === '*')) continue;
-        for (const root of workspaceRoots) {
-          const importedPaths = moduleFiles(match[1], model.filePath, path.resolve(root));
-          const imported = allDefs
-            .filter((candidate) =>
-              importedPaths.includes(path.resolve(candidate.filePath)) && candidate.name === tail
-            )
-            .sort((a, b) => b.lineNumber - a.lineNumber)[0];
-          if (imported) return imported;
+      const containingRoots = workspaceRoots
+        .map((root) => path.resolve(root))
+        .filter((root) => isInside(path.dirname(path.resolve(model.filePath)), root))
+        .sort((a, b) => b.length - a.length);
+      const orderedRoots = [
+        ...containingRoots,
+        ...workspaceRoots.map((root) => path.resolve(root))
+          .filter((root) => !containingRoots.includes(root))
+      ];
+      const wildcardImports = Array.from(content.matchAll(FROM_IMPORT_RE))
+        .filter((match) => {
+          const names = match[2] ?? match[3] ?? '';
+          return names.split(',').some((item) => item.trim().split(/\s+/)[0] === '*');
+        })
+        .filter((match) => content.slice(0, match.index ?? 0).split(/\r?\n/).length - 1 < model.lineNumber)
+        .reverse();
+      for (const match of wildcardImports) {
+        for (const root of orderedRoots) {
+          const importedPaths = moduleFiles(match[1], model.filePath, root);
+          for (const importedPath of importedPaths) {
+            const imported = allDefs
+              .filter((candidate) =>
+                path.resolve(candidate.filePath) === path.resolve(importedPath) &&
+                candidate.name === tail
+              )
+              .sort((a, b) => b.lineNumber - a.lineNumber)[0];
+            if (imported) return imported;
+          }
         }
       }
     } catch {

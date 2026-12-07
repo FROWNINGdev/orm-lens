@@ -2054,10 +2054,7 @@ def _has_unresolved_external_abstract_ancestry(
             "GenericUUIDTaggedItemBase",  # django-taggit
             "TaggedItemBase",  # django-taggit
         }
-        if has_abstract and (
-            external_base in external_abstract_roots
-            or external_base.endswith("AbstractBase")
-        ):
+        if has_abstract and external_base in external_abstract_roots:
             completed[state] = True
             return True
 
@@ -2479,9 +2476,9 @@ class _WorkspaceResolver:
                     return model is not None, model
                 target = imports.get(name)
                 if target is None:
-                    for star_module in entry.star_imports:
+                    for star_module in reversed(entry.star_imports):
                         for candidate in _module_files(star_module, str(path), self.root):
-                            found = self._lookup(candidate, name, hops + 1)
+                            found = self._lookup(candidate, name, hops + 1, before_line)
                             if found[0]:
                                 return found
                     return False, None
@@ -2607,7 +2604,7 @@ class _WorkspaceResolver:
 def _is_model_def(
     model: ParsedModel,
     resolver: _WorkspaceResolver,
-    seen: frozenset[tuple[str, str]] = frozenset(),
+    seen: frozenset[tuple[str, str, int]] = frozenset(),
 ) -> bool:
     """Does this class reach a model root through its own imports?
 
@@ -2615,7 +2612,7 @@ def _is_model_def(
     name with a model elsewhere in the workspace does not count.
     """
     path = Path(model.file_path)
-    key = (str(resolver._resolved(path)), model.name)
+    key = (str(resolver._resolved(path)), model.name, model.line_number)
     if key in seen:
         return False
     if _looks_like_model(
