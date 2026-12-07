@@ -2051,13 +2051,15 @@ class _Module:
     path: Path
     build: str
     artifact: str | None
-    parent: str | None
-    depends: set[str]
-    """artifactIds of Maven dependencies."""
+    parent: tuple[str | None, str] | None
+    """``(groupId, artifactId)`` of the Maven parent."""
+    depends: set[tuple[str | None, str]]
+    """``(groupId, artifactId)`` of Maven dependencies; the group is ``None`` when not given."""
     projects: set[Path]
     """Directories of Gradle ``project(':x')`` dependencies."""
     marker: bool
     spring: bool
+    group: str | None = None
 
     @property
     def eclipselink(self) -> bool:
@@ -2081,32 +2083,110 @@ def _read(path: Path) -> str | None:
         return None
 
 
+def _inside(path: Path, root: Path) -> bool:
+    """Whether ``path``, links followed, is in the workspace."""
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _xml_tag(block: str, tag: str) -> str | None:
+    m = re.search(rf"<{tag}>\s*([^<\s]+)\s*</{tag}>", block)
+    return m.group(1) if m else None
+
+
+def _catalog(path: Path, root: Path) -> dict[str, list[str]]:
+    """A Gradle version catalog: each accessor (``orm.core`` for the alias
+    ``orm-core``, ``bundles.persistence``) and the coordinates it stands for."""
+    text = _read(path) if path.is_file() and _inside(path, root) else None
+    if not text:
+        return {}
+    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    # An array may run over several lines.
+    text = re.sub(r"\[([^\[\]]*)\]", lambda m: "[" + " ".join(m.group(1).split()) + "]", text)
+    section = ""
+    versions: dict[str, str] = {}
+    libraries: dict[str, str] = {}
+    bundles: dict[str, list[str]] = {}
+
+    def key(alias: str) -> str:
+        return re.sub(r"[-_.]", ".", alias.strip().strip("\"'")).lower()
+
+    for line in text.splitlines():
+        head = re.match(r"\s*\[\s*([\w.-]+)\s*\]\s*$", line)
+        if head:
+            section = head.group(1)
+            continue
+        m = re.match(r"\s*(\"[^\"]+\"|[\w.-]+)\s*=\s*(.+?)\s*$", line)
+        if not m:
+            continue
+        alias, value = key(m.group(1)), m.group(2)
+        if section == "versions":
+            plain = re.match(r"[\"']([^\"']*)[\"']", value)
+            if plain:
+                versions[alias] = plain.group(1)
+        elif section == "libraries":
+            plain = re.match(r"[\"']([^\"']*)[\"']", value)
+            if plain:
+                libraries[alias] = plain.group(1)
+                continue
+            fields = dict(re.findall(r"([\w.]+)\s*=\s*[\"']([^\"']*)[\"']", value))
+            module = fields.get("module") or (
+                f"{fields['group']}:{fields['name']}" if "group" in fields and "name" in fields else None
+            )
+            if module:
+                version = fields.get("version") or versions.get(key(fields.get("version.ref", "")), "")
+                libraries[alias] = f"{module}:{version}" if version else module
+        elif section == "bundles":
+            bundles[alias] = [key(x) for x in re.findall(r"[\"']([^\"']+)[\"']", value)]
+    out = {alias: [coordinates] for alias, coordinates in libraries.items()}
+    for alias, members in bundles.items():
+        out[f"bundles.{alias}"] = [libraries[x] for x in members if x in libraries]
+    return out
+
+
 def _module(here: Path, filenames: list[str], root: Path) -> _Module | None:
+    # A build file linked from outside the workspace is not read.
+    filenames = [
+        n for n in filenames
+        if not (n == "pom.xml" or n.endswith((".gradle", ".gradle.kts"))) or _inside(here / n, root)
+    ]
     if "pom.xml" in filenames:
         text = _read(here / "pom.xml")
         if text is None:
             return None
         clean = _strip_xml(text, "dependencyManagement", "build", "exclusions", "reporting", "pluginRepositories")
         parent_block = re.search(r"<parent>(.*?)</parent>", clean, re.S)
-        parent = re.search(r"<artifactId>\s*([^<\s]+)\s*</artifactId>", parent_block.group(1)) if parent_block else None
+        parent_artifact = _xml_tag(parent_block.group(1), "artifactId") if parent_block else None
+        parent_group = _xml_tag(parent_block.group(1), "groupId") if parent_block else None
         own = _strip_xml(clean, "parent", "dependencies", "profiles", "modules", "properties")
-        artifact = re.search(r"<artifactId>\s*([^<\s]+)\s*</artifactId>", own)
+        artifact = _xml_tag(own, "artifactId")
+        group = _xml_tag(own, "groupId") or parent_group
+
+        def dependency_group(raw: str | None) -> str | None:
+            if raw in ("${project.groupId}", "${pom.groupId}", "${groupId}"):
+                return group
+            if raw == "${project.parent.groupId}":
+                return parent_group
+            return None if raw is None or raw.startswith("${") else raw
+
         depends = {
-            m.group(1)
+            (dependency_group(_xml_tag(block, "groupId")), a)
             for block in re.findall(r"<dependency>(.*?)</dependency>", clean, re.S)
-            for m in [re.search(r"<artifactId>\s*([^<\s]+)\s*</artifactId>", block)] if m
+            for a in [_xml_tag(block, "artifactId")] if a
         }
         dependencies = "\n".join(re.findall(r"<dependencies>(.*?)</dependencies>", clean, re.S))
         return _Module(
-            here, text, artifact.group(1) if artifact else None, parent.group(1) if parent else None, depends, set(),
-            bool(_JPA_MARKER_RE.search(dependencies)), bool(_SPRING_JPA_RE.search(dependencies)),
+            here, text, artifact, (parent_group, parent_artifact) if parent_artifact else None, depends, set(),
+            bool(_JPA_MARKER_RE.search(dependencies)), bool(_SPRING_JPA_RE.search(dependencies)), group,
         )
     # ``build.gradle`` and the scripts it applies (Fineract's ``dependencies.gradle``).
-    texts = [
-        _read(here / n) or "" for n in sorted(filenames)
-        if n.endswith((".gradle", ".gradle.kts")) and not n.startswith("settings.")
-    ]
-    text = "\n".join(texts)
+    scripts = [n for n in sorted(filenames) if n.endswith((".gradle", ".gradle.kts")) and not n.startswith("settings.")]
+    if not scripts:
+        return None
+    text = "\n".join(_read(here / n) or "" for n in scripts)
     clean = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     clean = "\n".join(re.sub(r"//.*$", "", ln) for ln in clean.splitlines() if not re.match(r"\s*exclude\b", ln))
     base = here
@@ -2121,6 +2201,17 @@ def _module(here: Path, filenames: list[str], root: Path) -> _Module | None:
         base.joinpath(*[p for p in m.group(1).split(":") if p])
         for m in re.finditer(r"project\s*\(\s*(?:path\s*[:=]\s*)?[\"']:?([\w.:-]+)[\"']", clean)
     }
+    # ``implementation(libs.orm.core)``: the coordinates the version catalog
+    # gives the aliases the script uses.
+    catalog = _catalog(base / "gradle" / "libs.versions.toml", root)
+    if catalog:
+        used = []
+        for m in re.finditer(r"\blibs\.((?:[A-Za-z]\w*)(?:\.[A-Za-z]\w*)*)", clean):
+            accessor = re.sub(r"\.(?:get|asProvider)$", "", m.group(1)).lower()
+            used.extend(catalog.get(accessor, []))
+        if used:
+            clean += "\n" + "\n".join(used)
+            text += "\n" + "\n".join(used)
     return _Module(
         here, text, here.name, None, set(), projects,
         bool(_JPA_MARKER_RE.search(clean)), bool(_SPRING_JPA_RE.search(clean)),
@@ -2158,15 +2249,31 @@ def _modules(root: Path, max_depth: int | None = None) -> dict[Path, _Module]:
 def _graph(modules: dict[Path, _Module]) -> dict[Path, set[Path]]:
     """What each module depends on in the workspace: its Maven parent and the
     modules it names as dependencies."""
-    by_artifact: dict[str, Path] = {}
+    by_coordinates: dict[tuple[str | None, str], Path] = {}
+    by_artifact: dict[str, list[Path]] = {}
     for here, m in sorted(modules.items()):
         if m.artifact:
-            by_artifact.setdefault(m.artifact, here)
+            by_coordinates.setdefault((m.group, m.artifact), here)
+            by_artifact.setdefault(m.artifact, []).append(here)
+
+    def find(group: str | None, artifact: str) -> Path | None:
+        # ``groupId:artifactId`` when both are known; else an artifactId only
+        # one module of a matching (or unknown) group has.
+        if group is not None and (group, artifact) in by_coordinates:
+            return by_coordinates[(group, artifact)]
+        found = [
+            p for p in by_artifact.get(artifact, [])
+            if group is None or modules[p].group is None or modules[p].group == group
+        ]
+        return found[0] if len(found) == 1 else None
+
     uses: dict[Path, set[Path]] = {}
     for here, m in modules.items():
-        out = {by_artifact[a] for a in m.depends if a in by_artifact}
-        if m.parent and m.parent in by_artifact:
-            out.add(by_artifact[m.parent])
+        out = {p for p in (find(g, a) for g, a in m.depends) if p is not None}
+        if m.parent:
+            parent = find(*m.parent)
+            if parent is not None:
+                out.add(parent)
         out |= {p for p in m.projects if p in modules}
         out.discard(here)
         uses[here] = out

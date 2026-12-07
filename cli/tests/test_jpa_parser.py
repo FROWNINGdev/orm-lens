@@ -1174,6 +1174,70 @@ public class Member {
     assert _fk(table, "role_id")[:3] == ("Role", "ForeignKey", "NO_ACTION")
 
 
+@pytest.mark.parametrize(
+    ("catalog", "script"),
+    [
+        ('[libraries]\norm-core = { module = "org.hibernate.orm:hibernate-core", version = "6.6.1.Final" }\n',
+         "dependencies {\n    implementation(libs.orm.core)\n}\n"),
+        ('[versions]\nboot = "3.5.0"\n[libraries]\nstarter_db = { group = "org.springframework.boot", '
+         'name = "spring-boot-starter-data-jpa", version.ref = "boot" }\n',
+         "dependencies {\n    implementation libs.starter.db\n}\n"),
+        ('[libraries]\njpa-api = "jakarta.persistence:jakarta.persistence-api:3.1.0"\n'
+         '[bundles]\npersistence = ["jpa-api"]\n',
+         "dependencies {\n    implementation(libs.bundles.persistence)\n}\n"),
+    ],
+)
+def test_gradle_version_catalog(tmp_path: Path, catalog: str, script: str) -> None:
+    _write(tmp_path, {
+        "settings.gradle.kts": 'include(":app")\n',
+        "gradle/libs.versions.toml": catalog,
+        "app/build.gradle.kts": script,
+        "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
+    })
+    assert has_jpa_project(tmp_path)
+    assert "Thing" in _models(tmp_path)
+
+
+def test_unused_catalog_entries_do_not_count(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "settings.gradle": "include 'app'\n",
+        "gradle/libs.versions.toml": '[libraries]\nhibernate = "org.hibernate.orm:hibernate-core:6.6.1.Final"\n'
+                                     'slf4j = "org.slf4j:slf4j-api:2.0.0"\n',
+        "app/build.gradle": "dependencies {\n    implementation libs.slf4j\n}\n",
+    })
+    assert not has_jpa_project(tmp_path)
+
+
+def test_build_files_linked_from_outside_are_not_read(tmp_path: Path) -> None:
+    outside = _write(tmp_path / "outside", {"pom.xml": HIBERNATE_POM, "build.gradle": "dependencies { implementation 'org.hibernate.orm:hibernate-core' }\n"})
+    root = _write(tmp_path / "root", {"svc/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n")})
+    (root / "gsvc").mkdir()
+    try:
+        (root / "svc" / "pom.xml").symlink_to(outside / "pom.xml")
+        (root / "gsvc" / "build.gradle").symlink_to(outside / "build.gradle")
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert not has_jpa_project(root)
+    assert _models(root) == {}
+
+
+def test_maven_modules_resolve_by_group_and_artifact(tmp_path: Path) -> None:
+    def pom(group: str, artifact: str, deps: str = "") -> str:
+        return (f"<project><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
+                f"<dependencies>{deps}</dependencies></project>")
+
+    def dep(group: str, artifact: str) -> str:
+        return f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId></dependency>"
+
+    _write(tmp_path, {
+        "a/core/pom.xml": pom("org.a", "core"),
+        "z/core/pom.xml": pom("org.z", "core", dep("jakarta.persistence", "jakarta.persistence-api")),
+        "app/pom.xml": pom("org.app", "app", dep("org.z", "core")),
+        "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
+    })
+    assert "Thing" in _models(tmp_path)
+
+
 def test_access_on_a_field_keeps_its_mapping(tmp_path: Path) -> None:
     # Keycloak: ``@Id @Access(PROPERTY)`` on the field of a field-access entity.
     _write(tmp_path, {
