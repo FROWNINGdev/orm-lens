@@ -20,6 +20,7 @@ Key semantics preserved from the TS parser:
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
 import os
 import re
@@ -828,7 +829,7 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
             {d.name: d for d in defs},
             {name: tuple(items) for name, items in definitions.items()},
             _parse_imports(content),
-            tuple(module for _, module in _star_imports(str(path), content)),
+            tuple(module for _, module in _star_imports(str(p), content)),
             frozenset(non_models),
         )
         resolver.loaded[p] = entry
@@ -1530,7 +1531,7 @@ def _has_model_ancestry(
     model: ParsedModel,
     by_name: dict[str, list[ParsedModel]],
     resolver: _WorkspaceResolver | None,
-    seen: frozenset[tuple[str, str]] = frozenset(),
+    seen: frozenset[tuple[str, str, int]] = frozenset(),
     known_non_models: dict[str, set[str]] | None = None,
 ) -> bool:
     """Whether ``model``'s base chain can reach a Django model root.
@@ -2002,10 +2003,8 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
 
     relative = path
     if resolver is not None:
-        try:
+        with contextlib.suppress(ValueError):
             relative = path.resolve().relative_to(resolver.root)
-        except ValueError:
-            pass
     parts = [part.lower() for part in relative.parts[:-1]]
     in_test_package = any(part in {"tests", "testing"} for part in parts)
     name = model.name.lower()
@@ -2025,7 +2024,7 @@ def _has_unresolved_external_abstract_ancestry(
     if completed is None:
         completed = {}
     path = Path(model.file_path)
-    key = (str(resolver._resolved(path)), model.name)
+    key = (str(resolver._resolved(path)), model.name, model.line_number)
     state = (key, abstract_ancestor or _is_abstract(model))
     if key in seen:
         return False
@@ -2169,7 +2168,7 @@ def _resolve_and_filter(
             if entry is not None:
                 imported_by_models[source_path] = entry
 
-        for source_path, entry in imported_by_models.items():
+        for source_path, _entry in imported_by_models.items():
             try:
                 content = source_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
