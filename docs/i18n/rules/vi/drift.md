@@ -4,7 +4,7 @@
 
 Django có thể kiểm tra điều này bằng `makemigrations --check`. Lệnh đó cần một mô-đun settings hoạt động, một danh sách ứng dụng có thể nạp và toàn bộ thư viện bên thứ ba đã cài đặt. Với một bản sao mới lấy về, một môi trường ảo bị lỗi hoặc một tác vụ CI chủ động không khởi động dự án, ta không thể kiểm tra đúng lúc việc sửa lỗi còn ít tốn công.
 
-ORM Lens kiểm tra trực tiếp từ mã nguồn. Với mỗi ứng dụng, công cụ tái hiện các thao tác theo thứ tự số của migration, gồm `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` và `RenameModel`. Kết quả cho biết mỗi model có những trường nào theo migration. Công cụ so sánh tập hợp đó với các khai báo trong `models.py`.
+ORM Lens kiểm tra trực tiếp từ mã nguồn. Trong mỗi ứng dụng, công cụ tái hiện các migration theo thứ tự phụ thuộc. Nếu nhiều migration có thể được tái hiện ở cùng một bước, công cụ sắp xếp theo tiền tố số, sau đó theo tên tệp. Các thao tác `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` và `RenameModel` xác định trạng thái của model và các trường để đối chiếu với `models.py`.
 
 Công cụ bỏ qua `AlterField` vì thao tác này chỉ đổi kiểu hoặc tùy chọn của cột. Nó không đổi việc một trường có tồn tại hay không và không thể gây ra kiểu sai lệch mà lệnh này tìm.
 
@@ -13,7 +13,7 @@ Công cụ bỏ qua `AlterField` vì thao tác này chỉ đổi kiểu hoặc t
 | Sai lệch | Ý nghĩa | Mã thoát |
 |---|---|---|
 | Có khai báo trong `models.py` nhưng không có migration tương ứng | Model đã được chỉnh mà chưa chạy `makemigrations`. Cột không tồn tại và truy vấn đầu tiên dùng cột đó sẽ lỗi. | **1** |
-| Có khai báo model nhưng không tìm được `CreateModel` | Lỗi tương tự xảy ra với cả bảng. | **1** |
+| Model được khai báo trong mã nhưng vắng mặt trong trạng thái tái hiện từ migration | Sai lệch ảnh hưởng đến cả bảng. | **1** |
 | Có trong migration nhưng không còn được khai báo | Không có mã nào đọc cột này. Thường không ảnh hưởng, nhưng đôi khi là cột đang xóa dở và vẫn còn ràng buộc `NOT NULL`. | 0 |
 | Migration tạo bảng nhưng không tìm thấy model | Có thể là bảng cũ hoặc model nằm ngoài cây mã nguồn đã phân tích. | 0 |
 
