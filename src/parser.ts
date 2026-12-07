@@ -210,6 +210,52 @@ const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));
 const FIELD_IMPORT_RE =
   /^from\s+(?:django\.db\.models(?:\.[\w.]+)?|django\.contrib\.postgres\.(?:fields(?:\.[\w.]+)?|search))\s+import\s+/;
 const IMPORT_ALIAS_RE = /^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/;
+// The bare callee of a `name = cast(...)` assignment, read from the assignment
+// RHS. A `#` inside a quoted annotation (e.g. `Annotated[str, "# x"]`) is not
+// treated as a comment, while a `#` starting a real trailing comment still
+// stops the scan — a `cast(...)` inside a comment is never matched.
+// Deliberately does not match `typing.cast(...)` — a qualified call cannot be
+// a field alias — so a real removal (`username = cast(Any, None)`) stays a
+// removal even when a field class happens to be imported as `cast` elsewhere
+// in the file. A linear scan replaces a regex because overlapping string
+// alternatives (`"""..."""` vs. `"..."`) allow catastrophic backtracking on
+// adjacent quotes, stalling the scan; the scanner consumes each quoted string
+// through its first unescaped closing delimiter, atomically.
+function findCastCallee(line: string): string | null {
+  let i = 0;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === '#' || c === '\n') return null; // comment / end of line
+    if (c === '"' || c === "'") {
+      const q = c;
+      const triple = line.startsWith(q + q + q, i);
+      let j = i + (triple ? 3 : 1);
+      while (j < line.length) {
+        if (line[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (triple ? line.startsWith(q + q + q, j) : line[j] === q) {
+          j += triple ? 3 : 1;
+          break;
+        }
+        j++;
+      }
+      i = j;
+      continue;
+    }
+    if (c === '=') {
+      const m = line
+        .slice(i + 1)
+        .match(/^\s*([A-Za-z_]\w*)\s*\([^()]*,\s*None\s*\)/);
+      if (m) return m[1];
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
 
 function linesInsideStrings(lines: string[]): Set<number> {
   const inside = new Set<number>();
@@ -233,8 +279,8 @@ function linesInsideStrings(lines: string[]): Set<number> {
   return inside;
 }
 
-function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<string, string> {
-  const aliases = new Map<string, string>();
+function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<string, { type: string; line: number }> {
+  const aliases = new Map<string, { type: string; line: number }>();
   for (let i = 0; i < lines.length; i++) {
     if (insideStrings.has(i)) continue;
     const line = lines[i];
@@ -250,7 +296,7 @@ function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<st
     }
     for (const name of names.split(',')) {
       const alias = name.trim().match(IMPORT_ALIAS_RE);
-      if (alias && BARE_FIELD_NAMES.has(alias[1])) aliases.set(alias[2], alias[1]);
+      if (alias && BARE_FIELD_NAMES.has(alias[1])) aliases.set(alias[2], { type: alias[1], line: i });
     }
   }
   return aliases;
@@ -587,14 +633,84 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
 
       const removed = innerLine.match(REMOVED_RE);
       if (removed) {
-        // `name = None` drops a field inherited from an abstract base.
-        (model.removedFields ??= []).push(...removed[1].split(/\s*=\s*/));
-        j++;
-        continue;
+        // `name = None` drops a field inherited from an abstract base. But a
+        // `cast(...)` whose callee is a field class imported under that name
+        // (`from django.db.models import CharField as cast`) is an aliased
+        // field declaration, not a removal — let the alias branch parse it.
+        const castCallee = findCastCallee(innerLine);
+        // Only a field alias bound before this assignment can make the call a
+        // declaration; an import after the class is not in scope yet (#497).
+        const castAlias = castCallee ? fieldAliases.get(castCallee) : undefined;
+        if (!castCallee || !castAlias || castAlias.line > j) {
+          (model.removedFields ??= []).push(...removed[1].split(/\s*=\s*/));
+          j++;
+          continue;
+        }
+        // `cast` is a field class imported as an alias and bound before this
+        // assignment, so the line declares a field, not a removal. The
+        // single-target alias branch below cannot parse a chained assignment
+        // (`a = b = cast(...)`), so record each chained target as a declared
+        // field of the aliased type.
+        const chainedTargets = removed[1].split(/\s*=\s*/);
+        if (chainedTargets.length > 1) {
+          const { argsBlock, endIdx } = readBalancedArgs(lines, j);
+          const argsInner = argsBlock.slice(0, -1);
+          const fieldType = castAlias.type;
+          if (NOT_A_FIELD_TYPES.has(fieldType)) {
+            j = endIdx + 1;
+            continue;
+          }
+          const relationKind =
+            fieldType === 'TaggableManager'
+              ? 'ManyToManyField'
+              : TREE_FIELD_ALIASES[fieldType] ??
+                (RELATION_TYPES.includes(fieldType as RelationKind)
+                  ? (fieldType as RelationKind)
+                  : undefined);
+          const isRel = relationKind !== undefined;
+          const baseField: ParsedField = {
+            name: chainedTargets[0],
+            type: fieldType,
+            args: argsInner.trim(),
+            isRelation: isRel,
+            lineNumber: j,
+          };
+          if (isRel) {
+            baseField.relationKind = relationKind;
+            baseField.relatedModel =
+              fieldType === 'TaggableManager'
+                ? 'taggit.Tag'
+                : extractRelated(argsInner);
+            const positionalOnDelete = relationKind !== 'ManyToManyField';
+            const onDelete =
+              extractOnDelete(argsInner, positionalOnDelete) ||
+              (fieldType === 'ParentalKey' &&
+              !hasOnDeleteArg(argsInner, positionalOnDelete)
+                ? 'CASCADE'
+                : undefined);
+            if (onDelete) baseField.onDelete = onDelete;
+            const relatedName = extractRelatedName(argsInner);
+            if (relatedName) baseField.relatedName = relatedName;
+            if (relationKind === 'ManyToManyField') {
+              const throughModel = extractThroughModel(argsInner);
+              if (throughModel) {
+                baseField.throughModel = throughModel;
+              } else if (fieldType === 'TaggableManager') {
+                baseField.throughModel = 'taggit.TaggedItem';
+              }
+            }
+          }
+          model.fields.push(baseField);
+          for (let t = 1; t < chainedTargets.length; t++) {
+            model.fields.push({ ...baseField, name: chainedTargets[t] });
+          }
+          j = endIdx + 1;
+          continue;
+        }
       }
 
       const aliasMatch = fieldAliases.size ? innerLine.match(ALIASED_FIELD_RE) : null;
-      const aliasedType = aliasMatch && fieldAliases.get(aliasMatch[2]);
+      const aliasedType = aliasMatch && fieldAliases.get(aliasMatch[2])?.type;
       const fieldMatch = aliasedType
         ? aliasMatch
         : innerLine.match(FIELD_RE) ?? innerLine.match(BARE_FIELD_RE);

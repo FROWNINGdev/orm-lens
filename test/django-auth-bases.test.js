@@ -176,6 +176,66 @@ class User(AbstractUser):
   assert.ok(names.includes('is_staff'));
 });
 
+test('a field whose class is imported as cast is a declaration, not a removal', () => {
+  const u = user(`from django.db.models import CharField as cast
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username = cast("Display name", None)
+`);
+  // The aliased `cast` is a CharField constructor, so `username` is a declared
+  // field on the model, not a `name = cast(..., None)` removal.
+  assert.ok(u.fields.some((f) => f.name === 'username'), 'aliased cast(...) declares the field');
+  assert.ok(!(u.removedFields ?? []).includes('username'), 'aliased cast(...) is not a removal');
+  assert.ok(u.inheritedFields.some((f) => f.name === 'is_staff'), 'other inherited fields survive');
+});
+
+test('a trailing comment mentioning cast does not stop a None removal', () => {
+  const u = user(`from django.db.models import CharField as cast
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username = None  # was: username = cast(Any, None)
+`);
+  // The `cast` in the comment is not a call, so `username = None` is still a
+  // removal even though a field class is imported as `cast`.
+  assert.ok((u.removedFields ?? []).includes('username'), 'comment cast is not a field alias');
+  assert.ok(!u.inheritedFields.some((f) => f.name === 'username'), 'username is removed');
+});
+
+test('a field alias imported after the class is not bound at the assignment', () => {
+  const u = user(`from typing import Any, cast
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username = cast(Any, None)
+
+from django.db.models import CharField as cast
+`);
+  // At the assignment `cast` is typing.cast, so `username = cast(Any, None)`
+  // is a removal; the later `CharField as cast` import is not yet in scope.
+  assert.ok((u.removedFields ?? []).includes('username'), 'late cast import does not declare the field');
+  assert.ok(!u.fields.some((f) => f.name === 'username'), 'username is not declared');
+});
+
+test('a quoted # in a field annotation does not hide the callee', () => {
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, "# username"] = cast("Display name", None)
+`);
+  // The `#` inside the annotation string is not a comment, so `cast` is still
+  // the aliased CharField callee and `username` is a declared field.
+  assert.ok(u.fields.some((f) => f.name === 'username'), 'quoted # does not hide the callee');
+  assert.ok(!(u.removedFields ?? []).includes('username'), 'quoted # is not a removal');
+});
+
 test('a function after the model is not read as its body', () => {
   const u = user(`from django.contrib.auth.models import AbstractUser
 
@@ -187,4 +247,93 @@ def helper():
     groups = None
 `);
   assert.ok(u.inheritedFields.some((f) => f.name === 'groups'));
+});
+
+test('a triple-quoted annotation string with an embedded quote is still a declared field', () => {
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, """a " b"""] = cast("Display name", None)
+`);
+  assert.ok(u.fields.some((f) => f.name === 'username'));
+  assert.ok(!(u.removedFields ?? []).includes('username'));
+});
+
+test('a single-quoted triple annotation string is still a declared field', () => {
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, '''a ' b'''] = cast("Display name", None)
+`);
+  assert.ok(u.fields.some((f) => f.name === 'username'));
+  assert.ok(!(u.removedFields ?? []).includes('username'));
+});
+
+test('a triple-quoted annotation string containing a hash is still a declared field', () => {
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, """a # b"""] = cast("Display name", None)
+`);
+  assert.ok(u.fields.some((f) => f.name === 'username'));
+  assert.ok(!(u.removedFields ?? []).includes('username'));
+});
+
+test('a comment cast after a triple-quoted annotation is not read as the RHS', () => {
+  // The triple-quoted string must close at its own delimiter; the `cast`
+  // inside the trailing comment is not the assignment RHS, so `username`
+  // stays a removal (its RHS is a plain `None`).
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, \"\"\"note\"\"\"] = None  # \"\"\" = cast(Any, None)
+`);
+  assert.ok((u.removedFields ?? []).includes('username'));
+  assert.ok(!u.fields.some((f) => f.name === 'username'));
+});
+
+test('adjacent triple-quoted strings do not stall the scan', () => {
+  // Overlapping string alternatives used to allow catastrophic backtracking
+  // on adjacent quotes; the scanner must stay linear and still read the real
+  // RHS (`= None`) as a removal.
+  const quotes = '"'.repeat(96); // 32 adjacent `"""` runs
+  const u = user(`from django.db.models import CharField as cast
+from typing import Annotated
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username: Annotated[str, ${quotes}] = None
+`);
+  assert.ok((u.removedFields ?? []).includes('username'));
+  assert.ok(!u.fields.some((f) => f.name === 'username'));
+});
+
+test('a chained aliased cast declares every target', () => {
+  // `cast` is a field class imported as an alias, so a chained assignment
+  // declares each target as that type; no target may be dropped.
+  const u = user(`from django.db.models import CharField as cast
+from django.contrib.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    username = first_name = cast("Display name", None)
+`);
+  assert.ok(u.fields.some((f) => f.name === 'username'));
+  assert.ok(u.fields.some((f) => f.name === 'first_name'));
+  assert.ok(u.fields.every((f) => f.type === 'CharField'));
+  assert.ok(!(u.removedFields ?? []).includes('username'));
+  assert.ok(!(u.removedFields ?? []).includes('first_name'));
 });
