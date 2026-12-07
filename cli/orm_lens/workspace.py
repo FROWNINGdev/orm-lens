@@ -51,6 +51,7 @@ from pathlib import Path
 from .drizzle_parser import has_drizzle_snapshot
 from .efcore_snapshot_parser import has_efcore_snapshot
 from .gorm_parser import has_gorm_project
+from .jpa_parser import has_jpa_project
 from .models import WorkspaceIndex
 from .parser import DEFAULT_EXCLUDES, scan_workspace
 from .prisma_parser import has_prisma_schema
@@ -348,6 +349,7 @@ def harden_path(raw: str) -> Path | WorkspaceError:
         or has_typeorm_project(resolved)
         or has_sequelize_project(resolved)
         or has_gorm_project(resolved)
+        or has_jpa_project(resolved)
     ):
         return WorkspaceError(
             code="WORKSPACE_NOT_DJANGO",
@@ -357,14 +359,15 @@ def harden_path(raw: str) -> Path | WorkspaceError:
                 f"(alembic.ini, sqlalchemy/sqlmodel dep), Prisma schema "
                 f"(*.prisma), Drizzle snapshot, Rails schema (db/schema.rb), EF Core "
                 f"model snapshot (*ModelSnapshot.cs), TypeORM or Sequelize package "
-                f"(in package.json), GORM module (in go.mod) or SQL migrations (Prisma, "
+                f"(in package.json), GORM module (in go.mod), JPA module (in pom.xml or "
+                f"build.gradle) or SQL migrations (Prisma, "
                 f"Drizzle, Flyway, ...) found under {resolved}."
             ),
             hint=(
                 "Point workspace_root at your project root — the directory "
                 "containing manage.py, alembic.ini, pyproject.toml, prisma/, "
-                "drizzle/, db/schema.rb, Migrations/, a package.json, a go.mod or the migrations. "
-                "Prisma, Drizzle and Rails schemas, TypeORM and Sequelize packages, GORM modules and SQL "
+                "drizzle/, db/schema.rb, Migrations/, a package.json, a go.mod, a pom.xml or the migrations. "
+                "Prisma, Drizzle and Rails schemas, TypeORM and Sequelize packages, GORM and JPA modules and SQL "
                 "migrations are looked for at most four directories down, EF Core "
                 "snapshots at most five."
             ),

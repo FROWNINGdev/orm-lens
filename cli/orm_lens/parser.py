@@ -35,6 +35,7 @@ from ._paths import BROAD_SKIP_DIRS, _app_dir_for, _package_dir
 from .drizzle_parser import scan_drizzle_models
 from .efcore_snapshot_parser import scan_efcore_models
 from .gorm_parser import scan_gorm_models
+from .jpa_parser import scan_jpa_models
 from .models import (
     ParsedApp,
     ParsedField,
@@ -2924,7 +2925,8 @@ def scan_workspace(
     drizzle-kit snapshots (``orm = "drizzle"``) and of Rails ``db/schema.rb``
     files (``orm = "rails"``), of EF Core model snapshots (``orm = "efcore"``),
     TypeORM entities (``orm = "typeorm"``), Sequelize models
-    (``orm = "sequelize"``) and GORM models (``orm = "gorm"``).
+    (``orm = "sequelize"``), GORM models (``orm = "gorm"``) and JPA entities
+    (``orm = "jpa"``).
     """
     root_path = Path(root).resolve()
     all_defs: list[ParsedModel] = []
@@ -2986,7 +2988,7 @@ def scan_workspace(
         # app name with another schema or with a Python app.
         for scan in (
             scan_prisma_models, scan_drizzle_models, scan_rails_models, scan_efcore_models,
-            scan_typeorm_models, scan_sequelize_models, scan_gorm_models,
+            scan_typeorm_models, scan_sequelize_models, scan_gorm_models, scan_jpa_models,
         ):
             schema_models, schema_files = scan(
                 root_path, exclude_globs, {a.name for a in apps.values()}
