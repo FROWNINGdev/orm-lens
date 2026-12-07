@@ -1258,3 +1258,88 @@ public class Realm {
     realm = _models(tmp_path)["Realm"]
     assert list(_fields(realm)) == ["ID", "name"]
     assert _row(realm, "ID")[3] is True
+
+
+def test_joined_key_mapped_read_only_by_the_subclass(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Party.java": _java("com.shop", """@Entity
+@Inheritance(strategy = InheritanceType.JOINED)
+public class Party {
+    @Id private Long id;
+}
+"""),
+        SRC + "Person.java": _java("com.shop", """@Entity
+public class Person extends Party {
+    @Column(name = "id", insertable = false, updatable = false)
+    private Long partyId;
+
+    private String name;
+}
+"""),
+    })
+    person = _models(tmp_path)["Person"]
+    assert list(_fields(person)) == ["id", "name"]
+    assert _row(person, "id")[1:] == ("NOT NULL", False, True)
+    assert _fk(person, "id")[0] == "Party"
+
+
+def test_nested_embeddable_takes_the_access_of_the_embeddable_around_it(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Street.java": _java("com.shop", """@Embeddable
+public class Street {
+    private String name;
+
+    @Column(name = "street_name")
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+}
+"""),
+        SRC + "Address.java": _java("com.shop", """@Embeddable
+@Access(AccessType.PROPERTY)
+public class Address {
+    private Street street;
+
+    public Street getStreet() { return street; }
+    public void setStreet(Street street) { this.street = street; }
+}
+"""),
+        SRC + "Shop.java": _java("com.shop", """@Entity
+public class Shop {
+    @Id private Long id;
+
+    @Embedded private Address address;
+}
+"""),
+    })
+    assert list(_fields(_models(tmp_path)["Shop"])) == ["id", "street_name"]
+
+
+def test_association_override_on_a_map_of_embeddables(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", "@Entity\npublic class Role { @Id private Long id; }\n"),
+        SRC + "Assignment.java": _java("com.shop", """@Embeddable
+public class Assignment {
+    private String note;
+
+    @ManyToOne
+    @JoinColumn(name = "role_id")
+    private Role role;
+}
+"""),
+        SRC + "Member.java": _java("com.shop", """@Entity
+public class Member {
+    @Id private Long id;
+
+    @ElementCollection
+    @AssociationOverride(name = "value.role", joinColumns = @JoinColumn(name = "member_role_id"))
+    private java.util.Map<String, Assignment> assignments;
+}
+"""),
+    })
+    table = _models(tmp_path)["Member_assignments"]
+    assert "member_role_id" in _fields(table)
+    assert "role_id" not in _fields(table)
+    assert _fk(table, "member_role_id")[:3] == ("Role", "ForeignKey", "NO_ACTION")

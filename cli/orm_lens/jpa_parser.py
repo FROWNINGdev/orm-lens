@@ -1057,6 +1057,14 @@ class _Rel:
     primary: bool = False
 
 
+def _class_access(cls: _Class, default: str) -> str:
+    """The access an ``@Access`` on ``cls`` names, or ``default``."""
+    explicit = cls.ann("Access")
+    if explicit is None:
+        return default
+    return "property" if _enum(explicit.get("value")) == "PROPERTY" else "field"
+
+
 def _repeated(anns: list[_Ann], kind: str) -> list[_Ann]:
     """``@X`` annotations, given one by one or in their ``@Xs`` container."""
     out: list[_Ann] = []
@@ -1196,9 +1204,7 @@ class _Builder:
         annotations whichever way it is accessed (Keycloak's
         ``@Id @Access(PROPERTY) String id`` field), and wins over the member
         of the same name on the default side."""
-        explicit = cls.ann("Access")
-        if explicit is not None:
-            access = "property" if _enum(explicit.get("value")) == "PROPERTY" else "field"
+        access = _class_access(cls, access)
 
         def own_access(m: _Member) -> str | None:
             if not any(x.kind == "Access" for x in m.anns):
@@ -1452,6 +1458,14 @@ class _Builder:
                 line_number=e.line, nullable=False, primary_key=True,
             )
             col = t.add(_Col(logical, row))
+            if col.row is not row:
+                # The subclass maps the key column itself (read-only): it is the key all the same.
+                col.row.primary_key = True
+                col.row.nullable = False
+                words = [w for w in col.row.args.split(" ") if w and w != "UNIQUE"]
+                if words[:2] != ["NOT", "NULL"]:
+                    words[:0] = ["NOT", "NULL"]
+                col.row.args = " ".join(words)
             # Built after the subclass's own columns, put back in front.
             t.cols.remove(col)
             t.cols.insert(i, col)
@@ -1509,7 +1523,10 @@ class _Builder:
                 name = self.p.string(o.get("name"), attr.owner)
                 if name:
                     associations.setdefault(f"{full}.{name}", o)
-            # An embeddable takes the access of where it is embedded, unless it has an ``@Access`` of its own.
+            # An embeddable takes the access of the class it is embedded in
+            # (an entity, a mapped superclass or another embeddable), unless
+            # it has an ``@Access`` of its own.
+            access = _class_access(attr.owner, access)
             ident = embedded_id or attr.has("EmbeddedId") or (attr.has("Id") and not id_class)
             for c, mapping in self.chain(target):
                 if c is target or c.ann("MappedSuperclass") is not None or c.ann("Embeddable") is not None:
@@ -2005,18 +2022,24 @@ class _Builder:
         if target is not None and target.ann("Embeddable") is not None:
             holder = _Tbl(model, logical, naming, None)
             holder.cols = [_Col(r.name, r) for r in model.fields]
+            # ``value.city`` names the value's attribute in a map, ``city`` in other collections.
             overrides: dict[str, _Ann] = {}
             for o in _repeated(attr.anns, "AttributeOverride"):
                 key = self.p.string(o.get("name"), attr.owner)
                 if key:
                     overrides[re.sub(r"^value\.", "", key)] = o
-            # The value takes the access of its entity, unless it has an ``@Access`` of its own.
-            access = self.access(owner)
+            associations: dict[str, _Ann] = {}
+            for o in _repeated(attr.anns, "AssociationOverride"):
+                key = self.p.string(o.get("name"), attr.owner)
+                if key:
+                    associations[re.sub(r"^value\.", "", key)] = o
+            # The value takes the access of the class with the collection, unless it has an ``@Access`` of its own.
+            access = _class_access(attr.owner, self.access(owner))
             start = len(self.relations)
             for c, mapping in self.chain(target):
                 if c is target or c.ann("MappedSuperclass") is not None or c.ann("Embeddable") is not None:
                     for sub in self.own_attrs(c, mapping, access):
-                        self.attribute(holder, owner, sub, "", False, overrides, {}, True, False, False, access)
+                        self.attribute(holder, owner, sub, "", False, overrides, associations, True, False, False, access)
             # The value's own to-one keys (``@ManyToOne Role role``) are columns
             # of the collection table, built now that the other keys are done.
             added = self.relations[start:]
