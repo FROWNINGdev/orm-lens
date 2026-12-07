@@ -2196,7 +2196,16 @@ class _WorkspaceResolver:
         self.source_roots: list[Path] = []
         self._module_files_cache: dict[tuple[str, Path], list[Path]] = {}
 
-    def module_files(self, module: str, from_file: str) -> list[Path]:
+    def _excluded(self, path: Path) -> bool:
+        try:
+            rel = self._resolved(path).relative_to(self.root).as_posix()
+        except ValueError:
+            return False
+        return any(fnmatch(rel, pat) for pat in self.excludes)
+
+    def module_files(
+        self, module: str, from_file: str, fallback: bool = True
+    ) -> list[Path]:
         """:func:`_module_files`, plus a fallback for monorepo source folders.
 
         ``enterprise/backend/src`` importing ``core.models`` from
@@ -2206,7 +2215,7 @@ class _WorkspaceResolver:
         ``core.models``, and guessing between them would be wrong.
         """
         found = _module_files(module, from_file, self.root)
-        if module.startswith(".") or not self.source_roots:
+        if module.startswith(".") or not self.source_roots or not fallback:
             return found
         key = (module, Path(from_file).parent)
         if key not in self._module_files_cache:
@@ -2214,7 +2223,15 @@ class _WorkspaceResolver:
             if not any(c.is_file() for c in found):
                 parts = module.split(".")
                 candidates = (_candidate_files(src, parts) for src in self.source_roots)
-                matches = [c for c in candidates if any(f.is_file() for f in c)]
+                matches = [
+                    eligible
+                    for c in candidates
+                    if (
+                        eligible := [
+                            f for f in c if f.is_file() and not self._excluded(f)
+                        ]
+                    )
+                ]
                 if len(matches) == 1:
                     fallback = matches[0]
             self._module_files_cache[key] = fallback
@@ -2307,6 +2324,7 @@ class _WorkspaceResolver:
             return False, None
         defs, imports, non_models = entry.defs, entry.imports, entry.non_models
         *qual, name = base.split(".")
+        head_fallback = False
         if not qual:
             if name in defs:
                 return True, defs[name]
@@ -2333,10 +2351,11 @@ class _WorkspaceResolver:
                 module = head[0]
             else:
                 nested = ".".join((head[1], *qual[1:], name))
-                for candidate in self.module_files(head[0], str(path)):
+                for candidate in self.module_files(head[0], str(path), False):
                     found = self._lookup(candidate, nested, hops + 1)
                     if found[0]:
                         return found
+                head_fallback = True
                 module = _join_module(head[0], head[1])
             for part in qual[1:]:
                 module = _join_module(module, part)
@@ -2344,6 +2363,13 @@ class _WorkspaceResolver:
             found = self._lookup(candidate, name, hops + 1)
             if found[0]:
                 return found
+        if head_fallback:
+            # The head's source-folder fallback counts only once the
+            # qualified module itself has not been found.
+            for candidate in self.module_files(head[0], str(path)):
+                found = self._lookup(candidate, nested, hops + 1)
+                if found[0]:
+                    return found
         return False, None
 
     def lookup(

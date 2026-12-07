@@ -58,10 +58,10 @@ _EXTRA_FILES = {
 }
 
 
-def _export_job(files: dict[str, str]):
+def _export_job(files: dict[str, str], **kwargs):
     with tempfile.TemporaryDirectory() as tmp:
         _write(Path(tmp), files)
-        index = scan_workspace(tmp)
+        index = scan_workspace(tmp, **kwargs)
     return next(m for app in index.apps for m in app.models if m.name == "ExportJob")
 
 
@@ -138,6 +138,43 @@ class SiblingSourceFolderTest(unittest.TestCase):
             }
         )
         self.assertEqual(export.implicit_parent_links, set())
+
+    def test_qualified_module_is_tried_before_the_head_fallback(self) -> None:
+        # ``from core import models`` -> ``models.Job``: ``core.models`` exists
+        # in backend/src, so the premium ``core/__init__.py`` must not win.
+        other = CORE.replace("state", "flavor")
+        export = _export_job(
+            {
+                "backend/src/core/models.py": CORE,
+                "premium/src/core/__init__.py": "import core.models as models\n",
+                "premium/src/core/models.py": other,
+                "backend/src/extra/models.py": (
+                    "from core import models\n\n\n"
+                    "class ExportJob(models.Job):\n    pass\n"
+                ),
+            }
+        )
+        self.assertEqual(export.implicit_parent_links, {"job_ptr"})
+        self.assertEqual(
+            Path(export.implicit_parents[0].file_path).parts[-4:],
+            ("backend", "src", "core", "models.py"),
+        )
+
+    def test_excluded_match_does_not_block_the_fallback(self) -> None:
+        export = _export_job(
+            {
+                "backend/src/probe/models.py": "X = 1\n",
+                "backend/core/models.py": CORE,
+                "other/src/core/models.py": CORE,
+                **_EXTRA_FILES,
+            },
+            exclude_globs=["backend/core/*"],
+        )
+        self.assertEqual(export.implicit_parent_links, {"job_ptr"})
+        self.assertEqual(
+            Path(export.implicit_parents[0].file_path).parts[-4:],
+            ("other", "src", "core", "models.py"),
+        )
 
 
 if __name__ == "__main__":
