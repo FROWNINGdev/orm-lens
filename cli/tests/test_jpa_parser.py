@@ -928,3 +928,269 @@ def test_scan_workspace_and_diagram(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert '@Entity class Customer (table "customers")' in capsys.readouterr().out
     assert main(["describe", "customers_tags", "--path", str(tmp_path)]) == 0
     assert '@JoinTable "customers_tags" (Customer.tags)' in capsys.readouterr().out
+
+
+# -- review of #502 ----------------------------------------------------------
+
+
+def _java(package: str, body: str, imports: str = "import jakarta.persistence.*;\n") -> str:
+    return f"package {package};\n\n{imports}\n{body}"
+
+
+def test_normalized_model_names_do_not_collide(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        "src/main/java/a/b/Order.java": _java("a.b", "@Entity @Table(name = \"ab_orders\")\npublic class Order { @Id private Long id; }\n"),
+        "src/main/java/c/Order.java": _java("c", "@Entity @Table(name = \"c_orders\")\npublic class Order { @Id private Long id; }\n"),
+        "src/main/java/d/a_b_Order.java": _java("d", "@Entity\npublic class a_b_Order { @Id private Long id; }\n"),
+    })
+    names = [m.name for _, m in scan_jpa_models(tmp_path)[0]]
+    assert len(names) == len(set(names)) == 3
+    assert "a_b_Order" in names  # the class that is called that keeps the name
+
+
+def test_access_on_one_field_of_a_property_entity(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Person.java": _java("com.shop", """@Entity
+public class Person {
+    private Long id;
+
+    @Access(AccessType.FIELD)
+    @Column(name = "display_name")
+    private String name;
+
+    @Id
+    public Long getId() { return id; }
+
+    @Transient
+    public String getName() { return name; }
+}
+"""),
+    })
+    assert list(_fields(_models(tmp_path)["Person"])) == ["id", "display_name"]
+
+
+DERIVED = {
+    "pom.xml": HIBERNATE_POM,
+    SRC + "AEvent.java": _java("com.shop", """@Entity
+public class AEvent {
+    @Id private Long id;
+
+    @ManyToOne
+    private ZProfile profile;
+}
+"""),
+    SRC + "Account.java": _java("com.shop", "@Entity\npublic class Account { @Id private Long id; }\n"),
+    SRC + "ZProfile.java": _java("com.shop", """@Entity
+@Inheritance(strategy = InheritanceType.JOINED)
+public class ZProfile {
+    @Id
+    @OneToOne
+    private Account account;
+}
+"""),
+    SRC + "ZPremium.java": _java("com.shop", "@Entity\npublic class ZPremium extends ZProfile { private int level; }\n"),
+}
+
+
+def test_derived_primary_key_is_ready_for_the_keys_that_point_at_it(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, DERIVED))
+    assert list(_fields(models["ZProfile"])) == ["account_id"]
+    assert _fk(models["AEvent"], "profile_account_id")[:2] == ("ZProfile", "ForeignKey")
+    premium = models["ZPremium"]
+    assert list(_fields(premium)) == ["account_id", "level"]
+    assert _fk(premium, "account_id") == ("ZProfile", "OneToOneField", "NO_ACTION", ("account_id",), ("account_id",))
+
+
+MAPS_ID_CHAIN = {
+    "pom.xml": HIBERNATE_POM,
+    SRC + "Account.java": _java("com.shop", "@Entity\npublic class Account { @Id private Long id; }\n"),
+    SRC + "Detail.java": _java("com.shop", """@Entity
+public class Detail {
+    @Id private Long id;
+
+    @MapsId
+    @OneToOne
+    @JoinColumn(name = "profile_ref")
+    private Profile profile;
+}
+"""),
+    SRC + "Profile.java": _java("com.shop", """@Entity
+@Inheritance(strategy = InheritanceType.JOINED)
+public class Profile {
+    @Id private Long id;
+
+    @MapsId
+    @OneToOne
+    @JoinColumn(name = "account_id")
+    private Account account;
+}
+"""),
+    SRC + "VipProfile.java": _java("com.shop", "@Entity\npublic class VipProfile extends Profile { private int tier; }\n"),
+}
+
+
+def test_maps_id_chains_use_the_final_key(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, MAPS_ID_CHAIN))
+    assert list(_fields(models["Profile"])) == ["account_id"]
+    assert list(_fields(models["Detail"])) == ["profile_ref"]
+    assert _fk(models["Detail"], "profile_ref")[3:] == (("profile_ref",), ("account_id",))
+
+
+def test_joined_child_of_a_maps_id_root_uses_the_final_key(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, MAPS_ID_CHAIN))
+    vip = models["VipProfile"]
+    assert list(_fields(vip)) == ["account_id", "tier"]
+    assert _fk(vip, "account_id")[3:] == (("account_id",), ("account_id",))
+
+
+EMBED_ACCESS = {
+    "pom.xml": HIBERNATE_POM,
+    SRC + "Address.java": _java("com.shop", """@Embeddable
+public class Address {
+    private String streetValue;
+
+    public String getStreet() { return streetValue; }
+    public void setStreet(String s) { streetValue = s; }
+}
+"""),
+    SRC + "Shop.java": _java("com.shop", """@Entity
+public class Shop {
+    private Long id;
+    private Address address;
+    private java.util.Set<Address> branches;
+
+    @Id
+    public Long getId() { return id; }
+
+    @Embedded
+    public Address getAddress() { return address; }
+
+    @ElementCollection
+    public java.util.Set<Address> getBranches() { return branches; }
+}
+"""),
+}
+
+
+def test_embeddable_takes_the_access_of_its_entity(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, EMBED_ACCESS))
+    assert list(_fields(models["Shop"])) == ["id", "street"]
+    assert list(_fields(models["Shop_branches"])) == ["Shop_id", "street"]
+
+
+def test_override_constants_resolve_where_the_override_is(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Coded.java": _java("com.shop", """@MappedSuperclass
+public abstract class Coded {
+    @Id private Long id;
+    private String code;
+}
+"""),
+        SRC + "Country.java": _java("com.shop", """@Entity
+@AttributeOverride(name = "code", column = @Column(name = CODE_COL))
+public class Country extends Coded {
+    static final String CODE_COL = "iso_code";
+}
+"""),
+    })
+    assert list(_fields(_models(tmp_path)["Country"])) == ["id", "iso_code"]
+
+
+@pytest.mark.parametrize(
+    ("join_table", "owner", "inverse"),
+    [
+        ("@JoinTable(inverseForeignKey = @ForeignKey(ConstraintMode.NO_CONSTRAINT))", "NO_ACTION", None),
+        ("@JoinTable(foreignKey = @ForeignKey(ConstraintMode.NO_CONSTRAINT))", None, "NO_ACTION"),
+        ("@JoinTable(joinColumns = @JoinColumn(foreignKey = @ForeignKey(ConstraintMode.NO_CONSTRAINT)))",
+         None, "NO_ACTION"),
+    ],
+)
+def test_join_table_constraints_per_side(tmp_path: Path, join_table: str, owner: str | None, inverse: str | None) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Tag.java": _java("com.shop", "@Entity\npublic class Tag { @Id private Long id; }\n"),
+        SRC + "Post.java": _java("com.shop", f"""@Entity
+public class Post {{
+    @Id private Long id;
+
+    @ManyToMany
+    {join_table}
+    private java.util.Set<Tag> tags;
+}}
+"""),
+    })
+    table = _models(tmp_path)["Post_Tag"]
+    assert _fields(table)["Post_id"].on_delete == owner
+    assert _fields(table)["tags_id"].on_delete == inverse
+
+
+def test_collection_navigation_follows_a_renamed_table(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Tag.java": _java("com.shop", "@Entity\n@Table(schema = \"a\")\npublic class Tag { @Id private Long id; }\n"),
+        SRC + "Item.java": _java("com.shop", """@Entity
+public class Item {
+    @Id private Long id;
+
+    @ElementCollection
+    @CollectionTable(name = "Tag", schema = "b")
+    private java.util.Set<String> labels;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    assert models["Tag_join"].table_name == "b.Tag"
+    nav = next(r for r in models["Item"].relationships if r.name == "labels")
+    assert nav.target == "Tag_join"
+
+
+def test_many_to_one_inside_an_embeddable_collection(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", "@Entity\npublic class Role { @Id private Long id; }\n"),
+        SRC + "Assignment.java": _java("com.shop", """@Embeddable
+public class Assignment {
+    private String note;
+
+    @ManyToOne
+    @JoinColumn(name = "role_id")
+    private Role role;
+}
+"""),
+        SRC + "Member.java": _java("com.shop", """@Entity
+public class Member {
+    @Id private Long id;
+
+    @ElementCollection
+    private java.util.List<Assignment> assignments;
+}
+"""),
+    })
+    table = _models(tmp_path)["Member_assignments"]
+    assert list(_fields(table)) == ["Member_id", "note", "role_id"]
+    assert _fk(table, "role_id")[:3] == ("Role", "ForeignKey", "NO_ACTION")
+
+
+def test_access_on_a_field_keeps_its_mapping(tmp_path: Path) -> None:
+    # Keycloak: ``@Id @Access(PROPERTY)`` on the field of a field-access entity.
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Realm.java": _java("com.shop", """@Entity
+public class Realm {
+    @Id
+    @Column(name = "ID", length = 36)
+    @Access(AccessType.PROPERTY)
+    protected String id;
+
+    private String name;
+
+    public String getId() { return id; }
+}
+"""),
+    })
+    realm = _models(tmp_path)["Realm"]
+    assert list(_fields(realm)) == ["ID", "name"]
+    assert _row(realm, "ID")[3] is True

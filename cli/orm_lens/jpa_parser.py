@@ -1099,7 +1099,25 @@ class _Builder:
         """(table, attribute) -> its key row and whether ``@OnDelete`` set its policy."""
         self.mapped_by_cascades: list[tuple[_Class, str, str]] = []
         counts = Counter(c.name for c in self.entities)
-        self.names = {id(c): c.name if counts[c.name] == 1 else re.sub(r"\W+", "_", c.fqn) for c in self.entities}
+        # A class name used once is the model's name; the others take their
+        # full name, with a number when that is someone's name too.
+        self.names: dict[int, str] = {id(c): c.name for c in self.entities if counts[c.name] == 1}
+        used = set(self.names.values())
+        for c in self.entities:
+            if counts[c.name] == 1:
+                continue
+            base = re.sub(r"\W+", "_", c.fqn)
+            name, number = base, 2
+            while name in used:
+                name, number = f"{base}_{number}", number + 1
+            used.add(name)
+            self.names[id(c)] = name
+        self.declared: dict[int, _Class] = {}
+        """``@AttributeOverride`` -> the class it is written in, whose constants it uses."""
+        self.navigation: dict[int, ParsedRelationship] = {}
+        """Collection table -> the owner's navigation to it."""
+        self.joined: list[_Class] = []
+        """``JOINED`` subclasses whose key waits for their parent's."""
 
     # -- hierarchy --------------------------------------------------------
 
@@ -1172,29 +1190,47 @@ class _Builder:
         return "field"
 
     def own_attrs(self, cls: _Class, mapping: dict[str, str], access: str) -> list[_Attr]:
-        out = []
+        """The persistent attributes ``cls`` declares: its fields or its
+        getters, as ``access`` says, and the members of the other side that
+        carry an ``@Access`` of their own. Such a member is mapped by its own
+        annotations whichever way it is accessed (Keycloak's
+        ``@Id @Access(PROPERTY) String id`` field), and wins over the member
+        of the same name on the default side."""
         explicit = cls.ann("Access")
         if explicit is not None:
             access = "property" if _enum(explicit.get("value")) == "PROPERTY" else "field"
-        if access == "property":
-            for m in cls.methods:
-                if m.params or "static" in m.mods:
-                    continue
-                if m.name.startswith("get") and len(m.name) > 3:
-                    name = _decapitalize(m.name[3:])
-                elif m.name.startswith("is") and len(m.name) > 2 and m.type in ("boolean", "Boolean"):
-                    name = _decapitalize(m.name[2:])
-                else:
-                    continue
-                if m.type == "void" or any(a.kind == "Transient" for a in m.anns):
-                    continue
-                out.append(_Attr(name, self.subst(m.type, mapping), m.anns, m.line, cls))
-            return out
+
+        def own_access(m: _Member) -> str | None:
+            if not any(x.kind == "Access" for x in m.anns):
+                return None
+            return "property" if m.method else "field"
+
+        getters: list[_Attr] = []
+        for m in cls.methods:
+            if m.params or "static" in m.mods:
+                continue
+            if m.name.startswith("get") and len(m.name) > 3:
+                name = _decapitalize(m.name[3:])
+            elif m.name.startswith("is") and len(m.name) > 2 and m.type in ("boolean", "Boolean"):
+                name = _decapitalize(m.name[2:])
+            else:
+                continue
+            if m.type == "void" or any(a.kind == "Transient" for a in m.anns):
+                continue
+            if (own_access(m) or access) == "property":
+                getters.append(_Attr(name, self.subst(m.type, mapping), m.anns, m.line, cls))
+        fields: list[_Attr] = []
         for m in cls.fields:
             if "static" in m.mods or "transient" in m.mods or any(a.kind == "Transient" for a in m.anns):
                 continue
-            out.append(_Attr(m.name, self.subst(m.type, mapping), m.anns, m.line, cls))
-        return out
+            if (own_access(m) or access) == "field":
+                fields.append(_Attr(m.name, self.subst(m.type, mapping), m.anns, m.line, cls))
+        # The side ``@Access`` names on the attribute itself wins over the default one.
+        if access == "property":
+            moved = {a.name for a in fields}
+            return [a for a in getters if a.name not in moved] + fields
+        moved = {a.name for a in getters}
+        return [a for a in fields if a.name not in moved] + getters
 
     def segment(self, cls: _Class, access: str) -> list[_Attr]:
         """The attributes ``cls`` adds to what its parent entity has: its own
@@ -1218,6 +1254,7 @@ class _Builder:
                 name = self.p.string(o.get("name"), c)
                 if name:
                     out[name] = o
+                    self.declared[id(o)] = c
         return out
 
     # -- tables -----------------------------------------------------------
@@ -1249,11 +1286,9 @@ class _Builder:
         for t in self.unique_tables():
             if t.entity is not None:
                 self.table_constraints(t)
-        # Keys that become the primary key (``@MapsId``) first, so the keys
-        # that point at them find it.
-        self.relations.sort(key=lambda r: not r.attr.has("MapsId"))
+        self.primary_keys()
         for rel in self.relations:
-            if rel.kind in ("ManyToOne", "OneToOne"):
+            if rel.kind in ("ManyToOne", "OneToOne") and not self.derives_key(rel):
                 self.to_one(rel)
         for rel in self.relations:
             if rel.kind in ("OneToMany", "ManyToMany", "ElementCollection"):
@@ -1277,8 +1312,51 @@ class _Builder:
                 junction.name = f"{base}_join" if number == 1 else f"{base}_join_{number}"
                 number += 1
             taken.add(junction.name)
+            navigation = self.navigation.get(id(junction))
+            if navigation is not None:
+                navigation.target = junction.name
             models.append(junction)
         return models
+
+    @staticmethod
+    def derives_key(rel: _Rel) -> bool:
+        """A to-one key that is (part of) its table's primary key: ``@Id``
+        or ``@MapsId`` on the association."""
+        return rel.kind in ("ManyToOne", "OneToOne") and (rel.primary or rel.attr.has("MapsId"))
+
+    def primary_keys(self) -> None:
+        """Build the keys that make a primary key, and the keys of ``JOINED``
+        subclasses, each once the table it points at has its final primary
+        key, so that no key points at a column ``@MapsId`` later replaces."""
+        pending = [r for r in self.relations if self.derives_key(r)]
+        joined = list(self.joined)
+
+        def busy(t: _Tbl | None) -> bool:
+            return t is not None and (
+                any(r.table is t for r in pending) or any(self.table_of(e) is t for e in joined)
+            )
+
+        while pending or joined:
+            progress = False
+            for e in list(joined):
+                parent = self.parent_entity(e)
+                if not busy(self.table_of(parent) if parent else None):
+                    joined.remove(e)
+                    self.joined_key(e)
+                    progress = True
+            for rel in list(pending):
+                target = self.target(rel)
+                tt = self.table_of(target) if target is not None else None
+                if tt is rel.table or not busy(tt):
+                    pending.remove(rel)
+                    self.to_one(rel)
+                    progress = True
+            if not progress:
+                # Keys that wait on each other: built in the order read.
+                if joined:
+                    self.joined_key(joined.pop(0))
+                else:
+                    self.to_one(pending.pop(0))
 
     def unique_tables(self) -> list[_Tbl]:
         out: list[_Tbl] = []
@@ -1333,11 +1411,13 @@ class _Builder:
         else:
             attrs = self.segment(e, access)
         if strategy == "JOINED" and child:
-            self.joined_key(e, t)
+            self.joined.append(e)
         force_null = strategy == "SINGLE_TABLE" and child
         id_class = e.ann("IdClass") or next((c.ann("IdClass") for c, _ in self.chain(e) if c.ann("IdClass")), None)
         for attr in attrs:
-            self.attribute(t, e, attr, "", force_null, overrides, associations, False, False, id_class is not None)
+            self.attribute(
+                t, e, attr, "", force_null, overrides, associations, False, False, id_class is not None, access
+            )
         if not child and strategy == "SINGLE_TABLE":
             self.discriminator(e, t, required=any(self.root(o) is e and o is not e for o in self.entities))
         elif not child:
@@ -1350,12 +1430,14 @@ class _Builder:
         )):
             t.model.meta["inheritance"] = strategy
 
-    def joined_key(self, e: _Class, t: _Tbl) -> None:
+    def joined_key(self, e: _Class) -> None:
         """The primary key of a ``JOINED`` subclass: its parent's key columns,
-        named by ``@PrimaryKeyJoinColumn``, each a key to the parent's table."""
+        named by ``@PrimaryKeyJoinColumn``, each a key to the parent's table,
+        ahead of the subclass's own columns."""
+        t = self.table_of(e)
         parent = self.parent_entity(e)
         pt = self.table_of(parent) if parent else None
-        if pt is None or not pt.pk:
+        if t is None or pt is None or not pt.pk:
             return
         specs = _repeated(e.anns, "PrimaryKeyJoinColumn")
         rows: list[ParsedField] = []
@@ -1370,7 +1452,13 @@ class _Builder:
                 line_number=e.line, nullable=False, primary_key=True,
             )
             col = t.add(_Col(logical, row))
-            t.pk.append(col)
+            # Built after the subclass's own columns, put back in front.
+            t.cols.remove(col)
+            t.cols.insert(i, col)
+            t.model.fields.remove(col.row)
+            t.model.fields.insert(i, col.row)
+            if col not in t.pk:
+                t.pk.insert(i, col)
             rows.append(col.row)
         head = rows[0]
         head.is_relation = True
@@ -1395,7 +1483,7 @@ class _Builder:
 
     def attribute(
         self, t: _Tbl, e: _Class, attr: _Attr, path: str, force_null: bool, overrides: dict[str, _Ann],
-        associations: dict[str, _Ann], component: bool, embedded_id: bool, id_class: bool,
+        associations: dict[str, _Ann], component: bool, embedded_id: bool, id_class: bool, access: str = "field",
     ) -> None:
         if attr.has("hibernate.Formula", "hibernate.Any", "hibernate.ManyToAny"):
             return
@@ -1416,16 +1504,19 @@ class _Builder:
                 name = self.p.string(o.get("name"), attr.owner)
                 if name:
                     overrides.setdefault(f"{full}.{name}", o)
+                    self.declared.setdefault(id(o), attr.owner)
             for o in _repeated(attr.anns, "AssociationOverride"):
                 name = self.p.string(o.get("name"), attr.owner)
                 if name:
                     associations.setdefault(f"{full}.{name}", o)
-            access = "property" if any(m.anns for m in target.methods) and not any(m.anns for m in target.fields) else "field"
+            # An embeddable takes the access of where it is embedded, unless it has an ``@Access`` of its own.
             ident = embedded_id or attr.has("EmbeddedId") or (attr.has("Id") and not id_class)
             for c, mapping in self.chain(target):
                 if c is target or c.ann("MappedSuperclass") is not None or c.ann("Embeddable") is not None:
                     for sub in self.own_attrs(c, mapping, access):
-                        self.attribute(t, e, sub, f"{full}.", force_null, overrides, associations, True, ident, id_class)
+                        self.attribute(
+                            t, e, sub, f"{full}.", force_null, overrides, associations, True, ident, id_class, access
+                        )
             return
         base = _base_type(attr.type).rsplit(".", 1)[-1]
         typed = attr.has("Column", "Basic", "Convert", "Lob", "Enumerated", "hibernate.Type", "hibernate.JdbcTypeCode",
@@ -1439,9 +1530,11 @@ class _Builder:
         component: bool, embedded_id: bool, target: _Class | None,
     ) -> None:
         column = attr.ann("Column")
+        ctx = attr.owner
         if override is not None:
             column = next(iter(override.nested("column", "Column")), None)
-        ctx = attr.owner
+            # The override's constants are those of the class it is written in.
+            ctx = self.declared.get(id(override), attr.owner)
         logical = (self.p.string(column.get("name"), ctx) if column else None) or attr.name
         definition = self.p.string(column.get("columnDefinition"), ctx) if column else None
         java_type = _short_type(attr.type)
@@ -1487,7 +1580,7 @@ class _Builder:
             args.append(f"ENUM({(_enum(enumerated.get('value')) if enumerated else None) or 'ORDINAL'})")
         default = attr.ann("hibernate.ColumnDefault")
         if default is not None:
-            args.append(f"DEFAULT {self.p.string(default.get('value'), ctx) or default.get('value')}")
+            args.append(f"DEFAULT {self.p.string(default.get('value'), attr.owner) or default.get('value')}")
         row = ParsedField(
             name=t.naming.name(logical), type=shown, args=" ".join(args), is_relation=False,
             line_number=attr.line, nullable=nullable, primary_key=primary,
@@ -1757,7 +1850,6 @@ class _Builder:
         without ``mappedBy`` or ``@JoinColumn``."""
         attr, t = rel.attr, rel.table
         owner = t.entity or rel.entity
-        f = attr.owner.file
         spec = attr.ann("JoinTable")
         naming = t.naming
         logical = self.p.string(spec.get("name"), attr.owner) if spec else None
@@ -1776,12 +1868,22 @@ class _Builder:
         left = self.pairs(key_specs, inverse or self.entity_name(rel.entity), t, attr.owner)
         right = self.pairs(element_specs, attr.name, tt, attr.owner)
         model = self.collection_model(name, logical, schema, naming, rel, "joinTable")
-        constrained = not _no_constraint(key_specs, attr, f)
+
+        def unconstrained(specs: list[_Ann], key: str) -> bool:
+            # ``@ForeignKey(NO_CONSTRAINT)`` on that side's join columns, or
+            # ``foreignKey`` / ``inverseForeignKey`` of the ``@JoinTable``.
+            holders = [fk for s in specs for fk in s.nested("foreignKey", "ForeignKey")]
+            holders += spec.nested(key, "ForeignKey") if spec else []
+            return any(_enum(fk.get("value")) == "NO_CONSTRAINT" for fk in holders)
+
+        owner_side = not unconstrained(key_specs, "foreignKey")
+        # ``@NotFound`` concerns the target: the key to it has no constraint.
+        target_side = not unconstrained(element_specs, "inverseForeignKey") and not attr.has("hibernate.NotFound")
         given = self.on_delete(attr.anns)
-        key_rows = self.key_rows(model, left, t, attr, (given or "NO_ACTION") if constrained else None, False, naming)
+        key_rows = self.key_rows(model, left, t, attr, (given or "NO_ACTION") if owner_side else None, False, naming)
         # A one-to-many join table holds each target once.
         element_rows = self.key_rows(
-            model, right, tt, attr, "NO_ACTION" if constrained else None, rel.kind == "OneToMany", naming
+            model, right, tt, attr, "NO_ACTION" if target_side else None, rel.kind == "OneToMany", naming
         )
         index_rows = self.extra_columns(model, attr, naming)
         self.collection_key(model, attr, key_rows, index_rows, element_rows)
@@ -1886,12 +1988,13 @@ class _Builder:
         logical = (self.p.string(spec.get("name"), attr.owner) if spec else None) or f"{self.entity_name(owner)}_{attr.name}"
         schema = self.p.string(spec.get("schema"), attr.owner) if spec else None
         name = naming.name(logical)
-        t.model.relationships.append(
-            ParsedRelationship(name=attr.name, target=name, line_number=attr.line, lazy=None, collection=True)
-        )
+        navigation = ParsedRelationship(name=attr.name, target=name, line_number=attr.line, lazy=None, collection=True)
+        t.model.relationships.append(navigation)
         if not t.pk:
             return
         model = self.collection_model(name, logical, schema, naming, rel, "collectionTable")
+        # The table may be renamed when its name is taken; the navigation follows it.
+        self.navigation[id(model)] = navigation
         specs = spec.nested("joinColumns", "JoinColumn") if spec else []
         pairs = self.pairs(specs, self.entity_name(owner), t, attr.owner)
         policy = (self.on_delete(attr.anns) or "NO_ACTION") if not _no_constraint(specs, attr, f) else None
@@ -1907,9 +2010,20 @@ class _Builder:
                 key = self.p.string(o.get("name"), attr.owner)
                 if key:
                     overrides[re.sub(r"^value\.", "", key)] = o
+            # The value takes the access of its entity, unless it has an ``@Access`` of its own.
+            access = self.access(owner)
+            start = len(self.relations)
             for c, mapping in self.chain(target):
-                for sub in self.own_attrs(c, mapping, "field"):
-                    self.attribute(holder, owner, sub, "", False, overrides, {}, True, False, False)
+                if c is target or c.ann("MappedSuperclass") is not None or c.ann("Embeddable") is not None:
+                    for sub in self.own_attrs(c, mapping, access):
+                        self.attribute(holder, owner, sub, "", False, overrides, {}, True, False, False, access)
+            # The value's own to-one keys (``@ManyToOne Role role``) are columns
+            # of the collection table, built now that the other keys are done.
+            added = self.relations[start:]
+            del self.relations[start:]
+            for sub_rel in added:
+                if sub_rel.kind in ("ManyToOne", "OneToOne"):
+                    self.to_one(sub_rel)
         else:
             column = attr.ann("Column")
             value = (self.p.string(column.get("name"), attr.owner) if column else None) or attr.name
