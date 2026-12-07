@@ -196,6 +196,10 @@ _ImportMap = dict[str, tuple[str, Optional[str]]]
 # stored None, which means the name is bound and is not structural.
 _UNBOUND: Any = object()
 
+# ``operations`` as read from a class body that has not bound the name.
+# That read is the module-level list. A class-local list is an ``id``.
+_MODULE_OPERATIONS: Any = object()
+
 
 def _django_migration_module(module: str) -> bool:
     """True for ``django.db.migrations`` and the modules under it."""
@@ -564,17 +568,20 @@ def _imported_class(
     return module, name
 
 
+def _names_bound_by(node: ast.stmt) -> list[str]:
+    """Names ``node`` binds in the module or class namespace."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.ImportFrom):
+        return [alias.asname or alias.name for alias in node.names if alias.name != "*"]
+    if isinstance(node, ast.Import):
+        return [alias.asname or alias.name.split(".")[0] for alias in node.names]
+    return _rebound_names(node)
+
+
 def _statement_binds(node: ast.stmt, name: str) -> bool:
     """Whether ``node`` binds ``name`` in the module namespace."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return node.name == name
-    if isinstance(node, ast.ImportFrom):
-        return any(
-            alias.name != "*" and (alias.asname or alias.name) == name for alias in node.names
-        )
-    if isinstance(node, ast.Import):
-        return any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names)
-    return name in _rebound_names(node)
+    return name in _names_bound_by(node)
 
 
 def _established_binding(tree: ast.Module | None, name: str) -> Any:
@@ -594,6 +601,19 @@ def _established_binding(tree: ast.Module | None, name: str) -> Any:
             prior = ops.get(name, _UNBOUND)
         _bind_statement(stmt, ops, imports)
     return prior
+
+
+def _import_statement(tree: ast.Module, module: str, name: str | None) -> ast.stmt | None:
+    """The executed ``from module import name`` in ``tree``, if there is one."""
+    for stmt in _executed_statements(tree.body):
+        if not isinstance(stmt, ast.ImportFrom):
+            continue
+        spelled = "." * stmt.level + (stmt.module or "")
+        if spelled != module:
+            continue
+        if name is None or any(alias.name == name for alias in stmt.names):
+            return stmt
+    return None
 
 
 class _HelperModules:
@@ -618,6 +638,10 @@ class _HelperModules:
         # A back edge into one of them sees the binding already executed,
         # not the import that has not finished.
         self._initializing: set[Path] = set()
+        # ``(file, module, imported name)`` for the import each initializing
+        # file is currently executing. A back edge reads bindings from before
+        # that statement. The innermost suspension is last.
+        self._suspending: list[tuple[Path, str, str | None]] = []
         # ``(operation, bound)``. ``bound`` is true when one or more project
         # modules bind the name, including a class that is not structural.
         self._found: dict[tuple[str, str, Path], tuple[str | None, bool]] = {}
@@ -686,11 +710,13 @@ class _HelperModules:
         key = (module, name, resolved.parent)
         if key in self._resolving:
             return (None, True)
-        # A hit while some module is still initializing may be the other
+        # A hit for the module that is still initializing may be the other
         # side of that import. The binding seen mid-import and the export
-        # the module has once it finishes must not share an entry, or
-        # whichever was read first is reused for the other.
-        if key in self._found and not self._initializing:
+        # that module has once it finishes must not share an entry.
+        # Initialization of some other file must not bypass the cache: a
+        # completed export, such as the class a circular import captured,
+        # stays the answer for a later import of the same name.
+        if key in self._found and not self._imports_initializing(module, name, resolved):
             return self._found[key]
         self._resolving.add(key)
         try:
@@ -706,13 +732,15 @@ class _HelperModules:
                     continue
                 seen.add(real)
                 value = ops[name]
-                if real in self._initializing and isinstance(value, _Imported):
-                    # The import that re-exports ``name`` has not finished.
-                    # Python sees whatever this module already bound. A name
-                    # nothing has bound yet stays unresolved. This answer is
-                    # not the export the module has after that import.
+                if real in self._initializing:
+                    # The import that suspended this module is still running.
+                    # Python sees the bindings from before that statement,
+                    # including a class that a later assignment replaces.
+                    # The finished export is a different answer and is not
+                    # written over this one. A name nothing has bound yet
+                    # stays unresolved.
                     partial = True
-                    established = _established_binding(self._trees.get(real), name)
+                    established = self._binding_at_suspension(real, name)
                     if established is _UNBOUND:
                         matches.append(None)
                         continue
@@ -727,6 +755,47 @@ class _HelperModules:
             return found
         finally:
             self._resolving.discard(key)
+
+    def _imports_initializing(self, module: str, name: str, from_file: Path) -> bool:
+        """Whether this import names a file that is still initializing.
+
+        A candidate that does not bind ``name`` is not the module being
+        read. ``b/__init__.py`` sitting beside ``b.py`` must not discard a
+        cached export of ``b.py``.
+        """
+        if not self._initializing:
+            return False
+        for candidate in _module_files(module, str(from_file), self.root):
+            if candidate.resolve() not in self._initializing:
+                continue
+            ops = self._module_ops(candidate)
+            if ops is not None and name in ops:
+                return True
+        return False
+
+    def _binding_at_suspension(self, path: Path, name: str) -> Any:
+        """The binding of ``name`` when ``path``'s current import suspended it.
+
+        That is the binding already executed, not the last assignment in the
+        file and not the export the file has after the import returns.
+        ``_UNBOUND`` when nothing has bound the name yet.
+        """
+        tree = self._trees.get(path)
+        module: str | None = None
+        imported: str | None = None
+        for token, mod, imp in reversed(self._suspending):
+            if token == path:
+                module, imported = mod, imp
+                break
+        if tree is None or module is None:
+            return _established_binding(tree, name)
+        stmt = _import_statement(tree, module, imported)
+        if stmt is None:
+            return _established_binding(tree, name)
+        found = _bindings_before(tree, stmt)
+        if found is None:
+            return _UNBOUND
+        return found[0].get(name, _UNBOUND)
 
     def _stored_operation(self, value: _OpBinding, from_file: Path) -> str | None:
         """Resolve one helper binding to a structural operation, or ``None``."""
@@ -750,14 +819,20 @@ class _HelperModules:
         token = from_file.resolve()
         # A helper we have parsed is mid-import. A migration that subclasses
         # an imported base is not a partial module, so it is not tracked.
+        # Re-entering a file that is already suspended must not drop it from
+        # ``_initializing`` when the inner import returns.
         track = self._trees.get(token) is not None
+        started = track and token not in self._initializing
         if track:
             self._initializing.add(token)
+            self._suspending.append((token, binding.module, binding.name))
         try:
             return self.operation(binding.module, binding.name, from_file)
         finally:
             if track:
-                self._initializing.discard(token)
+                self._suspending.pop()
+                if started:
+                    self._initializing.discard(token)
 
 
 def _arg_node(call: ast.Call, op: str | None, name: str) -> ast.expr | None:
@@ -827,7 +902,8 @@ def _body_lists(
 ) -> dict[str, _ListBinding]:
     """Resolvable ``NAME = [...]`` bindings visible in a body, by name.
 
-    With ``before``, only the bindings made before that statement. Python
+    With ``before``, only the bindings made before that statement, including
+    a list in an executed branch the statement is nested in. Python
     evaluates the right-hand side where it is written, so ``state_operations=
     STATE`` keeps the list ``STATE`` named at that point: a later ``STATE = []``
     (bound to keep the list away from the next migration) is not what the
@@ -841,7 +917,7 @@ def _body_lists(
     ``tree`` supplies the operation bindings in force at each assignment.
     """
     lists: dict[str, _ListBinding] = dict(base or {})
-    for node in body:
+    for node in _executed_statements(body):
         if node is before:
             break
         if isinstance(node, ast.Assign):
@@ -879,16 +955,126 @@ def _body_lists(
     return lists
 
 
-def _shadowed_operation_stmts(body: list[ast.stmt]) -> set[int]:
-    """``operations`` assignments replaced by a later one that does run.
+def _simple_name_assignment(stmt: ast.stmt) -> tuple[list[str], ast.expr] | None:
+    """``name = ...`` or ``a = b = ...`` when every target is a plain name."""
+    if isinstance(stmt, ast.Assign):
+        names = [target.id for target in stmt.targets if isinstance(target, ast.Name)]
+        if names and len(names) == len(stmt.targets):
+            return names, stmt.value
+        return None
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and stmt.value is not None
+        and isinstance(stmt.target, ast.Name)
+    ):
+        return [stmt.target.id], stmt.value
+    return None
 
-    Python keeps the last assignment on the path that runs. Only statements
-    ``_executed_statements`` yields are known to run, so a later assignment
-    under a non-constant condition does not retire the earlier list. An
-    assignment under ``if False`` is not in that list.
+
+def _executed_list_bindings(
+    body: list[ast.stmt], *, module_operations: bool = False
+) -> tuple[dict[str, Any], set[int]]:
+    """List identity each name holds after the statements that run.
+
+    A list literal's identity is the assignment that built it. A name copies
+    the identity the right-hand side already has, so ``SAVED = operations``
+    keeps that list. ``None`` is a value that is not one of those lists. An
+    augmented assignment keeps the list it mutates. With ``module_operations``,
+    a class body that has not bound ``operations`` reads the module-level
+    list. The set is every literal assigned to ``operations`` along the way.
     """
-    bound = [stmt for stmt in _executed_statements(body) if _statement_binds(stmt, "operations")]
-    return {id(stmt) for stmt in bound[:-1]}
+    bindings: dict[str, Any] = {}
+    literals: set[int] = set()
+    for stmt in _executed_statements(body):
+        if isinstance(stmt, ast.AugAssign):
+            continue
+        simple = _simple_name_assignment(stmt)
+        if simple is not None:
+            names, value = simple
+            if isinstance(value, (ast.List, ast.Tuple)):
+                bound: Any = id(stmt)
+            elif isinstance(value, ast.Name):
+                if value.id in bindings:
+                    bound = bindings[value.id]
+                elif module_operations and value.id == "operations":
+                    bound = _MODULE_OPERATIONS
+                else:
+                    bound = None
+            else:
+                bound = None
+            for name in names:
+                bindings[name] = bound
+            if "operations" in names and isinstance(value, (ast.List, ast.Tuple)):
+                literals.add(id(stmt))
+            continue
+        for name in _names_bound_by(stmt):
+            bindings[name] = None
+    return bindings, literals
+
+
+def _shadowed_operation_stmts(body: list[ast.stmt]) -> set[int]:
+    """``operations`` literals replaced by a later value that does run.
+
+    Python keeps the list the last executed assignment still refers to.
+    ``operations += ...`` mutates that list, and so does an assignment whose
+    value is the list (``operations = operations``, or ``operations = SAVED``
+    after ``SAVED = operations``). Those do not retire the literal. A later
+    literal does. A non-constant condition is not known to run, and an
+    assignment under ``if False`` is not in the executed statements.
+    """
+    bindings, literals = _executed_list_bindings(body)
+    final = bindings.get("operations")
+    if isinstance(final, int):
+        literals.discard(final)
+    return literals
+
+
+def _class_executing(tree: ast.AST, node: ast.stmt) -> ast.ClassDef | None:
+    """The class whose executed body contains ``node``.
+
+    ``_executed_statements`` does not enter a nested class, so the assignment
+    matches only the class that runs it, including an ``if True`` branch.
+    """
+    for cls in ast.walk(tree):
+        if isinstance(cls, ast.ClassDef) and any(
+            stmt is node for stmt in _executed_statements(cls.body)
+        ):
+            return cls
+    return None
+
+
+def _module_scope_ids(tree: ast.AST) -> set[int]:
+    """Statements at module scope, including those nested in ``if``."""
+    if not isinstance(tree, ast.Module):
+        return set()
+    found: set[int] = set()
+
+    def walk(body: list[ast.stmt]) -> None:
+        for node in body:
+            found.add(id(node))
+            if isinstance(node, ast.If):
+                walk(node.body)
+                walk(node.orelse)
+
+    walk(tree.body)
+    return found
+
+
+def _migration_binds_module_operations(tree: ast.AST) -> bool:
+    """Whether ``class Migration`` sets ``operations`` to the module list.
+
+    ``operations = operations`` does, when the class has not already bound
+    the name. A literal on the class does not: Django runs the attribute.
+    """
+    if not isinstance(tree, ast.Module):
+        return False
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name != "Migration":
+            continue
+        bindings, _literals = _executed_list_bindings(node.body, module_operations=True)
+        if bindings.get("operations") is _MODULE_OPERATIONS:
+            return True
+    return False
 
 
 def _shadowed_operations(tree: ast.AST) -> set[int]:
@@ -975,17 +1161,23 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
     the instance already stored; a name rebound before it is what the call
     runs. A named list passed into a wrapper is the list visible where it is
     read: module names as of the class statement, or as of the assignment
-    itself when ``operations`` is set at module scope. A later assignment of
-    that name is a different object.
+    itself when the class binds the module-level ``operations`` list. A later
+    assignment of that name is a different object.
 
-    A body that assigns ``operations`` more than once on the path that runs
-    keeps the last of those assignments. An assignment in a constant-false
-    branch is skipped. Helper modules keep their final bindings separately.
+    A module-level ``operations`` list counts only when ``class Migration``
+    binds that name (``operations = operations``). Django runs the class
+    attribute, so a list the class never reads is not replayed. A body that
+    assigns ``operations`` more than once on the path that runs keeps the
+    list the last of those assignments still refers to. An assignment in a
+    constant-false branch is skipped. Helper modules keep their final
+    bindings separately.
     """
     out: list[tuple[ast.Call, _OpMap, _ImportMap]] = []
     module = tree if isinstance(tree, ast.Module) else None
     body = getattr(tree, "body", [])
     shadowed = _shadowed_operations(tree)
+    module_level = _module_scope_ids(tree)
+    use_module_operations = _migration_binds_module_operations(tree)
     for node in ast.walk(tree):
         if id(node) in shadowed:
             continue
@@ -1000,6 +1192,10 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
             continue
         if not isinstance(node.value, (ast.List, ast.Tuple)):
             continue
+        # Django runs ``Migration.operations``. A module-level list counts
+        # only when the class binds that name.
+        if id(node) in module_level and not use_module_operations:
+            continue
         # Django's own docs put shared lists on the ``Migration`` class, where
         # the name is only bound inside that class body — so class bindings
         # shadow (and extend) the module-level ones for this assignment. Only
@@ -1007,13 +1203,13 @@ def _operations(tree: ast.AST) -> list[tuple[ast.Call, _OpMap, _ImportMap]]:
         # object by then, and the wrapper keeps the one it was given.
         # Module names are those in force at this read, not the last
         # assignment in the file. Inside a class, that moment is the class
-        # statement; at module scope it is this assignment.
+        # statement, including an assignment in a branch the class executes;
+        # at module scope it is this assignment.
         constants = _body_lists(body, before=node, tree=module)
-        for cls in ast.walk(tree):
-            if isinstance(cls, ast.ClassDef) and any(stmt is node for stmt in cls.body):
-                outer = _body_lists(body, before=cls, tree=module)
-                constants = _body_lists(cls.body, before=node, base=outer, tree=module)
-                break
+        cls = _class_executing(tree, node)
+        if cls is not None:
+            outer = _body_lists(body, before=cls, tree=module)
+            constants = _body_lists(cls.body, before=node, base=outer, tree=module)
         if module is not None:
             found = _bindings_before(module, node)
             if found is None:

@@ -916,6 +916,91 @@ class ReplayTest(unittest.TestCase):
                 self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
                 self.assertEqual([d.missing_in_models for d in report.drifted], [[]])
 
+    def test_state_list_in_an_executed_class_branch_is_replayed(self) -> None:
+        # Shadowing keeps the ``operations`` assignment inside ``if True``.
+        # That statement is not a direct child of the class, but STATE was
+        # bound on the class before the branch. ``STATE = []`` after the
+        # branch is a different list and must not drop note.
+        (self.migrations / "0001_initial.py").write_text(
+            HEADER
+            + "class Migration(migrations.Migration):\n"
+            + "    dependencies = []\n"
+            + "    STATE = [\n"
+            + '        migrations.AddField(model_name="post", name="note", field=None),\n'
+            + "    ]\n"
+            + "    operations = [\n"
+            + "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
+            + "    ]\n"
+            + "    if True:\n"
+            + "        operations = [\n"
+            + "            migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
+            + "        ]\n"
+            + "    STATE = []\n",
+            encoding="utf-8",
+        )
+        state, replayed = replay_app(self.migrations)
+        self.assertEqual(replayed, 1)
+        self.assertEqual(state, {"post": {"note"}})
+
+    def test_in_place_and_aliased_operations_keep_the_earlier_list(self) -> None:
+        # ``operations += ...`` mutates the list already built, and
+        # ``operations = operations`` / ``SAVED = operations`` then
+        # ``operations = SAVED`` keep that same list. A later literal
+        # replaces it, so only the new model is created.
+        create = '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n'
+        other = '        migrations.CreateModel(name="Other", fields=[("title", None)]),\n'
+        augmented = (
+            "class Migration(migrations.Migration):\n"
+            "    dependencies = []\n"
+            "    operations = [\n"
+            f"{create}"
+            "    ]\n"
+            "    operations += [\n"
+            '        migrations.AddField(model_name="post", name="note", field=None),\n'
+            "    ]\n"
+        )
+        same = (
+            "class Migration(migrations.Migration):\n"
+            "    dependencies = []\n"
+            "    operations = [\n"
+            f"{create}"
+            "    ]\n"
+            "    operations = operations\n"
+        )
+        saved = (
+            "class Migration(migrations.Migration):\n"
+            "    dependencies = []\n"
+            "    operations = [\n"
+            f"{create}"
+            "    ]\n"
+            "    SAVED = operations\n"
+            "    operations = SAVED\n"
+        )
+        replaced = (
+            "class Migration(migrations.Migration):\n"
+            "    dependencies = []\n"
+            "    operations = [\n"
+            f"{create}"
+            "    ]\n"
+            "    operations = [\n"
+            f"{other}"
+            "    ]\n"
+        )
+        cases = (
+            ("augmented", augmented, {"post": {"title"}}),
+            ("same", same, {"post": {"title"}}),
+            ("saved", saved, {"post": {"title"}}),
+            ("replaced", replaced, {"other": {"title"}}),
+        )
+        for label, body, expected in cases:
+            with self.subTest(label=label):
+                (self.migrations / "0001_initial.py").write_text(
+                    HEADER + body, encoding="utf-8"
+                )
+                state, replayed = replay_app(self.migrations)
+                self.assertEqual(replayed, 1)
+                self.assertEqual(state, expected)
+
     def test_circular_reexport_uses_the_binding_already_defined(self) -> None:
         # a defines Op, then re-exports it through b, while b imports Op
         # from a. Python binds b to the class a has already executed. A
@@ -989,6 +1074,84 @@ class ReplayTest(unittest.TestCase):
                 state, replayed = replay_app(self.migrations)
                 self.assertEqual(replayed, 2)
                 self.assertEqual(state, {"post": {"title", "extra"}})
+
+    def test_unrelated_import_keeps_a_captured_helper_export(self) -> None:
+        # a.Other is the AddField class b captured. d imports that same
+        # export. Loading d must not re-read a.Op's finished RemoveField
+        # over b.Other. A direct use of a.Op still removes.
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "a.py").write_text(
+            HEADER
+            + "class Op(migrations.AddField):\n"
+            + "    pass\n"
+            + "from .b import Other\n"
+            + "from django.db.migrations import RemoveField as Op\n",
+            encoding="utf-8",
+        )
+        (helpers / "b.py").write_text(HEADER + "from .a import Op as Other\n", encoding="utf-8")
+        (helpers / "d.py").write_text(HEADER + "from .b import Other\n", encoding="utf-8")
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        (self.migrations / "0002_note.py").write_text(
+            HEADER
+            + "from helpers.a import Other as Captured\n"
+            + "from helpers.d import Other as Again\n"
+            + "from helpers.a import Op as Finished\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    operations = [\n"
+            + '        Captured(model_name="post", name="extra", field=None),\n'
+            + '        Again(model_name="post", name="kept", field=None),\n'
+            + '        migrations.AddField(model_name="post", name="ghost", field=None),\n'
+            + '        Finished(model_name="post", name="ghost", field=None),\n'
+            + "    ]\n",
+            encoding="utf-8",
+        )
+        state, replayed = replay_app(self.migrations)
+        self.assertEqual(replayed, 2)
+        self.assertEqual(state, {"post": {"title", "extra", "kept"}})
+
+    def test_assignment_after_circular_import_keeps_the_captured_class(self) -> None:
+        # a defines Op, imports b while that class is current, then assigns
+        # Op = migrations.RemoveField. b captured the class. The final
+        # binding is an operation, not an import, and the back edge still
+        # has to replay the class. The finished Op removes.
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "a.py").write_text(
+            HEADER
+            + "class Op(migrations.AddField):\n"
+            + "    pass\n"
+            + "from .b import Other\n"
+            + "Op = migrations.RemoveField\n",
+            encoding="utf-8",
+        )
+        (helpers / "b.py").write_text(HEADER + "from .a import Op as Other\n", encoding="utf-8")
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        (self.migrations / "0002_note.py").write_text(
+            HEADER
+            + "from helpers.a import Other\n"
+            + "from helpers.a import Op as Finished\n\n\n"
+            + "class Migration(migrations.Migration):\n"
+            + '    dependencies = [("blog", "0001_initial")]\n'
+            + "    operations = [\n"
+            + '        Other(model_name="post", name="extra", field=None),\n'
+            + '        migrations.AddField(model_name="post", name="ghost", field=None),\n'
+            + '        Finished(model_name="post", name="ghost", field=None),\n'
+            + "    ]\n",
+            encoding="utf-8",
+        )
+        state, replayed = replay_app(self.migrations)
+        self.assertEqual(replayed, 2)
+        self.assertEqual(state, {"post": {"title", "extra"}})
 
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(
@@ -1321,9 +1484,11 @@ class ReplayTest(unittest.TestCase):
     def test_state_list_is_the_one_visible_where_it_is_read(self) -> None:
         # The wrapper keeps the list it was given. ``STATE = []`` after the
         # class is a different list, and a no-op Op assigned that late is
-        # not the callable already stored in the first list. The same holds
-        # for a module-level ``operations`` list. A rebinding that runs
-        # before the class is the list the class reads.
+        # not the callable already stored in the first list. A module-level
+        # ``operations`` list runs only when the class binds that name
+        # (``operations = operations``); ``operations = []`` leaves note
+        # unmigrated. A rebinding that runs before the class is the list
+        # the class reads.
         self._write(
             "0001_initial.py",
             '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
@@ -1366,9 +1531,22 @@ class ReplayTest(unittest.TestCase):
             "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
             "    ]\n"
         )
+        bound = (
+            "STATE = [\n"
+            '    migrations.AddField(model_name="post", name="note", field=None),\n'
+            "]\n\n\n"
+            "operations = [\n"
+            "    migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
+            "]\n\n\n"
+            "STATE = []\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    operations = operations\n"
+        )
         cases = (
             ("class", late_class, []),
-            ("module", late_module, []),
+            ("module", late_module, [["note"]]),
+            ("bound", bound, []),
             ("before-class", early, [["note"]]),
         )
         for label, source, missing in cases:
