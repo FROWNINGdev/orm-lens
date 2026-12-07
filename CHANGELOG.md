@@ -91,6 +91,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
   differ on multi-valued relations.
 
+- **Rule pages DOL011, DOL013, DOL014 and DOL015 corrected in every language.**
+  They now say that a call split across lines is not checked. DOL014 notes
+  that PostgreSQL accepts a `CharField` without `max_length` since Django 4.2,
+  and DOL015 that the admin form does enforce a `TextField` limit while SQLite
+  does not enforce `varchar(n)`. The Vietnamese rule index listed rules that
+  don't exist: it now matches the pages, DOL021 is retranslated, and five
+  Vietnamese pages that described other rules are removed.
+
 - **SARIF help links for Alembic rules.** They pointed at anchors in
   `docs/rules/migrations.md` that do not exist; they now open
   `docs/rules/alembic.md`.

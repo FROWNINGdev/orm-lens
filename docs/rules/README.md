@@ -1,8 +1,8 @@
 # Rule reference
 
 🌐 [Italiano](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/it/README.md) — queryset and model rules (`DOL001`–`DOL008`, `DOL011`–`DOL015`)
-🌐 [Tiếng Việt](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/vi/README.md) — queryset rules (`DOL001`–`DOL007`)
-🌐 [Español](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/es/README.md) — index for the queryset rules (`DOL001`–`DOL008`)
+🌐 [Tiếng Việt](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/vi/README.md) — queryset, model and datetime rules (`DOL001`–`DOL007`, `DOL011`–`DOL015`, `DOL021`)
+🌐 [Español](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/es/README.md) — queryset and model rules (`DOL001`–`DOL008`, `DOL011`–`DOL015`)
 🌐 [简体中文](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/i18n/rules/zh/README.md) — queryset and datetime rules (`DOL001`–`DOL007`, `DOL021`–`DOL022`)
 
 ORM Lens ships two rule surfaces:
