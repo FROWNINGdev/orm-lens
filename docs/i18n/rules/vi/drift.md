@@ -4,7 +4,9 @@
 
 Django có thể kiểm tra điều này bằng `makemigrations --check`. Lệnh đó cần một mô-đun settings hoạt động, một danh sách ứng dụng có thể nạp và toàn bộ thư viện bên thứ ba đã cài đặt. Với một bản sao mới lấy về, một môi trường ảo bị lỗi hoặc một tác vụ CI chủ động không khởi động dự án, ta không thể kiểm tra đúng lúc việc sửa lỗi còn ít tốn công.
 
-ORM Lens kiểm tra trực tiếp từ mã nguồn. Trong mỗi ứng dụng, công cụ tái hiện các migration theo thứ tự phụ thuộc. Nếu nhiều migration có thể được tái hiện ở cùng một bước, công cụ sắp xếp theo tiền tố số, sau đó theo tên tệp. Các thao tác `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` và `RenameModel` xác định trạng thái của model và các trường để đối chiếu với `models.py`.
+ORM Lens kiểm tra trực tiếp từ mã nguồn. Trong mỗi ứng dụng, công cụ tái hiện các migration theo những quan hệ phụ thuộc mà phân tích tĩnh đọc được. Nếu nhiều migration có thể được tái hiện ở cùng một bước, công cụ sắp xếp theo tiền tố số, sau đó theo tên tệp. Các thao tác `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` và `RenameModel` xác định trạng thái của model và các trường để đối chiếu với `models.py`.
+
+Phân tích tĩnh bỏ qua danh sách phụ thuộc được gán qua biến, chẳng hạn `dependencies = DEPS`. Điều này có thể làm sai thứ tự tái hiện và khiến một trường đã có migration bị báo thiếu. Nếu kết quả sai lệch khác với dự kiến, hãy đối chiếu thứ tự tái hiện với thứ tự migration của Django.
 
 Công cụ bỏ qua `AlterField` vì thao tác này chỉ đổi kiểu hoặc tùy chọn của cột. Nó không đổi việc một trường có tồn tại hay không và không thể gây ra kiểu sai lệch mà lệnh này tìm.
 

@@ -4,7 +4,9 @@
 
 Django already answers it with `makemigrations --check`. That needs a working settings module, an importable app registry, and every third-party dependency installed. On a cold clone, a broken venv, or a CI job that deliberately does not boot the project, the answer is unavailable exactly when acting on it would be cheapest.
 
-ORM Lens checks this from source. Within each app, it replays migrations in dependency order. Among migrations ready to replay, it sorts by numeric prefix and then by filename. It uses `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` and `RenameModel` to build the model and field state it compares with `models.py`.
+ORM Lens checks this from source. Within each app, it follows the migration dependencies it can read statically. Among migrations ready to replay, it sorts by numeric prefix and then by filename. It uses `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` and `RenameModel` to build the model and field state it compares with `models.py`.
+
+A dependency list assigned through a variable, such as `dependencies = DEPS`, is skipped during static parsing. This can change replay order and make a migrated field appear missing. If a drift result is unexpected, check the replay order against Django's migration order.
 
 `AlterField` is not replayed: it changes a column's type or options, never whether the field exists, so it cannot produce drift in this sense.
 
