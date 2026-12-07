@@ -2607,7 +2607,7 @@ class _WorkspaceResolver:
 def _is_model_def(
     model: ParsedModel,
     resolver: _WorkspaceResolver,
-    seen: frozenset[tuple[str, str]] = frozenset(),
+    seen: frozenset[tuple[str, str, int]] = frozenset(),
 ) -> bool:
     """Does this class reach a model root through its own imports?
 
