@@ -1035,6 +1035,7 @@ def test_maps_id_chains_use_the_final_key(tmp_path: Path) -> None:
     models = _models(_write(tmp_path, MAPS_ID_CHAIN))
     assert list(_fields(models["Profile"])) == ["account_id"]
     assert list(_fields(models["Detail"])) == ["profile_ref"]
+    assert _fk(models["Detail"], "profile_ref")[0] == "Profile"
     assert _fk(models["Detail"], "profile_ref")[3:] == (("profile_ref",), ("account_id",))
 
 
@@ -1042,6 +1043,7 @@ def test_joined_child_of_a_maps_id_root_uses_the_final_key(tmp_path: Path) -> No
     models = _models(_write(tmp_path, MAPS_ID_CHAIN))
     vip = models["VipProfile"]
     assert list(_fields(vip)) == ["account_id", "tier"]
+    assert _fk(vip, "account_id")[0] == "Profile"
     assert _fk(vip, "account_id")[3:] == (("account_id",), ("account_id",))
 
 
@@ -1081,20 +1083,23 @@ def test_embeddable_takes_the_access_of_its_entity(tmp_path: Path) -> None:
 
 
 def test_override_constants_resolve_where_the_override_is(tmp_path: Path) -> None:
+    # ``CODE_COL`` is in scope in Country.java through its static import,
+    # not in Coded.java, which declares the attribute.
     _write(tmp_path, {
         "pom.xml": HIBERNATE_POM,
-        SRC + "Coded.java": _java("com.shop", """@MappedSuperclass
+        "src/main/java/com/base/Coded.java": _java("com.base", """@MappedSuperclass
 public abstract class Coded {
     @Id private Long id;
     private String code;
 }
 """),
+        SRC + "Columns.java": "package com.shop;\n\npublic final class Columns {\n"
+                              "    public static final String CODE_COL = \"iso_code\";\n}\n",
         SRC + "Country.java": _java("com.shop", """@Entity
 @AttributeOverride(name = "code", column = @Column(name = CODE_COL))
 public class Country extends Coded {
-    static final String CODE_COL = "iso_code";
 }
-"""),
+""", "import jakarta.persistence.*;\nimport com.base.Coded;\nimport static com.shop.Columns.CODE_COL;\n"),
     })
     assert list(_fields(_models(tmp_path)["Country"])) == ["id", "iso_code"]
 
@@ -1181,7 +1186,7 @@ public class Member {
          "dependencies {\n    implementation(libs.orm.core)\n}\n"),
         ('[versions]\nboot = "3.5.0"\n[libraries]\nstarter_db = { group = "org.springframework.boot", '
          'name = "spring-boot-starter-data-jpa", version.ref = "boot" }\n',
-         "dependencies {\n    implementation libs.starter.db\n}\n"),
+         "dependencies {\n    implementation(libs.starter.db)\n}\n"),
         ('[libraries]\njpa-api = "jakarta.persistence:jakarta.persistence-api:3.1.0"\n'
          '[bundles]\npersistence = ["jpa-api"]\n',
          "dependencies {\n    implementation(libs.bundles.persistence)\n}\n"),
