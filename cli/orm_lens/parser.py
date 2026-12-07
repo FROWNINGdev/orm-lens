@@ -148,6 +148,55 @@ _FIELD_IMPORT_RE = re.compile(
     r"\s+import\s+"
 )
 _IMPORT_ALIAS_RE = re.compile(r"([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)")
+# The bare callee of a ``name = cast(...)`` assignment, read from the
+# assignment RHS. A ``#`` inside a quoted annotation (e.g.
+# ``Annotated[str, "# x"]``) is not treated as a comment, while a ``#``
+# starting a real trailing comment still stops the scan — a ``cast(...)``
+# inside a comment is never matched. Deliberately does not match
+# ``typing.cast(...)`` — a qualified call cannot be a field alias — so a real
+# removal (``username = cast(Any, None)``) stays a removal even when a field
+# class happens to be imported as ``cast`` elsewhere in the file. A linear
+# scan replaces a regex because overlapping string alternatives
+# (``"""..."""`` vs. ``"..."``) allow catastrophic backtracking on adjacent
+# quotes, stalling the scan; the scanner consumes each quoted string through
+# its first unescaped closing delimiter, atomically.
+_CAST_CALLEE_TAIL_RE = re.compile(r"\s*([A-Za-z_]\w*)\s*\([^()]*,\s*None\s*\)")
+
+
+def _find_cast_callee(line: str) -> str | None:
+    """Return the callee name of a ``cast(..., None)`` call on one line, or None."""
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if c in "#\n":
+            return None
+        if c in "\"'":
+            q = c
+            triple = line.startswith(q * 3, i)
+            j = i + (3 if triple else 1)
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if triple:
+                    if line.startswith(q * 3, j):
+                        j += 3
+                        break
+                elif line[j] == q:
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        if c == "=":
+            m = _CAST_CALLEE_TAIL_RE.match(line, i + 1)
+            if m:
+                return m.group(1)
+            i += 1
+            continue
+        i += 1
+    return None
 
 
 def _read_multiline_class(lines: Sequence[str], start: int):
@@ -896,8 +945,11 @@ def _lines_inside_strings(lines: Sequence[str]) -> frozenset[int]:
     return frozenset(inside)
 
 
-def _field_import_aliases(lines: Sequence[str], in_string: frozenset[int]) -> dict[str, str]:
-    aliases: dict[str, str] = {}
+def _field_import_aliases(
+    lines: Sequence[str], in_string: frozenset[int]
+) -> dict[str, tuple[str, int]]:
+    """Map a field-class alias to its (imported type, import line index)."""
+    aliases: dict[str, tuple[str, int]] = {}
     for i, line in enumerate(lines):
         match = _FIELD_IMPORT_RE.match(line)
         if not match or i in in_string:
@@ -912,7 +964,7 @@ def _field_import_aliases(lines: Sequence[str], in_string: frozenset[int]) -> di
         for name in names.split(","):
             alias = _IMPORT_ALIAS_RE.fullmatch(name.strip())
             if alias and alias[1] in _BARE_FIELD_NAMES:
-                aliases[alias[2]] = alias[1]
+                aliases[alias[2]] = (alias[1], i)
     return aliases
 
 
@@ -927,7 +979,7 @@ def _collect_defs(
     file_path: str,
     content: str,
     non_model_names: set[str] | None = None,
-    field_aliases: dict[str, str] | None = None,
+    field_aliases: dict[str, tuple[str, int]] | None = None,
     scope: str = "",
     keep: Collection[str] = (),
     dropped: dict[str, list[str]] | None = None,
@@ -1184,15 +1236,95 @@ def _collect_defs(
             if not cond_stack:
                 removed = rx["REMOVED_RE"].match(inner)
                 if removed:
-                    # ``name = None`` drops a field inherited from an abstract base.
-                    model.removed_fields.extend(re.split(r"\s*=\s*", removed[1]))
-                    j += 1
-                    continue
+                    # ``name = None`` drops a field inherited from an abstract
+                    # base. But a ``cast(...)`` whose callee is a field class
+                    # imported under that name (``from django.db.models import
+                    # CharField as cast``) is an aliased field declaration, not
+                    # a removal — let the alias branch parse it.
+                    cast_callee = _find_cast_callee(inner)
+                    # Only a field alias bound before this assignment can make
+                    # the call a declaration; an import after the class is not
+                    # in scope yet.
+                    cast_alias = (
+                        field_aliases.get(cast_callee) if cast_callee else None
+                    )
+                    if cast_alias is None or cast_alias[1] > j:
+                        model.removed_fields.extend(re.split(r"\s*=\s*", removed[1]))
+                        j += 1
+                        continue
+                    # ``cast`` is a field class imported as an alias and bound
+                    # before this assignment, so the line declares a field,
+                    # not a removal. The single-target alias branch below
+                    # cannot parse a chained assignment
+                    # (``a = b = cast(...)``), so record each chained target
+                    # as a declared field of the aliased type.
+                    chained_targets = re.split(r"\s*=\s*", removed[1])
+                    if len(chained_targets) > 1:
+                        args_block, end_idx = _read_balanced_args(lines, j)
+                        args_inner = args_block.removesuffix(")")
+                        ftype = cast_alias[0]
+                        if ftype in _NOT_A_FIELD:
+                            j = end_idx + 1
+                            continue
+                        relation_kind = (
+                            "ManyToManyField"
+                            if ftype == "TaggableManager"
+                            else TREE_FIELD_ALIASES.get(ftype)
+                            or (ftype if ftype in RELATION_TYPES else None)
+                        )
+                        is_rel = relation_kind is not None
+                        base_field = ParsedField(
+                            name=chained_targets[0],
+                            type=ftype,
+                            args=args_inner.strip(),
+                            is_relation=is_rel,
+                            line_number=j,
+                            declaration_file=file_path,
+                        )
+                        if is_rel:
+                            base_field.relation_kind = relation_kind  # type: ignore[assignment]
+                            base_field.related_model = (
+                                "taggit.Tag"
+                                if ftype == "TaggableManager"
+                                else _extract_related(args_inner)
+                            )
+                            positional_od = relation_kind != "ManyToManyField"
+                            base_field.on_delete = _extract_on_delete(
+                                args_inner, positional=positional_od
+                            ) or (
+                                "CASCADE"
+                                if ftype == "ParentalKey"
+                                and not _has_on_delete_arg(args_inner, positional_od)
+                                else None
+                            )
+                            base_field.related_name = _extract_related_name(args_inner)
+                            if relation_kind == "ManyToManyField":
+                                explicit_through = _extract_through_model(args_inner)
+                                base_field.through_model = (
+                                    explicit_through
+                                    if explicit_through is not None
+                                    else "taggit.TaggedItem"
+                                    if ftype == "TaggableManager"
+                                    else None
+                                )
+                        target_scope = (
+                            cond_stack[-1].current_scope() if cond_stack else root_scope
+                        )
+                        _record_field(target_scope, base_field, is_conditional=False)
+                        for target in chained_targets[1:]:
+                            _record_field(
+                                target_scope,
+                                replace(base_field, name=target),
+                                is_conditional=False,
+                            )
+                        j = end_idx + 1
+                        continue
 
             alias_match = (
                 active_rx["ALIASED_FIELD_RE"].match(inner) if field_aliases else None
             )
-            aliased_type = field_aliases.get(alias_match[2]) if alias_match else None
+            alias_info = field_aliases.get(alias_match[2]) if alias_match else None
+            aliased_type = alias_info[0] if alias_info else None
             fm = (
                 alias_match
                 if aliased_type
@@ -1285,7 +1417,7 @@ def _nested_abstract_defs(
     file_path: str,
     lines: Sequence[str],
     in_string: frozenset[int],
-    field_aliases: dict[str, str],
+    field_aliases: dict[str, tuple[str, int]],
     start: int,
     end: int,
     indent: int,
@@ -1327,11 +1459,17 @@ def _nested_abstract_defs(
             for line in lines[k:stop]
         )
         # The block is parsed alone, so it gets the file's field-import aliases.
+        # Rebasing the alias line indices to block coordinates keeps the guard's
+        # "bound before the assignment" comparison in one coordinate system: an
+        # import before the class is not mistaken for a later one.
+        block_aliases = {
+            alias: (typ, line - k) for alias, (typ, line) in field_aliases.items()
+        }
         for nested in _collect_defs(
             file_path,
             block,
             non_model_names,
-            field_aliases=field_aliases,
+            field_aliases=block_aliases,
             scope=f"{outer}.",
         ):
             if not _is_abstract(nested):

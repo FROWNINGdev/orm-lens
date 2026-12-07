@@ -128,6 +128,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   override; `typing.cast(...)` and types with commas (`dict[str, Any]`) work
   too. Fixes #408 (#413).
 
+- **parser: a field class imported as `cast` is not read as a removal.**
+  After `from django.db.models import CharField as cast`, the line
+  `username = cast("Display name", None)` declares a `CharField` again, in
+  both parsers. The alias counts only when it is imported before the
+  assignment, so `typing.cast(Any, None)` still removes the field (#497).
+
 - **parser: models in sub-packages below `models/` are scanned.** Both
   parsers opened only files directly inside a `models/` folder, so PostHog's
   `models/team/team.py` and Plane's `db/models/integration/` were invisible
