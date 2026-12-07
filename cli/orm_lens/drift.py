@@ -147,8 +147,14 @@ def _op_name(call: ast.Call) -> str | None:
 
 
 def _overrides_operation_state(node: ast.ClassDef) -> bool:
+    """Whether this class replaces ``state_forwards`` or ``__init__``.
+
+    Class-body ``if`` branches use the same constant rules as the module
+    walk. A method that sits in a branch that does not run is not the
+    method the class has, so the operation can still be replayed.
+    """
     names = {"__init__", "state_forwards"}
-    for stmt in node.body:
+    for stmt in _executed_statements(node.body):
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in names:
             return True
         if isinstance(stmt, ast.Assign):

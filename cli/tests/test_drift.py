@@ -279,6 +279,32 @@ class ReplayTest(unittest.TestCase):
                         [d.missing_in_migrations for d in report.drifted], [["note"]]
                     )
 
+    def test_helper_override_in_a_class_body_branch_follows_the_executed_branch(self) -> None:
+        # The module block runs, so the import sees ``Op``. ``state_forwards``
+        # inside ``if True`` is the method the class has; replaying AddField
+        # would hide the missing field. The same method inside ``if False``
+        # is not on the class, so the operation is still replayed.
+        executed = (
+            "if True:\n"
+            "    class Op(migrations.AddField):\n"
+            "        if True:\n"
+            "            def state_forwards(self, app_label, state):\n"
+            "                pass\n"
+        )
+        unexecuted = (
+            "if True:\n"
+            "    class Op(migrations.AddField):\n"
+            "        if False:\n"
+            "            def state_forwards(self, app_label, state):\n"
+            "                pass\n"
+        )
+        cases = (("executed", executed, [["note"]]), ("unexecuted", unexecuted, []))
+        for label, helper, missing in cases:
+            with self.subTest(label=label):
+                report = self._drift_with_helper(helper, "from helpers.ops import Op", "Op")
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
     def test_imported_class_that_does_not_extend_add_field_is_ignored(self) -> None:
         for helper in (
             "class AddFieldIfMissing:\n    pass\n",

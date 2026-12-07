@@ -95,7 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its operations list was built, so a later function of the same name does
   not drop an instance already constructed. An imported base is not treated
   as structural from its name alone, and one helper file reached through two
-  paths counts once. (#491).
+  paths counts once. A ``state_forwards`` or ``__init__`` written in a
+  class-body branch counts only when that branch runs. (#491).
 
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
