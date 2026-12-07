@@ -1406,3 +1406,52 @@ def test_maven_dependency_group_from_a_local_property(tmp_path: Path) -> None:
         "app/src/main/java/com/shop/Thing.java": _java("com.shop", "@Entity\npublic class Thing { @Id private Long id; }\n"),
     })
     assert "Thing" in _models(tmp_path)
+
+
+def test_unique_column_of_a_composite_key_stays_unique(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "ItemKey.java": "package com.shop;\n\npublic class ItemKey implements java.io.Serializable {\n"
+                              "    Long tenantId;\n    Long localId;\n}\n",
+        SRC + "Item.java": _java("com.shop", """@Entity
+@IdClass(ItemKey.class)
+public class Item {
+    @Id @Column(unique = true) private Long tenantId;
+    @Id private Long localId;
+}
+"""),
+        SRC + "Solo.java": _java("com.shop", "@Entity\npublic class Solo { @Id @Column(unique = true) private Long id; }\n"),
+    })
+    models = _models(tmp_path)
+    assert _row(models["Item"], "tenantId")[1:] == ("NOT NULL UNIQUE", False, True)
+    assert _row(models["Item"], "localId")[1:] == ("NOT NULL", False, True)
+    assert _row(models["Solo"], "id")[1:] == ("NOT NULL", False, True)
+
+
+def test_joined_key_mapped_read_only_keeps_its_unique_constraint(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "PartyKey.java": _java("com.shop", """@Embeddable
+public class PartyKey implements java.io.Serializable {
+    private Long tenantId;
+    private Long localId;
+}
+"""),
+        SRC + "Party.java": _java("com.shop", """@Entity
+@Inheritance(strategy = InheritanceType.JOINED)
+public class Party {
+    @EmbeddedId private PartyKey key;
+}
+"""),
+        SRC + "Person.java": _java("com.shop", """@Entity
+@Table(uniqueConstraints = @UniqueConstraint(columnNames = "tenantId"))
+public class Person extends Party {
+    @Column(name = "tenantId", insertable = false, updatable = false)
+    private Long tenant;
+}
+"""),
+    })
+    person = _models(tmp_path)["Person"]
+    assert list(_fields(person)) == ["tenantId", "localId"]
+    assert _row(person, "tenantId")[1:] == ("NOT NULL UNIQUE", False, True)
+    assert _row(person, "localId")[1:] == ("NOT NULL", False, True)

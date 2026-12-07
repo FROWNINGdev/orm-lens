@@ -1057,6 +1057,15 @@ class _Rel:
     primary: bool = False
 
 
+def _drop_key_unique(model: ParsedModel) -> None:
+    """A single-column primary key is unique already: no ``UNIQUE`` on it.
+    A column of a composite key keeps the ``UNIQUE`` it was given, which the
+    key alone does not make."""
+    keys = [f for f in model.fields if f.primary_key]
+    if len(keys) == 1 and "UNIQUE" in keys[0].args.split():
+        keys[0].args = " ".join(w for w in keys[0].args.split(" ") if w and w != "UNIQUE")
+
+
 def _class_access(cls: _Class, default: str) -> str:
     """The access an ``@Access`` on ``cls`` names, or ``default``."""
     explicit = cls.ann("Access")
@@ -1310,6 +1319,7 @@ class _Builder:
                 t.model.meta["primaryKey"] = ", ".join(c.row.name for c in t.pk)
             if t.cascade:
                 t.model.meta["ormCascade"] = "; ".join(t.cascade)
+            _drop_key_unique(t.model)
             models.append(t.model)
         taken = {m.name for m in models}
         for junction in self.junctions:
@@ -1321,6 +1331,7 @@ class _Builder:
             navigation = self.navigation.get(id(junction))
             if navigation is not None:
                 navigation.target = junction.name
+            _drop_key_unique(junction)
             models.append(junction)
         return models
 
@@ -1462,7 +1473,7 @@ class _Builder:
                 # The subclass maps the key column itself (read-only): it is the key all the same.
                 col.row.primary_key = True
                 col.row.nullable = False
-                words = [w for w in col.row.args.split(" ") if w and w != "UNIQUE"]
+                words = [w for w in col.row.args.split(" ") if w]
                 if words[:2] != ["NOT", "NULL"]:
                     words[:0] = ["NOT", "NULL"]
                 col.row.args = " ".join(words)
@@ -1581,7 +1592,7 @@ class _Builder:
         args: list[str] = []
         if not nullable:
             args.append("NOT NULL")
-        if unique and not primary:
+        if unique:
             args.append("UNIQUE")
         generated = attr.ann("GeneratedValue")
         if generated is not None:
@@ -1630,7 +1641,7 @@ class _Builder:
                 continue
             wanted = {group[0], t.naming.name(group[0])}
             for col in t.cols:
-                if (col.logical in wanted or col.row.name in wanted) and not col.row.primary_key:
+                if col.logical in wanted or col.row.name in wanted:
                     _add_word(col.row, "UNIQUE")
 
     # -- relations --------------------------------------------------------
@@ -1761,7 +1772,7 @@ class _Builder:
             nullable = not (not_null or spec_null is False)
             unique = bool(_bool(spec.get("unique"))) if spec is not None else False
             if existing is None:
-                words = (["NOT NULL"] if not nullable else []) + (["UNIQUE"] if unique and not primary else [])
+                words = (["NOT NULL"] if not nullable else []) + (["UNIQUE"] if unique else [])
                 row = ParsedField(
                     name=physical, type=ref.row.type if ref else "unknown", args=" ".join(words),
                     is_relation=False, line_number=attr.line, nullable=nullable, primary_key=primary,
