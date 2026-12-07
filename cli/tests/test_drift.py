@@ -811,116 +811,77 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(report.migrations_replayed, 2)
         self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
 
-    def test_operations_in_a_constant_false_branch_are_not_replayed(self) -> None:
-        # ``if False`` does not run. Replaying the list inside it applies Op
-        # and hides a missing field. The executed branch still replays, and a
-        # condition that is not a constant is not known-dead, so that list
-        # keeps the bindings the module did make.
-        helper = "class Op(migrations.AddField):\n    pass\n"
-        call = '            Op(model_name="post", name="note", field=None),\n'
-        dead = (
-            "if True:\n"
-            "    from helpers.ops import Op\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = []\n"
-            "    if False:\n"
-            "        operations = [\n"
-            f"{call}"
-            "        ]\n"
-        )
-        executed = (
-            "if True:\n"
-            "    from helpers.ops import Op\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    if False:\n"
-            "        operations = []\n"
-            "    else:\n"
-            "        operations = [\n"
-            f"{call}"
-            "        ]\n"
-        )
-        unmodeled = (
-            "if True:\n"
-            "    from helpers.ops import Op\n\n\n"
-            "CONDITION = True\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    if CONDITION:\n"
-            "        operations = [\n"
-            f"{call}"
-            "        ]\n"
-        )
-        cases = (
-            ("dead", dead, [["note"]]),
-            ("executed", executed, []),
-            ("unmodeled", unmodeled, []),
-        )
-        for label, body, missing in cases:
-            with self.subTest(label=label):
-                path = self.root / "helpers" / "ops.py"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                (path.parent / "__init__.py").touch()
-                path.write_text(HEADER + helper, encoding="utf-8")
-                self._write(
-                    "0001_initial.py",
-                    '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
-                )
-                (self.migrations / "0002_note.py").write_text(HEADER + body, encoding="utf-8")
-                report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
-                self.assertEqual(report.migrations_replayed, 2)
-                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
-
-    def test_later_executed_operations_assignment_is_the_one_replayed(self) -> None:
-        # Django keeps the last ``operations`` list that runs. Replaying the
-        # earlier list as well leaves note in place after ``if True`` replaced
-        # it with a list that adds slug. ``if False`` does not run, so the
-        # first list still adds note and slug stays unmigrated.
+    def test_reading_every_operations_assignment_matches_main(self) -> None:
+        # Every ``operations = [...]`` is replayed. A concatenation, an alias,
+        # or a later rebinding does not drop the literal written above it, and
+        # a list built inside ``if True`` is not what an import of that name
+        # holds. The ``if True`` assignment below still sees ``STATE`` through
+        # the literal written before the branch.
         self._write(
             "0001_initial.py",
             '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
         )
-        helper = self.root / "helpers" / "ops.py"
-        helper.parent.mkdir(parents=True)
-        (helper.parent / "__init__.py").touch()
-        helper.write_text(HEADER + "class Op(migrations.AddField):\n    pass\n", encoding="utf-8")
-        base = (
-            "if True:\n"
-            "    from helpers.ops import Op\n\n\n"
+        note = 'migrations.AddField(model_name="post", name="note", field=None)'
+        wrapper = "migrations.SeparateDatabaseAndState(state_operations=STATE)"
+        concatenated = (
             "class Migration(migrations.Migration):\n"
             '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = [\n"
-            '        Op(model_name="post", name="note", field=None),\n'
-            "    ]\n"
+            f"    operations = [{note}]\n"
+            "    operations = operations + []\n"
         )
-        replacement = (
+        alias = (
+            f"operations = [{note}]\n"
+            "SAVED = operations\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    operations = SAVED\n"
+        )
+        rebound = (
+            f"operations = [{note}]\n\n\n"
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            "    operations = operations\n\n\n"
+            "operations = []\n"
+        )
+        imported_state = (
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
             "    if True:\n"
-            "        operations = [\n"
-            '            migrations.AddField(model_name="post", name="slug", field=None),\n'
-            "        ]\n"
+            f"        STATE = [{note}]\n"
+            "    from helpers.ops import STATE\n"
+            f"    operations = [{wrapper}]\n"
         )
-        dead = (
-            "    if False:\n"
-            "        operations = [\n"
-            '            migrations.AddField(model_name="post", name="slug", field=None),\n'
-            "        ]\n"
+        class_if_true = (
+            "class Migration(migrations.Migration):\n"
+            '    dependencies = [("blog", "0001_initial")]\n'
+            f"    STATE = [{note}]\n"
+            f"    operations = [{wrapper}]\n"
+            "    if True:\n"
+            f"        operations = [{wrapper}]\n"
         )
-        declared = {"blog": {"post": {"title", "note", "slug"}}}
-        cases = (("replaced", base + replacement, [["note"]]), ("kept", base + dead, [["slug"]]))
-        for label, body, missing in cases:
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").touch()
+        (helpers / "ops.py").write_text(HEADER + "STATE = []\n", encoding="utf-8")
+        declared = {"blog": {"post": {"title", "note"}}}
+        cases = (
+            ("concatenated", concatenated, []),
+            ("alias", alias, []),
+            ("rebound-after-class", rebound, []),
+            ("imported-state", imported_state, [["note"]]),
+            ("class-if-true", class_if_true, []),
+        )
+        for label, source, missing in cases:
             with self.subTest(label=label):
-                (self.migrations / "0002_note.py").write_text(HEADER + body, encoding="utf-8")
+                (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
                 report = detect_drift(self.root, declared=declared)
                 self.assertEqual(report.migrations_replayed, 2)
                 self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
-                self.assertEqual([d.missing_in_models for d in report.drifted], [[]])
 
     def test_state_list_in_an_executed_class_branch_is_replayed(self) -> None:
-        # Shadowing keeps the ``operations`` assignment inside ``if True``.
-        # That statement is not a direct child of the class, but STATE was
-        # bound on the class before the branch. ``STATE = []`` after the
-        # branch is a different list and must not drop note.
+        # The literal before ``if True`` names ``STATE``. That assignment is
+        # read, so note is added. ``STATE = []`` below it is a different list
+        # and does not replace the one the wrapper already holds.
         (self.migrations / "0001_initial.py").write_text(
             HEADER
             + "class Migration(migrations.Migration):\n"
@@ -942,58 +903,11 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(replayed, 1)
         self.assertEqual(state, {"post": {"note"}})
 
-    def test_import_replaces_a_branch_defined_state_list(self) -> None:
-        # An executed branch builds STATE, then an import binds that name to
-        # a list this scanner cannot see. The wrapper holds the import, so
-        # the branch literal must not add note. An import in a branch that
-        # does not run leaves the literal in place.
-        helpers = self.root / "helpers"
-        helpers.mkdir()
-        (helpers / "__init__.py").touch()
-        (helpers / "ops.py").write_text(HEADER + "STATE = []\n", encoding="utf-8")
-        self._write(
-            "0001_initial.py",
-            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
-        )
-        replaced = (
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    if True:\n"
-            "        STATE = [\n"
-            '            migrations.AddField(model_name="post", name="note", field=None),\n'
-            "        ]\n"
-            "    from helpers.ops import STATE\n"
-            "    operations = [\n"
-            "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "    ]\n"
-        )
-        kept = (
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    if True:\n"
-            "        STATE = [\n"
-            '            migrations.AddField(model_name="post", name="note", field=None),\n'
-            "        ]\n"
-            "    if False:\n"
-            "        from helpers.ops import STATE\n"
-            "    operations = [\n"
-            "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "    ]\n"
-        )
-        declared = {"blog": {"post": {"title", "note"}}}
-        cases = (("replaced", replaced, [["note"]]), ("kept", kept, []))
-        for label, body, missing in cases:
-            with self.subTest(label=label):
-                (self.migrations / "0002_note.py").write_text(HEADER + body, encoding="utf-8")
-                report = detect_drift(self.root, declared=declared)
-                self.assertEqual(report.migrations_replayed, 2)
-                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
-
     def test_in_place_and_aliased_operations_keep_the_earlier_list(self) -> None:
-        # ``operations += ...`` mutates the list already built, and
-        # ``operations = operations`` / ``SAVED = operations`` then
-        # ``operations = SAVED`` keep that same list. A later literal
-        # replaces it, so only the new model is created.
+        # ``operations += ...`` does not replace the literal already
+        # assigned, and ``operations = operations`` / ``SAVED = operations``
+        # then ``operations = SAVED`` are not themselves literals. A later
+        # literal is read as well as the first, so both models are created.
         create = '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n'
         other = '        migrations.CreateModel(name="Other", fields=[("title", None)]),\n'
         augmented = (
@@ -1037,7 +951,7 @@ class ReplayTest(unittest.TestCase):
             ("augmented", augmented, {"post": {"title"}}),
             ("same", same, {"post": {"title"}}),
             ("saved", saved, {"post": {"title"}}),
-            ("replaced", replaced, {"other": {"title"}}),
+            ("replaced", replaced, {"post": {"title"}, "other": {"title"}}),
         )
         for label, body, expected in cases:
             with self.subTest(label=label):
@@ -1047,154 +961,6 @@ class ReplayTest(unittest.TestCase):
                 state, replayed = replay_app(self.migrations)
                 self.assertEqual(replayed, 1)
                 self.assertEqual(state, expected)
-
-    def test_class_operations_reads_a_module_list_alias(self) -> None:
-        # ``SAVED = operations`` is the module list. The class attribute
-        # reads that alias, the same object as ``operations = operations``.
-        # A ``SAVED`` assigned in the class is a different list and wins.
-        # Replacing the module name ``operations`` after ``SAVED`` is bound
-        # does not change the list the alias still holds.
-        self._write(
-            "0001_initial.py",
-            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
-        )
-        note = '    migrations.AddField(model_name="post", name="note", field=None),\n'
-        alias = (
-            "operations = [\n"
-            "    migrations.SeparateDatabaseAndState(state_operations=[\n"
-            f"{note}"
-            "    ]),\n"
-            "]\n"
-            "SAVED = operations\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = SAVED\n"
-        )
-        local = (
-            "operations = [\n"
-            "    migrations.SeparateDatabaseAndState(state_operations=[\n"
-            f"{note}"
-            "    ]),\n"
-            "]\n"
-            "SAVED = operations\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    SAVED = []\n"
-            "    operations = SAVED\n"
-        )
-        renamed = (
-            "operations = [\n"
-            "    migrations.SeparateDatabaseAndState(state_operations=[\n"
-            f"{note}"
-            "    ]),\n"
-            "]\n"
-            "SAVED = operations\n"
-            "operations = []\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = SAVED\n"
-        )
-        declared = {"blog": {"post": {"title", "note"}}}
-        cases = (("alias", alias, []), ("local", local, [["note"]]), ("renamed", renamed, []))
-        for label, source, missing in cases:
-            with self.subTest(label=label):
-                (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
-                report = detect_drift(self.root, declared=declared)
-                self.assertEqual(report.migrations_replayed, 2)
-                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
-
-    def test_operations_concatenation_keeps_copied_calls(self) -> None:
-        # ``operations = operations + []`` builds a new list that still holds
-        # CreateModel. A resolvable literal on either side contributes its
-        # calls. ``operations = []`` replaces the list, and a concatenation
-        # this scanner cannot see drops it.
-        create = '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n'
-        added = '        migrations.AddField(model_name="post", name="note", field=None),\n'
-        base = (
-            "class Migration(migrations.Migration):\n"
-            "    dependencies = []\n"
-            "    operations = [\n"
-            f"{create}"
-            "    ]\n"
-        )
-        cases = (
-            ("empty", base + "    operations = operations + []\n", {"post": {"title"}}),
-            (
-                "extended",
-                base + "    operations = operations + [\n" + f"{added}" + "    ]\n",
-                {"post": {"title", "note"}},
-            ),
-            (
-                "prepended",
-                base + "    operations = [] + operations\n",
-                {"post": {"title"}},
-            ),
-            (
-                "inline",
-                "class Migration(migrations.Migration):\n"
-                "    dependencies = []\n"
-                "    operations = [\n"
-                f"{create}"
-                "    ] + [\n"
-                f"{added}"
-                "    ]\n",
-                {"post": {"title", "note"}},
-            ),
-            (
-                "replaced",
-                base + "    operations = []\n",
-                {},
-            ),
-            (
-                "unresolved",
-                base + "    operations = operations + build()\n",
-                {},
-            ),
-        )
-        for label, body, expected in cases:
-            with self.subTest(label=label):
-                (self.migrations / "0001_initial.py").write_text(
-                    HEADER + body, encoding="utf-8"
-                )
-                state, replayed = replay_app(self.migrations)
-                self.assertEqual(replayed, 1)
-                self.assertEqual(state, expected)
-
-    def test_class_keeps_the_module_operations_list_it_captured(self) -> None:
-        # The class statement reads the module list. ``operations = []``
-        # after that statement is a different list; one before it is the
-        # list the class stores.
-        self._write(
-            "0001_initial.py",
-            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
-        )
-        note = (
-            "operations = [\n"
-            '    migrations.AddField(model_name="post", name="note", field=None),\n'
-            "]\n"
-        )
-        after = (
-            note
-            + "\n\nclass Migration(migrations.Migration):\n"
-            + '    dependencies = [("blog", "0001_initial")]\n'
-            + "    operations = operations\n\n\n"
-            + "operations = []\n"
-        )
-        before = (
-            note
-            + "operations = []\n\n\n"
-            + "class Migration(migrations.Migration):\n"
-            + '    dependencies = [("blog", "0001_initial")]\n'
-            + "    operations = operations\n"
-        )
-        declared = {"blog": {"post": {"title", "note"}}}
-        cases = (("after", after, []), ("before", before, [["note"]]))
-        for label, source, missing in cases:
-            with self.subTest(label=label):
-                (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
-                report = detect_drift(self.root, declared=declared)
-                self.assertEqual(report.migrations_replayed, 2)
-                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
 
     def test_circular_reexport_uses_the_binding_already_defined(self) -> None:
         # a defines Op, then re-exports it through b, while b imports Op
@@ -1733,81 +1499,6 @@ class ReplayTest(unittest.TestCase):
             + "    ]\n"
         )
         cases = (("named", named, []), ("inline", inline, [["note"]]))
-        for label, source, missing in cases:
-            with self.subTest(label=label):
-                (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
-                report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
-                self.assertEqual(report.migrations_replayed, 2)
-                self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
-
-    def test_state_list_is_the_one_visible_where_it_is_read(self) -> None:
-        # The wrapper keeps the list it was given. ``STATE = []`` after the
-        # class is a different list, and a no-op Op assigned that late is
-        # not the callable already stored in the first list. A module-level
-        # ``operations`` list runs only when the class binds that name
-        # (``operations = operations``); ``operations = []`` leaves note
-        # unmigrated. A rebinding that runs before the class is the list
-        # the class reads.
-        self._write(
-            "0001_initial.py",
-            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
-        )
-        late_class = (
-            "class Op(migrations.AddField):\n"
-            "    pass\n\n\n"
-            "STATE = [\n"
-            '    Op(model_name="post", name="note", field=None),\n'
-            "]\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = [\n"
-            "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "    ]\n\n\n"
-            "def Op(**kwargs):\n"
-            "    return None\n\n\n"
-            "STATE = []\n"
-        )
-        late_module = (
-            "STATE = [\n"
-            '    migrations.AddField(model_name="post", name="note", field=None),\n'
-            "]\n\n\n"
-            "operations = [\n"
-            "    migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "]\n\n\n"
-            "STATE = []\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = []\n"
-        )
-        early = (
-            "STATE = [\n"
-            '    migrations.AddField(model_name="post", name="note", field=None),\n'
-            "]\n"
-            "STATE = []\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = [\n"
-            "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "    ]\n"
-        )
-        bound = (
-            "STATE = [\n"
-            '    migrations.AddField(model_name="post", name="note", field=None),\n'
-            "]\n\n\n"
-            "operations = [\n"
-            "    migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            "]\n\n\n"
-            "STATE = []\n\n\n"
-            "class Migration(migrations.Migration):\n"
-            '    dependencies = [("blog", "0001_initial")]\n'
-            "    operations = operations\n"
-        )
-        cases = (
-            ("class", late_class, []),
-            ("module", late_module, [["note"]]),
-            ("bound", bound, []),
-            ("before-class", early, [["note"]]),
-        )
         for label, source, missing in cases:
             with self.subTest(label=label):
                 (self.migrations / "0002_note.py").write_text(HEADER + source, encoding="utf-8")
