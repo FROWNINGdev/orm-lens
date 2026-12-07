@@ -2219,7 +2219,7 @@ class _WorkspaceResolver:
             return found
         key = (module, Path(from_file).parent)
         if key not in self._module_files_cache:
-            fallback: list[Path] = []
+            extra: list[Path] = []
             if not any(c.is_file() for c in found):
                 parts = module.split(".")
                 candidates = (_candidate_files(src, parts) for src in self.source_roots)
@@ -2233,8 +2233,8 @@ class _WorkspaceResolver:
                     )
                 ]
                 if len(matches) == 1:
-                    fallback = matches[0]
-            self._module_files_cache[key] = fallback
+                    extra = matches[0]
+            self._module_files_cache[key] = extra
         return [*found, *self._module_files_cache[key]]
 
     def keep_classes(self, path: Path, names: set[str]) -> None:
@@ -2324,7 +2324,7 @@ class _WorkspaceResolver:
             return False, None
         defs, imports, non_models = entry.defs, entry.imports, entry.non_models
         *qual, name = base.split(".")
-        head_fallback = False
+        head_fallback: str | None = None
         if not qual:
             if name in defs:
                 return True, defs[name]
@@ -2355,7 +2355,7 @@ class _WorkspaceResolver:
                     found = self._lookup(candidate, nested, hops + 1)
                     if found[0]:
                         return found
-                head_fallback = True
+                head_fallback = head[0]
                 module = _join_module(head[0], head[1])
             for part in qual[1:]:
                 module = _join_module(module, part)
@@ -2363,10 +2363,10 @@ class _WorkspaceResolver:
             found = self._lookup(candidate, name, hops + 1)
             if found[0]:
                 return found
-        if head_fallback:
+        if head_fallback is not None:
             # The head's source-folder fallback counts only once the
             # qualified module itself has not been found.
-            for candidate in self.module_files(head[0], str(path)):
+            for candidate in self.module_files(head_fallback, str(path)):
                 found = self._lookup(candidate, nested, hops + 1)
                 if found[0]:
                     return found
