@@ -2016,9 +2016,9 @@ def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> 
 def _has_unresolved_external_abstract_ancestry(
     model: ParsedModel,
     resolver: _WorkspaceResolver,
-    seen: frozenset[tuple[str, str]] = frozenset(),
+    seen: frozenset[tuple[str, str, int]] = frozenset(),
     abstract_ancestor: bool = False,
-    completed: dict[tuple[tuple[str, str], bool], bool] | None = None,
+    completed: dict[tuple[tuple[str, str, int], bool], bool] | None = None,
 ) -> bool:
     """Recognize models whose abstract base chain ends outside the workspace."""
     if completed is None:
