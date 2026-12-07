@@ -840,3 +840,23 @@ def test_virtual_attributes_are_not_columns(tmp_path: Path, declaration: str) ->
     user = next(m for app in index.apps for m in app.models if m.name == "User")
     assert [f.name for f in user.fields] == ["id", "firstName", "virtuality"]
     assert "fullName" not in build_dbml(index)
+
+
+def test_virtual_references_are_not_database_keys(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+        "models.js": '''const { DataTypes } = require("sequelize");
+const User = sequelize.define("User", {}, { tableName: "users", timestamps: false });
+const Post = sequelize.define("Post", {
+  authorRef: { type: DataTypes.VIRTUAL, references: { model: "users", key: "id" } },
+  authorId: { type: DataTypes.INTEGER, references: { model: "users", key: "id" } },
+}, { timestamps: false });''',
+    })
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    post = next(m for app in index.apps for m in app.models if m.name == "Post")
+    fields = _fields(post)
+    assert set(fields) == {"id", "authorId"}
+    assert (fields["authorId"].related_model, fields["authorId"].references) == ("User", ("id",))
+    dbml = build_dbml(index)
+    assert "authorRef" not in dbml
+    assert dbml.count("Ref:") == 1
