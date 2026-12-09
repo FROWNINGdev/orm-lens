@@ -88,6 +88,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4197 columns and 384 of 579 foreign keys (the others are on columns the
   entities map as plain ids). Kotlin entities are not read yet. See
   [JPA entities](docs/rules/jpa.md).
+- **Laravel Eloquent (preview).** The same commands and MCP tools read
+  Laravel projects with no PHP, Composer or database: the migrations in
+  `database/migrations` are replayed in the order `php artisan migrate` runs
+  them (after a `schema:dump` when there is one), with the `Blueprint`
+  columns, modifiers, `->change()`, indexes, foreign keys and their delete
+  policy, renames and drops, and the SQL of `DB::statement`. A small
+  interpreter follows the PHP around those calls (variables, loops over
+  arrays, helper methods, static properties, `config()`, `Schema::hasColumn`
+  and `getIndexes`). The Laravel version in `composer.lock` decides what
+  `->change()` keeps and where `constrained()` points. Each table is listed
+  under the Eloquent model that maps it (`$table`, else
+  `Str::snake(Str::pluralStudly())`), with the model's relationships and
+  their pivot tables. Checked against the databases `php artisan migrate`
+  builds for Koel, Monica, Firefly III, Snipe-IT and Akaunting: all 357
+  tables their own migrations create, 3961 of 3979 columns and 442 of 443
+  foreign keys (the rest are on tables of packages' migrations in `vendor/`,
+  or on a column renamed from data). See
+  [Laravel Eloquent](docs/rules/eloquent.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read

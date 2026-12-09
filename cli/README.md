@@ -43,6 +43,9 @@ with no Go toolchain — see [GORM models](https://github.com/FROWNINGdev/orm-le
 JPA (preview): the same commands read the `@Entity` classes of Maven and Gradle modules,
 with no JDK or build — see [JPA entities](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/jpa.md).
 
+Laravel (preview): the same commands replay `database/migrations` to the schema Eloquent models map,
+with no PHP or database — see [Laravel Eloquent](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/eloquent.md).
+
 SQL migrations (preview): `migration-risk` also reads Prisma, Drizzle, Supabase,
 Flyway, golang-migrate, goose and dbmate migrations — see
 [SQL migration rules](https://github.com/FROWNINGdev/orm-lens/blob/main/docs/rules/sql-migrations.md).

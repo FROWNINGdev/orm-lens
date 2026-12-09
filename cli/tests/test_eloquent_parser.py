@@ -1,0 +1,601 @@
+"""Laravel Eloquent: the schema rebuilt from ``database/migrations`` (and a
+``schema:dump``), the models mapped to it, naming, and the commands that
+show them."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from orm_lens.cli import main
+from orm_lens.eloquent_parser import (
+    default_table,
+    has_eloquent_project,
+    plural,
+    scan_eloquent_models,
+    snake,
+)
+from orm_lens.er_formats import build_dbml
+from orm_lens.mcp_server import TOOLS
+from orm_lens.models import ParsedField, ParsedModel
+from orm_lens.parser import scan_workspace
+from orm_lens.workspace import WorkspaceError, clear_cache, harden_path
+
+HEAD = """<?php
+
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\DB;
+use Illuminate\\Support\\Facades\\Schema;
+"""
+
+
+def _migration(body: str, uses: str = "") -> str:
+    return f"{HEAD}{uses}\nreturn new class extends Migration\n{{\n    public function up(): void\n    {{\n{body}\n    }}\n}};\n"
+
+
+def _model(name: str, body: str = "", base: str = "Model",
+           use: str = "Illuminate\\Database\\Eloquent\\Model") -> str:
+    return f"<?php\n\nnamespace App\\Models;\n\nuse {use};\n\nclass {name} extends {base}\n{{\n{body}\n}}\n"
+
+
+def _write(root: Path, files: dict[str, str], laravel: str = "^11.0") -> None:
+    files = {"artisan": "#!/usr/bin/env php\n",
+             "composer.json": json.dumps({"require": {"laravel/framework": laravel}}), **files}
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def _models(root: Path) -> dict[str, ParsedModel]:
+    return {m.table_name or m.name: m for _, m in scan_eloquent_models(root)[0]}
+
+
+def _fields(model: ParsedModel) -> dict[str, ParsedField]:
+    return {f.name: f for f in model.fields}
+
+
+def _row(model: ParsedModel, name: str) -> tuple[str, str, bool, bool]:
+    f = _fields(model)[name]
+    return f.type, f.args, bool(f.nullable), bool(f.primary_key)
+
+
+USERS = _migration("""        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->rememberToken();
+            $table->timestamps();
+            $table->softDeletes();
+        });""")
+
+POSTS = _migration("""        Schema::create('posts', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignIdFor(User::class, 'editor_id')->nullable()->constrained('users')->nullOnDelete();
+            $table->string('title', 100);
+            $table->text('body')->nullable();
+            $table->decimal('price', 8, 2)->default(0);
+            $table->enum('state', ['draft', 'live'])->default('draft');
+            $table->morphs('commentable');
+            $table->index(['user_id', 'state']);
+            $table->unique(['title', 'user_id']);
+            $table->timestamps();
+        });
+        Schema::create('post_tag', function (Blueprint $table) {
+            $table->foreignId('post_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('tag_id');
+            $table->primary(['post_id', 'tag_id']);
+        });
+        foreach (['tags', 'labels'] as $name) {
+            Schema::create($name, function (Blueprint $table) {
+                $table->increments('id');
+                $table->string('name')->unique();
+            });
+        }""", uses="use App\\Models\\User;\n")
+
+ALTER = _migration("""        Schema::table('posts', function (Blueprint $table) {
+            $table->renameColumn('body', 'content');
+            $table->dropColumn('price');
+            $table->string('title', 200)->change();
+            $table->string('slug')->nullable()->after('title');
+        });
+        Schema::table('post_tag', function (Blueprint $table) {
+            $table->foreign('tag_id')->references('id')->on('tags')->restrictOnDelete();
+        });
+        Schema::rename('labels', 'categories');
+        DB::statement('ALTER TABLE users ADD COLUMN nickname VARCHAR(40) NULL');""")
+
+BLOG = {
+    "database/migrations/2024_01_01_000000_create_users_table.php": USERS,
+    "database/migrations/2024_01_02_000000_create_posts_table.php": POSTS,
+    "database/migrations/2024_01_03_000000_alter_posts.php": ALTER,
+    "app/Models/User.php": _model("User", "    public function posts() { return $this->hasMany(Post::class); }",
+                                  base="Authenticatable", use="Illuminate\\Foundation\\Auth\\User as Authenticatable"),
+    "app/Models/Post.php": _model("Post", """    public function author(): BelongsTo { return $this->belongsTo(User::class, 'user_id'); }
+    public function tags() { return $this->belongsToMany(Tag::class)->withTimestamps(); }
+    public function commentable() { return $this->morphTo(); }"""),
+    "app/Models/Tag.php": _model("Tag"),
+    "app/Models/Category.php": _model("Category", "    protected $table = 'categories';"),
+}
+
+
+def test_plural_and_default_table() -> None:
+    # Str::plural through doctrine/inflector, and Str::snake(Str::pluralStudly()).
+    pairs = {"person": "people", "category": "categories", "child": "children", "status": "statuses",
+             "equipment": "equipment", "mouse": "mice", "hero": "heroes", "box": "boxes",
+             "quiz": "quizzes", "criterion": "criteria", "analysis": "analyses", "leaf": "leaves",
+             "news": "news", "audio": "audio", "user_profile": "user_profiles"}
+    assert {w: plural(w) for w in pairs} == pairs
+    assert plural("Person") == "People"
+    tables = {"UserProfile": "user_profiles", "Person": "people", "BlogPost": "blog_posts",
+              "Category": "categories", "OrderItem": "order_items", "Equipment": "equipment",
+              "HTTPRequest": "h_t_t_p_requests"}
+    assert {c: default_table(c) for c in tables} == tables
+    assert snake("PostTag") == "post_tag"
+
+
+def test_tables_columns_and_keys(tmp_path: Path) -> None:
+    _write(tmp_path, BLOG)
+    models = _models(tmp_path)
+    assert set(models) == {"users", "posts", "post_tag", "tags", "categories"}
+
+    users = models["users"]
+    assert users.orm == "eloquent"
+    assert users.name == "User"
+    assert list(_fields(users)) == ["id", "name", "email", "remember_token", "created_at", "updated_at",
+                                    "deleted_at", "nickname"]
+    assert _row(users, "id") == ("unsignedBigInteger", "NOT NULL AUTO_INCREMENT", False, True)
+    assert _row(users, "email") == ("string(255)", "NOT NULL UNIQUE", False, False)
+    assert _row(users, "remember_token") == ("string(100)", "", True, False)
+    assert _row(users, "deleted_at") == ("timestamp", "", True, False)
+    # Added by DB::statement: the SQL type stays as written.
+    assert _row(users, "nickname") == ("varchar(40)", "", True, False)
+
+    posts = models["posts"]
+    assert list(_fields(posts)) == ["id", "user_id", "editor_id", "title", "slug", "content", "state",
+                                    "commentable_type", "commentable_id", "created_at", "updated_at"]
+    user_id = _fields(posts)["user_id"]
+    assert (user_id.is_relation, user_id.related_model, user_id.references, user_id.on_delete) == (
+        True, "User", ("id",), "CASCADE")
+    editor = _fields(posts)["editor_id"]
+    assert (editor.related_model, editor.on_delete, editor.nullable) == ("User", "SET_NULL", True)
+    # ->change() on Laravel 11+ redefines the whole column.
+    assert _row(posts, "title") == ("string(200)", "NOT NULL", False, False)
+    assert _row(posts, "content") == ("text", "", True, False)
+    assert _row(posts, "state") == ("enum('draft', 'live')", "NOT NULL DEFAULT 'draft'", False, False)
+    assert _row(posts, "commentable_id") == ("unsignedBigInteger", "NOT NULL", False, False)
+    assert posts.meta["indexes"] == (
+        "posts_commentable_type_commentable_id_index (commentable_type, commentable_id); "
+        "posts_user_id_state_index (user_id, state); posts_title_user_id_unique (title, user_id) UNIQUE"
+    )
+    assert posts.meta["eloquentModel"] == "App\\Models\\Post (app/Models/Post.php)"
+
+    pivot = models["post_tag"]
+    assert pivot.meta["primaryKey"] == "post_id, tag_id"
+    assert [(f.name, f.related_model, f.on_delete, f.primary_key) for f in pivot.fields] == [
+        ("post_id", "Post", "CASCADE", True), ("tag_id", "Tag", "RESTRICT", True)]
+
+    # Schema::rename keeps the columns; the model with $table maps the new name.
+    assert models["categories"].name == "Category"
+    assert _row(models["tags"], "id") == ("unsignedInteger", "NOT NULL AUTO_INCREMENT", False, True)
+
+
+def test_relationships(tmp_path: Path) -> None:
+    _write(tmp_path, BLOG)
+    models = _models(tmp_path)
+    rels = {r.name: (r.target, r.collection, r.secondary) for r in models["posts"].relationships}
+    assert rels == {"author": ("User", False, None), "tags": ("Tag", True, "post_tag"),
+                    "commentable": (None, False, None)}
+    assert [(r.name, r.target, r.collection) for r in models["users"].relationships] == [("posts", "Post", True)]
+
+
+def test_lines_and_files(tmp_path: Path) -> None:
+    _write(tmp_path, BLOG)
+    posts = _models(tmp_path)["posts"]
+    created = tmp_path / "database/migrations/2024_01_02_000000_create_posts_table.php"
+    altered = tmp_path / "database/migrations/2024_01_03_000000_alter_posts.php"
+    assert Path(posts.file_path) == created
+    lines = created.read_text(encoding="utf-8").splitlines()
+    assert lines[posts.line_number].strip().startswith("Schema::create('posts'")
+    assert lines[_fields(posts)["user_id"].line_number].strip().startswith("$table->foreignId('user_id')")
+    # A column last defined by a later migration points there.
+    title = _fields(posts)["title"]
+    assert Path(title.declaration_file or "") == altered
+    assert altered.read_text(encoding="utf-8").splitlines()[title.line_number].strip().startswith(
+        "$table->string('title', 200)")
+
+
+@pytest.mark.parametrize(("laravel", "row"), [
+    # Laravel 10 (doctrine/dbal) changes only what the call names.
+    ("^10.0", ("string(50)", "DEFAULT 'x'", True, False)),
+    # Laravel 11+ redefines the column.
+    ("^11.0", ("string(50)", "NOT NULL", False, False)),
+])
+def test_change_depends_on_the_laravel_version(tmp_path: Path, laravel: str, row: tuple[str, str, bool, bool]) -> None:
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('notes', function (Blueprint $table) {
+            $table->id();
+            $table->string('code')->nullable()->default('x');
+        });
+        Schema::table('notes', function (Blueprint $table) {
+            $table->string('code', 50)->change();
+        });"""),
+    }, laravel=laravel)
+    assert _row(_models(tmp_path)["notes"], "code") == row
+
+
+def test_migrations_run_by_file_name(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/migrations/2024_02_01_000000_rename.php": _migration(
+            "        Schema::rename('drafts', 'articles');"),
+        "database/migrations/2024_01_01_000000_create.php": _migration(
+            "        Schema::create('drafts', function (Blueprint $table) { $table->id(); });"),
+        # Not a migration: Migrator reads *_*.php, without subdirectories.
+        "database/migrations/old/2023_01_01_000000_x.php": _migration(
+            "        Schema::create('ignored', function (Blueprint $table) { $table->id(); });"),
+    })
+    assert set(_models(tmp_path)) == {"articles"}
+
+
+def test_schema_dump_then_newer_migrations(tmp_path: Path) -> None:
+    dump = """/*!40101 SET NAMES utf8mb4 */;
+DROP TABLE IF EXISTS `migrations`;
+CREATE TABLE `migrations` (
+  `id` int unsigned NOT NULL AUTO_INCREMENT,
+  `migration` varchar(255) NOT NULL,
+  `batch` int NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB;
+DROP TABLE IF EXISTS `teams`;
+CREATE TABLE `teams` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `name` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'none',
+  `owner_id` bigint unsigned DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `teams_name_unique` (`name`),
+  KEY `teams_owner_id_foreign` (`owner_id`),
+  CONSTRAINT `teams_owner_id_foreign` FOREIGN KEY (`owner_id`) REFERENCES `teams` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB;
+INSERT INTO `migrations` VALUES (1,'2024_01_01_000000_create_teams_table',1);
+"""
+    _write(tmp_path, {
+        "database/schema/mysql-schema.sql": dump,
+        # Already in the dump: not run again (it would fail on the existing table).
+        "database/migrations/2024_01_01_000000_create_teams_table.php": _migration(
+            "        Schema::create('teams', function (Blueprint $table) { $table->id(); $table->string('old'); });"),
+        "database/migrations/2024_03_01_000000_add_plan.php": _migration(
+            "        Schema::table('teams', function (Blueprint $table) { $table->string('plan')->nullable(); });"),
+    })
+    models = _models(tmp_path)
+    assert set(models) == {"teams"}
+    teams = models["teams"]
+    assert list(_fields(teams)) == ["id", "name", "owner_id", "plan"]
+    assert _row(teams, "id") == ("bigint unsigned", "NOT NULL AUTO_INCREMENT", False, True)
+    assert _row(teams, "name") == ("varchar(255)", "NOT NULL UNIQUE DEFAULT 'none'", False, False)
+    assert _row(teams, "owner_id") == ("bigint unsigned", "", True, False)
+    owner = _fields(teams)["owner_id"]
+    assert (owner.related_model, owner.on_delete) == ("teams", "SET_NULL")
+    assert _row(teams, "plan") == ("string(255)", "", True, False)
+
+
+def test_interpreted_php(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/app_tables.php": "<?php\n\nreturn ['audit' => 'audit_log'];\n",
+        "database/migrations/2024_01_01_000000_create_logs.php": f"""{HEAD}
+return new class extends Migration
+{{
+    protected string $table = 'logs';
+
+    public function up(): void
+    {{
+        Schema::create($this->table, function (Blueprint $table) {{
+            $table->id();
+            $this->stamps($table);
+        }});
+        Schema::create(config('app_tables.audit'), function (Blueprint $table) {{
+            $table->uuid('id')->primary();
+            $table->string('event', 64);
+        }});
+        if (! Schema::hasColumn('logs', 'level')) {{
+            Schema::table('logs', fn (Blueprint $table) => $table->tinyInteger('level')->default(1));
+        }}
+        if (Schema::hasTable('missing')) {{
+            Schema::create('never', function (Blueprint $table) {{ $table->id(); }});
+        }}
+    }}
+
+    private function stamps(Blueprint $table): void
+    {{
+        $table->timestamp('logged_at')->useCurrent();
+    }}
+}};
+""",
+        # An old-style named class.
+        "database/migrations/2024_01_02_000000_create_jobs.php": f"""{HEAD}
+class CreateJobsTable extends Migration
+{{
+    public function up()
+    {{
+        Schema::create('jobs', function (Blueprint $table) {{
+            $table->bigIncrements('id');
+            $table->string('queue')->index();
+        }});
+    }}
+}}
+""",
+    })
+    models = _models(tmp_path)
+    assert set(models) == {"logs", "audit_log", "jobs"}
+    logs = models["logs"]
+    assert list(_fields(logs)) == ["id", "logged_at", "level"]
+    assert _row(logs, "logged_at") == ("timestamp", "NOT NULL DEFAULT CURRENT_TIMESTAMP", False, False)
+    assert _row(logs, "level") == ("tinyInteger", "NOT NULL DEFAULT 1", False, False)
+    assert _row(models["audit_log"], "id") == ("uuid", "NOT NULL", False, True)
+    assert models["jobs"].meta["indexes"] == "jobs_queue_index (queue)"
+
+
+def test_foreign_id_for_uses_the_model(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('shops', function (Blueprint $table) {
+            $table->uuid('id')->primary();
+        });
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->foreignIdFor(Shop::class)->constrained();
+            $table->foreignId('maker_id')->constrained('shops', 'id', 'products_maker_fk');
+        });""", uses="use App\\Models\\Shop;\n"),
+        "app/Models/Shop.php": _model("Shop", "    use HasUuids;",
+                                      use="Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Concerns\\HasUuids"),
+    })
+    products = _models(tmp_path)["products"]
+    shop = _fields(products)["shop_id"]
+    # HasUuids: foreignIdFor makes a uuid column, constrained() points at the model's table.
+    assert (shop.type, shop.related_model, shop.references) == ("uuid", "Shop", ("id",))
+    assert _fields(products)["maker_id"].related_model == "Shop"
+
+
+def test_dropping_columns_indexes_and_keys(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('owners', function (Blueprint $table) { $table->id(); });
+        Schema::create('pets', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('owner_id')->constrained();
+            $table->string('name')->unique();
+            $table->string('tag');
+            $table->index('tag');
+        });"""),
+        "database/migrations/2024_01_02_000000_b.php": _migration("""        Schema::table('pets', function (Blueprint $table) {
+            $table->dropForeign(['owner_id']);
+            $table->dropUnique(['name']);
+            $table->dropIndex('pets_tag_index');
+            $table->dropColumn(['tag']);
+        });"""),
+    })
+    pets = _models(tmp_path)["pets"]
+    assert list(_fields(pets)) == ["id", "owner_id", "name"]
+    assert not _fields(pets)["owner_id"].is_relation
+    assert _row(pets, "name") == ("string(255)", "NOT NULL", False, False)
+    assert "indexes" not in pets.meta
+
+
+def test_not_laravel_and_depth(tmp_path: Path) -> None:
+    (tmp_path / "database/migrations").mkdir(parents=True)
+    assert scan_eloquent_models(tmp_path) == ([], 0)
+    assert not has_eloquent_project(tmp_path)
+    deep = tmp_path / "a/b/c/d/e"
+    _write(deep, BLOG)
+    assert not has_eloquent_project(tmp_path)
+    assert has_eloquent_project(tmp_path / "a")
+
+
+def test_app_names(tmp_path: Path) -> None:
+    _write(tmp_path / "api", BLOG)
+    _write(tmp_path / "admin", {"database/migrations/2024_01_01_000000_a.php": USERS})
+    apps = {(m.app_name, m.table_name) for _, m in scan_eloquent_models(tmp_path)[0]}
+    assert ("admin", "users") in apps and ("api", "posts") in apps
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": USERS})
+    pairs, files = scan_eloquent_models(tmp_path, taken_names={"eloquent"})
+    assert {m.app_name for _, m in pairs} == {"eloquent_2", "admin", "api"}
+    assert files >= 3
+    excluded = scan_eloquent_models(tmp_path, exclude_globs=["api/*"])[0]
+    assert "api" not in {m.app_name for _, m in excluded}
+
+
+def test_migrations_are_read_although_django_excludes_them(tmp_path: Path) -> None:
+    _write(tmp_path, BLOG)
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    app = next(a for a in index.apps if a.name == "eloquent")
+    assert {m.orm for m in app.models} == {"eloquent"}
+    assert "Ref: eloquent.Post.user_id > eloquent.User.id [delete: cascade]" in build_dbml(index)
+
+
+def test_cli_and_mcp(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing = harden_path(str(tmp_path))
+    assert isinstance(missing, WorkspaceError)
+    assert "Laravel" in missing.message
+
+    _write(tmp_path, BLOG)
+    assert main(["describe", "Post", "--path", str(tmp_path)]) == 0
+    assert 'Schema::create("posts") (model App\\Models\\Post)' in capsys.readouterr().out
+    assert main(["describe", "post_tag", "--path", str(tmp_path)]) == 0
+    assert 'Schema::create("post_tag")' in capsys.readouterr().out
+
+    assert harden_path(str(tmp_path)) == tmp_path.resolve()
+    clear_cache()
+    out = json.loads(TOOLS["find_relations"]["handler"]({"workspace_root": str(tmp_path), "model": "User"}))
+    assert sorted((r["from"], r["field"], r["on_delete"]) for r in out["inbound"]) == [
+        ("eloquent.Post", "editor_id", "SET_NULL"),
+        ("eloquent.Post", "user_id", "CASCADE"),
+    ]
+
+
+# -- checked against `php artisan migrate` -----------------------------------
+
+
+def test_static_properties_and_project_helpers(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "app/helpers.php": """<?php
+
+if (! function_exists('rescue_if')) {
+    function rescue_if($condition, callable $callback, $default = null)
+    {
+        return value($condition) ? rescue($callback, $default) : $default;
+    }
+}
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('activities', function (Blueprint $table) {
+            $table->integer('loggable_id');
+            $table->integer('extra');
+        });
+        Schema::create('refs', function (Blueprint $table) { $table->integer('from_id'); $table->integer('to_id'); });
+        foreach (static::$columns as $name => $column) {
+            Schema::table($name, function (Blueprint $table) use ($name, $column) {
+                foreach (is_string($column) ? [$column] : $column as $col) {
+                    if (in_array($name . '.' . $col, self::$nullable)) {
+                        $table->unsignedBigInteger($col)->nullable()->change();
+                    } else {
+                        $table->unsignedBigInteger($col)->change();
+                    }
+                }
+            });
+        }
+        Schema::table('activities', function (Blueprint $table) {
+            rescue_if(Schema::hasColumn('activities', 'extra'), fn () => $table->dropColumn('extra'));
+        });""").replace("{\n    public function up", """{
+    protected static array $columns = ['activities' => 'loggable_id', 'refs' => ['from_id', 'to_id']];
+    protected static array $nullable = ['activities.loggable_id'];
+
+    public function up"""),
+    })
+    models = _models(tmp_path)
+    assert [(f.name, f.type, f.nullable) for f in models["activities"].fields] == [
+        ("loggable_id", "unsignedBigInteger", True)]
+    assert {f.name: f.type for f in models["refs"].fields} == {
+        "from_id": "unsignedBigInteger", "to_id": "unsignedBigInteger"}
+
+
+def test_schema_introspection_and_raw_index(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('owners', function (Blueprint $table) { $table->id(); });
+        Schema::create('pets', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('owner_id')->constrained();
+            $table->string('name');
+            $table->rawIndex('owner_id, name desc', 'pets_list_index');
+            $table->rawIndex('lower(name)', 'pets_lower_name_index');
+        });
+        Schema::table('pets', function (Blueprint $table) {
+            $names = collect(Schema::getIndexes('pets'))->map(fn ($i) => $i['name'])->toArray();
+            if (! in_array('pets_name_index', $names)) {
+                $table->index('name');
+            }
+            $leading = collect(Schema::getIndexes('pets'))
+                ->contains(fn (array $index): bool => Arr::first($index['columns']) === 'owner_id');
+            if (! $leading) {
+                $table->index('owner_id', 'never_needed');
+            }
+        });""", uses="use Illuminate\\Support\\Arr;\n"),
+    })
+    pets = _models(tmp_path)["pets"]
+    assert pets.meta["indexes"] == (
+        "pets_list_index (owner_id, name); pets_lower_name_index (lower(name)); pets_name_index (name)")
+
+
+@pytest.mark.parametrize(("driver", "laravel", "keyed"), [
+    ("sqlite", "^10.0", False),  # SQLiteGrammar::compileForeign: only with the table
+    ("sqlite", "^11.0", True),   # the table is rebuilt with the key
+    ("mysql", "^10.0", True),
+])
+def test_keys_added_later_on_sqlite(tmp_path: Path, driver: str, laravel: str, keyed: bool) -> None:
+    _write(tmp_path, {
+        ".env.example": f"DB_CONNECTION={driver}\n",
+        "config/database.php": """<?php
+return [
+    'default' => env('DB_CONNECTION', 'mysql'),
+    'connections' => [
+        'sqlite' => ['driver' => 'sqlite'],
+        'mysql' => ['driver' => 'mysql'],
+    ],
+];
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('owners', function (Blueprint $table) { $table->increments('id'); });
+        Schema::create('pets', function (Blueprint $table) {
+            $table->increments('id');
+            $table->unsignedInteger('owner_id');
+        });
+        Schema::table('pets', function (Blueprint $table) {
+            $table->foreign('owner_id')->references('id')->on('owners');
+        });"""),
+    }, laravel=laravel)
+    assert _fields(_models(tmp_path)["pets"])["owner_id"].is_relation is keyed
+
+
+def test_key_type_follows_unique_ids(tmp_path: Path) -> None:
+    trait = """<?php
+
+namespace App\\Models\\Concerns;
+
+use Illuminate\\Database\\Eloquent\\Concerns\\HasUuids as EloquentHasUuids;
+
+trait HasPublicUuid
+{
+    use EloquentHasUuids;
+
+    public function uniqueIds(): array
+    {
+        return ['uuid'];
+    }
+}
+"""
+    _write(tmp_path, {
+        "app/Models/Concerns/HasPublicUuid.php": trait,
+        "app/Models/Vault.php": _model("Vault", "    use HasPublicUuid;",
+                                       use="Illuminate\\Database\\Eloquent\\Model;\nuse App\\Models\\Concerns\\HasPublicUuid"),
+        "app/Models/Token.php": _model("Token", "    use HasUlids;",
+                                       use="Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Concerns\\HasUlids"),
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('vaults', function (Blueprint $table) { $table->id(); $table->uuid('uuid'); });
+        Schema::create('tokens', function (Blueprint $table) { $table->ulid('id')->primary(); });
+        Schema::create('notes', function (Blueprint $table) {
+            $table->id();
+            $table->foreignIdFor(Vault::class)->constrained();
+            $table->foreignIdFor(Token::class)->constrained();
+            $table->foreignIdFor(Client::class)->constrained();
+        });""", uses="use App\\Models\\Vault;\nuse App\\Models\\Token;\nuse Laravel\\Passport\\Client;\n"),
+        "composer.lock": json.dumps({"packages": [
+            {"name": "laravel/framework", "version": "v12.1.0"},
+            {"name": "laravel/passport", "version": "v13.0.0"},
+        ]}, indent=4),
+    })
+    models = _models(tmp_path)
+    notes = _fields(models["notes"])
+    # The trait wraps Laravel's HasUuids but gives the uuid to another column.
+    assert (notes["vault_id"].type, notes["vault_id"].related_model) == ("unsignedBigInteger", "Vault")
+    assert (notes["token_id"].type, notes["token_id"].related_model) == ("char(26)", "Token")
+    # A package model: Passport 13's Client has a uuid key in oauth_clients.
+    assert notes["client_id"].type == "uuid"
+    assert not notes["client_id"].is_relation  # oauth_clients isn't built here
+
+
+def test_dump_defaults_and_partial_unique_index(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/schema/pgsql-schema.sql": """CREATE TABLE public.tags (
+    id bigint NOT NULL,
+    name character varying(255) DEFAULT NULL::character varying,
+    slug character varying(255) NOT NULL
+);
+CREATE SEQUENCE public.tags_id_seq START WITH 1;
+ALTER TABLE ONLY public.tags ALTER COLUMN id SET DEFAULT nextval('public.tags_id_seq'::regclass);
+ALTER TABLE ONLY public.tags ADD CONSTRAINT tags_pkey PRIMARY KEY (id);
+CREATE UNIQUE INDEX tags_slug_unique ON public.tags USING btree (slug) WHERE (name IS NOT NULL);
+""",
+    })
+    tags = _models(tmp_path)["tags"]
+    assert _row(tags, "id") == ("bigint", "NOT NULL AUTO_INCREMENT", False, True)
+    assert _row(tags, "name") == ("character varying(255)", "", True, False)
+    # A partial unique index doesn't make the column unique, but is listed.
+    assert _row(tags, "slug") == ("character varying(255)", "NOT NULL", False, False)
+    assert "tags_slug_unique (slug) UNIQUE" in tags.meta["indexes"]

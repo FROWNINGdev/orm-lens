@@ -104,6 +104,12 @@ def _declaration(model: ParsedModel) -> str:
         if "collectionTable" in model.meta:
             return f"@CollectionTable {table} ({model.meta['collectionTable']})"
         return f"@Entity class {model.name} (table {table})"
+    if model.orm == "eloquent":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        model_class = model.meta.get("eloquentModel")
+        if model_class:
+            return f"Schema::create({table}) (model {model_class.split(' ')[0]})"
+        return f"Schema::create({table})"
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
