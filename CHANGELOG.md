@@ -103,6 +103,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **DBML export quotes app names that are not plain identifiers.** An app
+  named after its directory, such as `laravel.io` or `api.v2`, produced
+  `Table laravel.io.User`, which DBML rejects. Such names are now written as
+  `"laravel.io".User` in tables and refs; Django output is unchanged.
+
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
   from schema output and ER diagrams, matching Sequelize. Fixes #494.
