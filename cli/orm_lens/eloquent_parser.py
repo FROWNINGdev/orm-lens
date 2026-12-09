@@ -2351,6 +2351,33 @@ class _Runner:
         code that can't check first)."""
         return value if self.fits(*_size(value)) else UNKNOWN
 
+    def same(self, a: Any, b: Any) -> bool:
+        """``a == b`` with nested arrays compared element by element, each
+        a step: arrays that share their elements can't make it unbounded."""
+        containers = (dict, list, tuple, _Collection)
+        stack = [(a, b)]
+        while stack:
+            x, y = stack.pop()
+            self.steps += 1
+            if self.steps > _STEP_LIMIT:
+                raise _Budget()
+            if x is y:
+                continue
+            if isinstance(x, _Collection) and isinstance(y, _Collection):
+                x, y = x.items, y.items
+            if isinstance(x, dict) and isinstance(y, dict):
+                if x.keys() != y.keys():
+                    return False
+                stack.extend((x[k], y[k]) for k in x)
+            elif isinstance(x, (list, tuple)) and isinstance(y, (list, tuple)):
+                if len(x) != len(y):
+                    return False
+                stack.extend(zip(x, y))
+            elif isinstance(x, containers) or isinstance(y, containers) or x != y:
+                # An array is never equal to anything but an array.
+                return False
+        return True
+
     def fresh(self) -> None:
         """A new budget, unless this runs inside a migration that has one."""
         if self.depth == 0:
@@ -2485,7 +2512,7 @@ class _Runner:
             try:
                 for value, body in s.a[1]:
                     if not matched:
-                        matched = value is None or self.ev(value, env, frame) == subject
+                        matched = value is None or self.same(self.ev(value, env, frame), subject)
                     if matched:
                         self.run(body, env, frame)
             except _Break:
@@ -2710,7 +2737,7 @@ class _Runner:
                     cv = self.ev(c, env, frame)
                     if cv is UNKNOWN or subject is UNKNOWN:
                         return UNKNOWN
-                    if cv == subject:
+                    if self.same(cv, subject):
                         return self.ev(value, env, frame)
             return UNKNOWN
         if k == "include":
@@ -2752,9 +2779,9 @@ class _Runner:
         if a is UNKNOWN or b is UNKNOWN or isinstance(a, (_Opaque, _Raw)) or isinstance(b, (_Opaque, _Raw)):
             return UNKNOWN
         if op in ("===", "=="):
-            return a == b
+            return self.same(a, b)
         if op in ("!==", "!=", "<>"):
-            return a != b
+            return not self.same(a, b)
         if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
             if op == "+":
                 return a + b
@@ -2903,7 +2930,7 @@ class _Runner:
         if name == "in_array" and len(pos) >= 2 and isinstance(pos[1], dict):
             if pos[0] is UNKNOWN:
                 return UNKNOWN
-            return pos[0] in pos[1].values()
+            return any(self.same(pos[0], v) for v in pos[1].values())
         if name == "count" and pos and isinstance(pos[0], dict):
             return len(pos[0])
         if name in ("implode", "join") and len(pos) == 2:
@@ -3735,7 +3762,7 @@ class _Collection:
                 if any(answers):
                     return True
                 return UNKNOWN if None in answers else False
-            return pos[0] in self.items.values()
+            return any(runner.same(pos[0], v) for v in self.items.values())
         if name == "pluck" and pos and isinstance(pos[0], str):
             return _Collection(_php_array([v.get(pos[0]) if isinstance(v, dict) else UNKNOWN
                                            for v in self.items.values()]))
@@ -3844,7 +3871,7 @@ class _Project:
             path = self.root / path
         try:
             names = (path.name, path.resolve().name)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return None
         if any(not n.lower().endswith(".sql") or n.lower().startswith(".env") for n in names):
             return None
@@ -4241,7 +4268,49 @@ _ON_DELETE = {"cascade": "CASCADE", "set null": "SET_NULL", "restrict": "RESTRIC
               "set default": "SET_DEFAULT"}
 
 
+# A literal is rendered up to this many characters and this nesting; past
+# that it is ``?``. Arrays may share their elements (``$a = [$a, $a]``), so
+# their rendered size can be far beyond what building them cost.
+_LITERAL_LIMIT = 256 * 1024
+_LITERAL_DEPTH = 64
+
+
+class _TooBig(Exception):
+    pass
+
+
 def _php_literal(v: Any) -> str:
+    """``v`` as PHP source; ``?`` for a value this can't show or one too big."""
+    out: list[str] = []
+    left = [_LITERAL_LIMIT]
+
+    def put(text: str) -> None:
+        left[0] -= len(text)
+        if left[0] < 0:
+            raise _TooBig()
+        out.append(text)
+
+    def walk(value: Any, depth: int) -> None:
+        if not isinstance(value, dict):
+            put(_php_scalar(value))
+            return
+        if depth >= _LITERAL_DEPTH:
+            raise _TooBig()
+        put("[")
+        for i, item in enumerate(value.values()):
+            if i:
+                put(", ")
+            walk(item, depth + 1)
+        put("]")
+
+    try:
+        walk(v, 0)
+    except _TooBig:
+        return "?"
+    return "".join(out)
+
+
+def _php_scalar(v: Any) -> str:
     if isinstance(v, _Raw):
         return v.sql
     if v is True:
@@ -4256,8 +4325,6 @@ def _php_literal(v: Any) -> str:
         return str(int(v))
     if isinstance(v, (int, float)):
         return str(v)
-    if isinstance(v, dict):
-        return "[" + ", ".join(_php_literal(x) for x in v.values()) + "]"
     return "?"
 
 
@@ -4283,7 +4350,12 @@ def _render_type(attrs: dict[str, Any]) -> str:
             out = f"float({_php_literal(attrs['total'])}, {_php_literal(attrs.get('places', 2))})"
     elif kind in ("enum", "set"):
         allowed = _values(attrs.get("allowed"))
-        out = f"{kind}({', '.join(_php_literal(v) for v in allowed)})" if allowed is not None else kind
+        if allowed is not None:
+            # One budget for the whole list: ``[...]`` without its brackets.
+            listed = _php_literal(_php_array(allowed))
+            out = f"{kind}({listed[1:-1] if listed != '?' else '?'})"
+        else:
+            out = kind
     elif kind == "binary" and attrs.get("length") is not None:
         out = f"binary({_php_literal(attrs['length'])})"
     elif kind in ("dateTime", "dateTimeTz", "time", "timeTz", "timestamp", "timestampTz") and \
@@ -4309,7 +4381,8 @@ def _render_args(col: _Col, unique: bool) -> str:
         parts.append("AUTO_INCREMENT")
     generated = a.get("storedAs") or a.get("virtualAs")
     if generated:
-        parts.append(f"AS ({generated.sql if isinstance(generated, _Raw) else generated})")
+        expression = generated.sql if isinstance(generated, _Raw) else generated
+        parts.append(f"AS ({expression if isinstance(expression, str) else '?'})")
     # Last, so a default's text is never read as one of the words above.
     if a.get("useCurrent"):
         parts.append("DEFAULT CURRENT_TIMESTAMP")

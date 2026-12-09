@@ -876,3 +876,94 @@ def test_long_interpolated_strings_lex_in_linear_time(unit: str) -> None:
     began = time.perf_counter()
     parse_php(Path("big.php"), text)
     assert time.perf_counter() - began < 5
+
+
+# -- review of #505, round 3 --------------------------------------------------
+
+
+def test_a_path_with_a_nul_byte_is_an_unknown_value(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('notes', function (Blueprint $table) {
+            $table->string('body')->default(file_get_contents(database_path("bad\\0.sql")));
+        });""")})
+    assert _fields(_models(tmp_path)["notes"])["body"].args == "NOT NULL DEFAULT ?"
+
+
+def _bounded_scan(tmp_path: Path, body: str) -> dict[str, ParsedModel]:
+    import time
+    import tracemalloc
+
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration(body),
+        "database/migrations/2024_01_02_000000_b.php": _migration(
+            "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
+    })
+    tracemalloc.start()
+    began = time.perf_counter()
+    try:
+        models = _models(tmp_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert "after" in models
+    assert peak < 64 * 1024 * 1024
+    assert time.perf_counter() - began < 10
+    return models
+
+
+_RENDER_ROUNDS = ", ".join(str(i) for i in range(24))
+_COMPARE_ROUNDS = ", ".join(str(i) for i in range(28))
+
+
+@pytest.mark.parametrize(("use", "column", "expected"), [
+    ("$table->json('doc')->default($a);", "doc", ("json", "NOT NULL DEFAULT ?")),
+    ("$table->enum('kind', $a);", "kind", ("enum(?)", "NOT NULL")),
+    ("$table->string('total')->storedAs($a);", "total", ("string(255)", "NOT NULL AS (?)")),
+])
+def test_shared_nested_arrays_are_not_expanded(tmp_path: Path, use: str, column: str,
+                                               expected: tuple[str, str]) -> None:
+    models = _bounded_scan(tmp_path, f"""        $a = ['x'];
+        foreach ([{_RENDER_ROUNDS}] as $i) {{
+            $a = [$a, $a];
+        }}
+        Schema::create('docs', function (Blueprint $table) use ($a) {{
+            {use}
+        }});""")
+    field = _fields(models["docs"])[column]
+    assert (field.type, field.args) == expected
+
+
+def test_deeply_nested_default_is_not_rendered(tmp_path: Path) -> None:
+    rounds = ", ".join(str(i) for i in range(5000))
+    models = _bounded_scan(tmp_path, f"""        $a = 'x';
+        foreach ([{rounds}] as $i) {{
+            $a = [$a];
+        }}
+        Schema::create('docs', function (Blueprint $table) use ($a) {{
+            $table->json('doc')->default($a);
+        }});""")
+    assert _fields(models["docs"])["doc"].args == "NOT NULL DEFAULT ?"
+
+
+@pytest.mark.parametrize("compare", ["$a == $b", "$a !== $b", "in_array($a, [$b])", "collect([$b])->contains($a)"])
+def test_comparing_shared_nested_arrays_is_bounded(tmp_path: Path, compare: str) -> None:
+    _bounded_scan(tmp_path, f"""        $a = ['x'];
+        $b = ['x'];
+        foreach ([{_COMPARE_ROUNDS}] as $i) {{
+            $a = [$a, $a];
+            $b = [$b, $b];
+        }}
+        if ({compare}) {{
+            Schema::create('compared', function (Blueprint $table) {{ $table->id(); }});
+        }}""")
+
+
+def test_flat_and_small_nested_defaults_render_as_before(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('docs', function (Blueprint $table) {
+            $table->json('tags')->default(['a', 'b']);
+            $table->json('tree')->default(['a' => ['b' => [1, 2.5, true, null]]]);
+            $table->enum('kind', ['x', "it's"]);
+        });""")})
+    docs = _fields(_models(tmp_path)["docs"])
+    assert docs["tags"].args == "NOT NULL DEFAULT ['a', 'b']"
+    assert docs["tree"].args == "NOT NULL DEFAULT [[[1, 2.5, true, NULL]]]"
+    assert docs["kind"].type == "enum('x', 'it\\'s')"
