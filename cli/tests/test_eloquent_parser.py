@@ -967,3 +967,48 @@ def test_flat_and_small_nested_defaults_render_as_before(tmp_path: Path) -> None
     assert docs["tags"].args == "NOT NULL DEFAULT ['a', 'b']"
     assert docs["tree"].args == "NOT NULL DEFAULT [[[1, 2.5, true, NULL]]]"
     assert docs["kind"].type == "enum('x', 'it\\'s')"
+
+
+# -- review of #505, round 4 --------------------------------------------------
+
+
+def test_arrays_are_values(tmp_path: Path) -> None:
+    # PHP copies an array on assignment and when it is captured: changing
+    # one copy never changes another, and `$a[] = $a` appends the old $a.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $cols = ['a'];
+        $more = $cols;
+        $more[] = 'b';
+        $fn = function (Blueprint $table) use ($cols) {
+            foreach ($cols as $c) {
+                $table->string('f_' . $c);
+            }
+        };
+        $cols[] = 'late';
+        $self = ['x'];
+        $self[] = $self;
+        $self['k'] = $self;
+        Schema::create('t', function (Blueprint $table) use ($cols, $more, $self) {
+            foreach ($more as $c) {
+                $table->string('m_' . $c);
+            }
+            $table->json('doc')->default($self);
+        });
+        Schema::create('u', $fn);""")})
+    models = _models(tmp_path)
+    assert [f.name for f in models["t"].fields] == ["m_a", "m_b", "doc"]
+    assert _fields(models["t"])["doc"].args == "NOT NULL DEFAULT ['x', ['x'], ['x', ['x']]]"
+    assert [f.name for f in models["u"].fields] == ["f_a"]
+
+
+@pytest.mark.parametrize("size", [20, 1000])
+def test_comparing_arrays_appended_to_themselves_is_bounded(tmp_path: Path, size: int) -> None:
+    items = ", ".join(str(i) for i in range(size))
+    models = _bounded_scan(tmp_path, f"""        $a = [{items}];
+        $b = [{items}];
+        $a[] = $a;
+        $b[] = $b;
+        if ($a == $b) {{
+            Schema::create('equal', function (Blueprint $table) {{ $table->id(); }});
+        }}""")
+    # Two equal values: the comparison finishes, within the step budget.
+    assert "equal" in models

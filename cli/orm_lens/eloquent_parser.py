@@ -2274,6 +2274,8 @@ class _Runner:
         self.p = project
         self.steps = 0
         self.depth = 0
+        self.owned: dict[int, dict[Any, Any]] = {}
+        """Arrays only one variable holds, by id: changed in place."""
 
     # -- entry points --------------------------------------------------------
 
@@ -2281,7 +2283,7 @@ class _Runner:
         cls = self.migration_class(f)
         if cls is None:
             # An old-style file with statements at the top level.
-            self.steps = 0
+            self.steps, self.owned = 0, {}
             frame = _Frame(f, None, None)
             with contextlib.suppress(_Return, _Break, _Continue, _Budget, RecursionError):
                 self.run(f.stmts, {}, frame)
@@ -2290,7 +2292,7 @@ class _Runner:
         up = self.find_method(cls, "up")
         if up is None or up.body is None:
             return
-        self.steps = 0
+        self.steps, self.owned = 0, {}
         with contextlib.suppress(_Budget, RecursionError):
             self.invoke(up, [], this, cls)
 
@@ -2351,6 +2353,31 @@ class _Runner:
         code that can't check first)."""
         return value if self.fits(*_size(value)) else UNKNOWN
 
+    def release(self, value: Any) -> Any:
+        """``value`` read from a variable: the array may now be held
+        elsewhere too, so it is no longer changed in place."""
+        if type(value) is dict:
+            self.owned.pop(id(value), None)
+        return value
+
+    def writable(self, env: dict[str, Any], name: str) -> dict[Any, Any] | None:
+        """The array in ``$name``, ready to change in place: PHP arrays are
+        values, so one that may be held elsewhere (read from the variable,
+        captured, passed, appended) is copied first, against the budget.
+        ``None`` when it would pass the size cap."""
+        arr = env.get(name)
+        if not isinstance(arr, dict):
+            arr = {}
+        elif self.owned.get(id(arr)) is not arr:
+            if not self.fits(items=len(arr)):
+                return None
+            arr = dict(arr)
+        elif len(arr) >= _MAX_ITEMS:
+            return None
+        env[name] = arr
+        self.owned[id(arr)] = arr
+        return arr
+
     def same(self, a: Any, b: Any) -> bool:
         """``a == b`` with nested arrays compared element by element, each
         a step: arrays that share their elements can't make it unbounded."""
@@ -2366,12 +2393,22 @@ class _Runner:
             if isinstance(x, _Collection) and isinstance(y, _Collection):
                 x, y = x.items, y.items
             if isinstance(x, dict) and isinstance(y, dict):
+                if len(x) != len(y):
+                    return False
+                # Every pair stacked is paid for first, so the stack never
+                # holds more than the budget allows.
+                self.steps += len(x)
+                if self.steps > _STEP_LIMIT:
+                    raise _Budget()
                 if x.keys() != y.keys():
                     return False
                 stack.extend((x[k], y[k]) for k in x)
             elif isinstance(x, (list, tuple)) and isinstance(y, (list, tuple)):
                 if len(x) != len(y):
                     return False
+                self.steps += len(x)
+                if self.steps > _STEP_LIMIT:
+                    raise _Budget()
                 stack.extend(zip(x, y))
             elif isinstance(x, containers) or isinstance(y, containers) or x != y:
                 # An array is never equal to anything but an array.
@@ -2382,6 +2419,7 @@ class _Runner:
         """A new budget, unless this runs inside a migration that has one."""
         if self.depth == 0:
             self.steps = 0
+            self.owned = {}
 
     def eval_static(self, node: _N, cls: _Class) -> Any:
         """A property default or constant, in the context of ``cls``."""
@@ -2542,10 +2580,10 @@ class _Runner:
         elif target.k == "idx":
             base = target.a[0]
             if base.k == "var":
-                arr = env.get(base.a[0])
-                if not isinstance(arr, dict):
-                    arr = {}
-                    env[base.a[0]] = arr
+                arr = self.writable(env, base.a[0])
+                if arr is None:
+                    env[base.a[0]] = UNKNOWN
+                    return
                 if target.a[1] is None:
                     arr[max((k for k in arr if isinstance(k, int)), default=-1) + 1] = value
                 else:
@@ -2564,7 +2602,7 @@ class _Runner:
             name = n.a[0]
             if name == "this":
                 return frame.this
-            return env.get(name)
+            return self.release(env.get(name))
         if k == "istr":
             out = []
             for p in n.a[0]:
@@ -2666,10 +2704,12 @@ class _Runner:
             return UNKNOWN if t is None else not t
         if k == "closure":
             params, uses, body, _static = n.a
-            captured = {u: env.get(u) for u in uses}
+            captured = {u: self.release(env.get(u)) for u in uses}
             return _ClosureVal(params, body, False, captured, frame)
         if k == "arrow":
             params, body = n.a
+            for value in env.values():
+                self.release(value)
             return _ClosureVal(params, body, True, dict(env), frame)
         if k == "magic":
             if n.a[0] == "__dir__":
