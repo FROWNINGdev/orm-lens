@@ -28,16 +28,17 @@ ORM_LABELS = {
     "sequelize": "Sequelize",
     "gorm": "GORM",
     "jpa": "JPA",
+    "eloquent": "Eloquent",
 }
 
-#: ORMs whose models are read from a schema file, TypeScript, Go or Java rather
+#: ORMs whose models are read from a schema file, TypeScript, Go, Java or PHP rather
 #: than from Python code. A Python relation never points at one of their models, every schema
 #: is an app of its own, and a foreign key is a column with its own type.
-SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa"})
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa", "eloquent"})
 
 
 def schema_model_names(index: Any) -> dict[str, set[str]]:
-    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA) of each app. A key
+    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA, Eloquent) of each app. A key
     in a schema file always points inside that same schema."""
     out: dict[str, set[str]] = {}
     for app in index.apps:
@@ -207,7 +208,10 @@ class ParsedModel:
     ``TableName()`` returns, or the struct name in snake_case and plural,
     or singular with ``SingularTable: true``, after a ``TablePrefix``. JPA:
     ``@Table(name)``, or the entity name, as the naming strategy writes it
-    (snake_case under Spring Boot), after its schema when it names one."""
+    (snake_case under Spring Boot), after its schema when it names one.
+    Eloquent: the table the migrations build (``Schema::create``); the
+    model mapped to it has ``$table``, or its class name in snake_case
+    and plural (``Str::snake(Str::pluralStudly())``)."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
@@ -258,6 +262,13 @@ class ParsedModel:
             "fields": [f.to_dict() for f in self.fields],
             "meta": dict(self.meta),
         }
+        if self.orm in SCHEMA_ORMS:
+            # A column declared in another file than the model's (a later
+            # migration, a mapped superclass, an embedded struct): its
+            # lineNumber is in that file.
+            for f, row in zip(self.fields, out["fields"]):
+                if f.declaration_file and f.declaration_file != self.file_path:
+                    row["declarationFile"] = f.declaration_file
         if self.orm != "django":
             out["orm"] = self.orm
             out["tableName"] = self.table_name
@@ -366,13 +377,17 @@ def find_model(
     consistent — a divergence used to silently return wrong results when the
     two lookup paths drifted.
     """
-    if "." in ref:
-        app_name, model_name = ref.split(".", 1)
+    # An app named after a directory may have dots (``api.v2``): try each
+    # dot in turn, the first one first.
+    start = ref.find(".")
+    while start > 0:
+        app_name, model_name = ref[:start], ref[start + 1:]
         for app in index.apps:
             if app.name == app_name:
                 for m in app.models:
                     if m.name == model_name:
                         return m
+        start = ref.find(".", start + 1)
     for app in index.apps:
         for m in app.models:
             if m.name == ref:
