@@ -4,7 +4,9 @@
 
 Django already answers it with `makemigrations --check`. That needs a working settings module, an importable app registry, and every third-party dependency installed. On a cold clone, a broken venv, or a CI job that deliberately does not boot the project, the answer is unavailable exactly when acting on it would be cheapest.
 
-This does it from source. Each app's migrations are replayed in numeric order — `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel`, `RenameModel` — into the set of fields the migrations believe each model has. That is then compared against what `models.py` declares.
+ORM Lens checks this from source. Within each app, it follows the migration dependencies it can read statically. Among migrations ready to replay, it sorts by numeric prefix and then by filename. It uses `CreateModel`, `AddField`, `RemoveField`, `RenameField`, `DeleteModel` and `RenameModel` to build the model and field state it compares with `models.py`.
+
+A dependency list assigned through a variable, such as `dependencies = DEPS`, is skipped during static parsing. This can change replay order and make a migrated field appear missing. If a drift result is unexpected, check the replay order against Django's migration order.
 
 `AlterField` is not replayed: it changes a column's type or options, never whether the field exists, so it cannot produce drift in this sense.
 
@@ -13,7 +15,7 @@ This does it from source. Each app's migrations are replayed in numeric order �
 | Drift | Meaning | Exit code |
 |---|---|---|
 | Declared in `models.py`, never migrated | Somebody edited a model and forgot `makemigrations`. The column will not exist; the first query touching it fails. | **1** |
-| Model declared with no `CreateModel` anywhere | Same failure, whole table. | **1** |
+| Model declared in code, absent from the replayed migration state | The drift applies to the whole table. | **1** |
 | Migrated, no longer declared | A column nothing reads. Usually harmless; occasionally a half-finished removal still holding `NOT NULL`. | 0 |
 | Created by migrations, model not found | Stale table, or the model lives outside the parsed tree. | 0 |
 
