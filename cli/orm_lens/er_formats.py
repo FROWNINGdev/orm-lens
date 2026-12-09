@@ -265,6 +265,15 @@ def _dbml_name(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _dbml_table(qualified: str) -> str:
+    """``app.Model`` as a DBML schema-qualified table name. An app named after
+    its directory may hold a dot or a dash (``laravel.io``), which DBML only
+    reads in double quotes; a model name never has a dot, so the last one
+    splits them."""
+    app, _, model = qualified.rpartition(".")
+    return f"{_dbml_name(app)}.{_dbml_name(model)}"
+
+
 def build_dbml(index: WorkspaceIndex) -> str:
     """DBML document — paste into https://dbdiagram.io/d."""
     lines: list[str] = [
@@ -275,7 +284,7 @@ def build_dbml(index: WorkspaceIndex) -> str:
     for app in index.apps:
         for model in app.models:
             pk = _pk_field(model)
-            lines.append(f"Table {app.name}.{model.name} {{")
+            lines.append(f"Table {_dbml_table(f'{app.name}.{model.name}')} {{")
             if pk is None:
                 lines.append(f"  id {_implicit_pk_type(model)} [pk]")
             pk_columns = _primary_key_columns(model)
@@ -317,7 +326,7 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if len(e.columns) > 1:
             source = f"({', '.join(map(_dbml_name, e.columns))})"
             target = f"({', '.join(map(_dbml_name, e.references))})"
-        lines.append(f"Ref: {e.src}.{source} {arrow} {e.target}.{target}{suffix}")
+        lines.append(f"Ref: {_dbml_table(e.src)}.{source} {arrow} {_dbml_table(e.target)}.{target}{suffix}")
     return "\n".join(lines).rstrip() + "\n"
 
 
