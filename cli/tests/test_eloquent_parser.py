@@ -1367,35 +1367,53 @@ def test_an_unexpected_error_skips_only_its_migration(tmp_path: Path, monkeypatc
                                                       where: str) -> None:
     from orm_lens import eloquent_parser
 
-    def boom(*_args: object) -> None:
-        raise ZeroDivisionError("a bug in the reader")
+    # Only the first migration meets the bug; the second is read as usual.
+    def first(path: Path) -> bool:
+        return path.name.startswith("2024_01_01")
 
     if where == "parse":
-        monkeypatch.setattr(eloquent_parser._Parser, "file", boom)
+        parse = eloquent_parser._Parser.file
+
+        def broken_parse(self: eloquent_parser._Parser) -> None:
+            if first(self.f.path):
+                raise ZeroDivisionError("a bug in the reader")
+            parse(self)
+
+        monkeypatch.setattr(eloquent_parser._Parser, "file", broken_parse)
     else:
-        monkeypatch.setattr(eloquent_parser._Runner, "binary", boom)
+        binary = eloquent_parser._Runner.binary
+
+        def broken_binary(self: eloquent_parser._Runner, n: object, env: object, frame: eloquent_parser._Frame) -> object:
+            if first(frame.file.path):
+                raise ZeroDivisionError("a bug in the reader")
+            return binary(self, n, env, frame)
+
+        monkeypatch.setattr(eloquent_parser._Runner, "binary", broken_binary)
     _write(tmp_path, {
         "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('first', function (Blueprint $table) { $table->id(); });
         $x = 1 + 1;
         Schema::create('skipped', function (Blueprint $table) { $table->id(); });"""),
-        "database/migrations/2024_01_02_000000_b.php": f"{HEAD}\nSchema::create('after', function ($table) {{ $table->id(); }});\n",
+        "database/migrations/2024_01_02_000000_b.php": _migration("""        $y = 2 + 2;
+        Schema::create('after', function (Blueprint $table) { $table->id(); });"""),
     })
     models = _models(tmp_path)
     # A file that can't be parsed is skipped whole; one that fails running
-    # keeps what ran before. The old-style file b is parsed too: with the
-    # parser broken it is skipped as well.
-    expected = set() if where == "parse" else {"first", "after"}
+    # keeps what ran before.
+    expected = {"after"} if where == "parse" else {"first", "after"}
     assert set(models) == expected
 
 
-def _connection_config(driver: str) -> str:
-    return f"<?php\n\nreturn ['default' => 'main', 'connections' => ['main' => ['driver' => '{driver}']]];\n"
+def _connection_config(driver: str, reporting: str = "mysql") -> str:
+    return (f"<?php\n\nreturn ['default' => 'main', 'connections' => ['main' => ['driver' => '{driver}'], "
+            f"'reporting' => ['driver' => '{reporting}']]];\n")
 
 
 def test_the_dump_is_read_with_its_connections_driver(tmp_path: Path) -> None:
+    # The default connection is SQLite, the dump's is MariaDB: index names
+    # are per table there.
     _write(tmp_path, {
-        "config/database.php": _connection_config("mariadb"),
-        "database/schema/main-schema.sql": """CREATE TABLE `logs` (
+        "config/database.php": _connection_config("sqlite", reporting="mariadb"),
+        "database/schema/reporting-schema.sql": """CREATE TABLE `logs` (
   `body` varchar(255) NOT NULL,
   KEY `lookup_idx` (`body`)
 );
@@ -1444,3 +1462,129 @@ def test_an_int_and_a_float_are_ordered_as_floats(tmp_path: Path) -> None:
         "        Schema::create(PHP_INT_MAX < PHP_INT_MAX + 1 ? 'less' : 'not_less', "
         "function (Blueprint $table) { $table->id(); });")})
     assert set(_models(tmp_path)) == {"not_less"}
+
+
+# -- review of #505, round 9 --------------------------------------------------
+
+
+def test_the_dumps_tables_are_on_its_connection(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/database.php": _connection_config("mysql", reporting="sqlite"),
+        "database/schema/reporting-schema.sql": """CREATE TABLE logs (
+  body varchar(255) NOT NULL
+);
+CREATE INDEX lookup_idx ON logs (body);
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::connection('reporting')->create('users', function (Blueprint $table) {
+            $table->string('note');
+        });
+        DB::connection('reporting')->statement('CREATE INDEX IF NOT EXISTS lookup_idx ON users (note)');"""),
+    })
+    models = _models(tmp_path)
+    assert models["logs"].meta.get("connection") == "reporting"
+    assert "indexes" not in models["users"].meta
+
+
+def test_a_dump_with_no_known_default_is_the_defaults(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/schema/mysql-schema.sql": """CREATE TABLE logs (
+  body varchar(255) NOT NULL
+);
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::table('logs', function (Blueprint $table) {
+            $table->string('note');
+        });"""),
+    })
+    models = _models(tmp_path)
+    assert "connection" not in models["logs"].meta
+    assert {"body", "note"} <= {f.name for f in models["logs"].fields}
+
+
+def test_a_budget_spent_does_not_reach_the_next_constructor(tmp_path: Path) -> None:
+    rounds = ", ".join(str(i) for i in range(100))
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration(f"""        foreach ([{rounds}] as $i) {{
+            foreach ([{rounds}] as $j) {{
+                foreach ([{rounds}] as $k) {{
+                    $x = $k;
+                }}
+            }}
+        }}"""),
+        "database/migrations/2024_01_02_000000_b.php": f"""{HEAD}
+return new class extends Migration
+{{
+    private $name;
+
+    public function __construct()
+    {{
+        $this->name = 'made';
+    }}
+
+    public function up(): void
+    {{
+        Schema::create($this->name, function (Blueprint $table) {{ $table->id(); }});
+    }}
+}};
+""",
+    })
+    assert set(_models(tmp_path)) == {"made"}
+
+
+def test_numbers_are_ascii_and_any_length(tmp_path: Path) -> None:
+    # The values are what PHP 8.4 gives.
+    zeros = "0" * 4300
+    nines = "9" * 5000
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration(f"""        Schema::create('t', function (Blueprint $table) {{
+            $table->integer('arabic')->default((int) '\u0661\u0662 months');
+            $table->integer('zeros')->default((int) '{zeros}7');
+            $table->integer('long')->default((int) '{nines}');
+            $table->integer('short')->default((int) '99999999999999999999 x');
+            $table->float('literal')->default(1{zeros});
+            $table->string('c_' . \u0661\u0662);
+        }});
+        $keys = ['99999999999999999999' => 'big', '\u0661' => 'arabic', '7' => 'seven', '-0' => 'negzero'];
+        Schema::create('k', function (Blueprint $table) use ($keys) {{
+            foreach ($keys as $key => $name) {{
+                $table->string($name . (is_string($key) ? '_string' : '_int'));
+            }}
+        }});""")})
+    models = _models(tmp_path)
+    assert {name: f.args for name, f in _fields(models["t"]).items()} == {
+        "arabic": "NOT NULL DEFAULT 0",
+        "zeros": "NOT NULL DEFAULT 7",
+        "long": "NOT NULL DEFAULT 0",
+        "short": "NOT NULL DEFAULT 9223372036854775807",
+        "literal": "NOT NULL DEFAULT INF",
+    }
+    assert list(_fields(models["k"])) == ["big_string", "arabic_string", "seven_int", "negzero_string"]
+
+
+def test_overlong_numbers_in_the_project_settings_are_ignored(tmp_path: Path) -> None:
+    nines = "9" * 5000
+    _write(tmp_path, {
+        "app/Providers/AppServiceProvider.php": f"<?php\n\nSchema::defaultStringLength({nines});\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration(
+            "        Schema::create('t', function (Blueprint $table) { $table->string('name'); });"),
+    }, laravel="^" + nines)
+    assert _fields(_models(tmp_path)["t"])["name"].type == "string(255)"
+
+
+def test_php_string_functions(tmp_path: Path) -> None:
+    # PHP 8.4: strtolower, strtoupper and ucfirst change ASCII letters only,
+    # trim strips " \t\n\r\0\x0B", and Str::studly splits on space, - and _.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('t', function (Blueprint $table) {
+            $table->string(strtolower('\u00c4B'));
+            $table->string(mb_strtolower('\u00c4C'));
+            $table->string(ucfirst('\u00e9lan'));
+            $table->string(trim("\\0 d\\u{a0}"));
+            $table->string(Str::studly("e\\tf-g h_i"));
+            $table->string(Str::snake('\u00dfa b'));
+        });""", uses="use Illuminate\\Support\\Str;\n")})
+    assert list(_fields(_models(tmp_path)["t"])) == [
+        "\u00c4b", "\u00e4c", "\u00e9lan", "d\u00a0", "E\tfGHI", "\u00dfa_b"]
+
+
+def test_sql_whitespace_is_ascii_and_names_are_not(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        DB::statement("CREATE\\u{a0}TABLE spaced (id int)");
+        DB::statement('CREATE TABLE \u00e9t\u00e9 (id int)');""")})
+    assert set(_models(tmp_path)) == {"\u00e9t\u00e9"}
