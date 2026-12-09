@@ -314,8 +314,17 @@ _INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 63 - 1
 
 
 def _php_int(v: int) -> int | float:
-    """An integer as PHP keeps it: past 64 bits it is a float."""
-    return v if _INT_MIN <= v <= _INT_MAX else float(v)
+    """An integer as PHP keeps it: past 64 bits it is a float, and past
+    the float range INF."""
+    if _INT_MIN <= v <= _INT_MAX:
+        return v
+    try:
+        return float(v)
+    except OverflowError:
+        return math.inf if v > 0 else -math.inf
+
+
+_NUMERIC_PREFIX = re.compile(r"[ \t\n\r\v\f]*[+-]?(?:\d+(\.\d*)?|(\.\d+))([eE][+-]?\d+)?")
 
 
 def _wrap_int(v: float) -> int:
@@ -1430,9 +1439,10 @@ def parse_php(path: Path, text: str) -> _PhpFile:
     f = _PhpFile(path=path, text=text)
     try:
         toks = _lex(text)
-    except (_LexError, RecursionError):
+    except Exception:  # one unreadable file never stops the scan
         return f
-    _Parser(f, toks).file()
+    with contextlib.suppress(Exception):
+        _Parser(f, toks).file()
     return f
 
 
@@ -1652,10 +1662,13 @@ class _SqlApplier:
     """Applies SQL DDL to the schema state: a ``schema:dump`` file, or the
     SQL of a ``DB::statement``."""
 
-    def __init__(self, schema: _Schema, file: str, connection: str | None = None, driver: Any = None) -> None:
+    def __init__(self, schema: _Schema, file: str, connection: str | None = None, driver: Any = None,
+                 default: str | None = None) -> None:
         self.schema = schema
         self.file = file
         self.connection = connection
+        self.default = default
+        """The default connection: a table made without naming one is on it."""
         self.driver = driver
         """The connection's driver, when known: index names are per table
         only on MySQL and MariaDB."""
@@ -1681,7 +1694,7 @@ class _SqlApplier:
             masked, raw = _strip_pair(stmt.masked[lead:], stmt.raw)
             try:
                 self.statement(masked, raw, line_of(stmt.offset))
-            except (IndexError, ValueError):
+            except Exception:  # a statement this can't read is skipped
                 continue
 
     def statement(self, masked: str, raw: str, line: int) -> None:
@@ -1708,7 +1721,7 @@ class _SqlApplier:
             if m.group(2) and (name.lower() in tbl.indexes or (
                     self.driver not in ("mysql", "mariadb") and any(
                         name.lower() in t.indexes for t in self.schema.tables.values()
-                        if t.connection == tbl.connection))):
+                        if (t.connection or self.default) == (tbl.connection or self.default)))):
                 return
             word = masked[: m.end()].upper()
             kind = "unique" if m.group(1) else "fulltext" if "FULLTEXT" in word else "spatialIndex" if "SPATIAL" in word else "index"
@@ -2599,14 +2612,14 @@ class _Runner:
         try:
             self.fresh()
             return self.ev(node, {}, _Frame(cls.file, cls, None))
-        except (_Budget, RecursionError, _Return, _Break, _Continue):
+        except Exception:  # the budget, stray control flow, or a value this can't compute
             return UNKNOWN
 
     def call_static_method(self, method: _Method, model: _ModelClass) -> Any:
         try:
             self.fresh()
             return self.invoke(method, [], _ModelObj(model), model.cls)
-        except (_Budget, RecursionError, _Break, _Continue):
+        except Exception:  # the budget, stray control flow, or a value this can't compute
             return UNKNOWN
 
     def invoke(self, method: _Method, args: list[Any], this: Any, cls: _Class,
@@ -2875,11 +2888,18 @@ class _Runner:
                     return int(v)
                 if isinstance(v, float):
                     return _wrap_int(v)
-                # A numeric string past 64 bits saturates.
-                try:
-                    parsed = int(v) if re.fullmatch(r"\s*[+-]?\d+\s*", v) else int(float(v))
-                except (ValueError, OverflowError):
+                # The numeric prefix (``'12 months'`` is 12); past 64 bits
+                # it saturates, and INF is 0.
+                m = _NUMERIC_PREFIX.match(v)
+                if m is None:
                     return 0
+                if m.group(1) is None and m.group(2) is None and m.group(3) is None:
+                    parsed = int(m.group(0))
+                else:
+                    number = float(m.group(0))
+                    if not math.isfinite(number):
+                        return 0
+                    parsed = int(number)
                 return min(max(parsed, _INT_MIN), _INT_MAX)
             if kind in ("bool", "boolean"):
                 t = _truth(v)
@@ -3024,14 +3044,16 @@ class _Runner:
                 # int64, as PHP: a result past it is a float (finite, or INF).
                 r = a + b if op == "+" else a - b if op == "-" else a * b
                 return _php_int(r) if isinstance(r, int) else r
+            # An int and a float are compared as two floats, as in PHP.
+            fa, fb = (float(a), float(b)) if isinstance(a, float) or isinstance(b, float) else (a, b)
             if op == "<":
-                return a < b
+                return fa < fb
             if op == ">":
-                return a > b
+                return fa > fb
             if op == "<=":
-                return a <= b
+                return fa <= fb
             if op == ">=":
-                return a >= b
+                return fa >= fb
         if op == "+" and isinstance(a, dict) and isinstance(b, dict):
             return {**b, **a}
         return UNKNOWN
@@ -3561,7 +3583,8 @@ class _Runner:
             if isinstance(sql, _Raw):
                 sql = sql.sql
             if isinstance(sql, str):
-                _SqlApplier(self.p.schema, str(frame.file.path), c.name, self.p.driver(c.name)).apply(sql, line)
+                _SqlApplier(self.p.schema, str(frame.file.path), c.name, self.p.driver(c.name),
+                            self.p.default_connection()).apply(sql, line)
             return True
         if name == "raw":
             return _Raw(str(pos[0])) if pos and isinstance(pos[0], (str, int, float)) else UNKNOWN
@@ -4160,7 +4183,7 @@ class _Project:
                         self.runner.run(f.stmts, {}, frame)
                     except _Return as r:
                         self._config[head] = r.value
-                    except (_Budget, RecursionError, _Break, _Continue):
+                    except Exception:  # an unreadable config is unknown
                         pass
         value = self._config[head]
         for part in rest.split(".") if rest else []:
@@ -4981,7 +5004,9 @@ def _load_project(directory: Path, root: Path, exclude_globs: Sequence[str]) -> 
     if dump is not None:
         text = p.read(dump)
         if text:
-            _SqlApplier(p.schema, str(dump)).apply(text)
+            # ``<connection>-schema.sql``
+            connection = dump.name[: -len("-schema.sql")]
+            _SqlApplier(p.schema, str(dump), driver=p.driver(connection), default=p.default_connection()).apply(text)
             ran = _dump_migrations(text) & {m.stem for m in migrations}
     for path in migrations:
         if path.stem in ran:
@@ -4989,8 +5014,10 @@ def _load_project(directory: Path, root: Path, exclude_globs: Sequence[str]) -> 
         text = p.read(path)
         if text is None:
             continue
-        f = parse_php(path, text)
-        p.runner.run_migration(f)
+        try:
+            p.runner.run_migration(parse_php(path, text))
+        except Exception:  # the rest of the migration is skipped, as after a parse error
+            p.runner.depth = 0
     return p
 
 

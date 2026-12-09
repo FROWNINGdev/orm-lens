@@ -1337,3 +1337,110 @@ def test_index_names_are_schema_wide_outside_mysql(tmp_path: Path, driver: str, 
         DB::statement('CREATE INDEX IF NOT EXISTS users_idx ON users (note)');"""),
     })
     assert _models(tmp_path)["users"].meta.get("indexes") == expected
+
+
+# -- review of #505, round 8 --------------------------------------------------
+
+
+def test_integer_literals_past_the_float_range_are_inf(tmp_path: Path) -> None:
+    huge = "1" + "0" * 309
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration(f"""        Schema::create('t', function (Blueprint $table) {{
+            $table->float('big')->default({huge});
+            $table->float('small')->default(-{huge});
+            $table->float('near')->default(1{"0" * 308});
+        }});"""),
+        "database/migrations/2024_01_02_000000_b.php": _migration(
+            "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
+    })
+    models = _models(tmp_path)
+    assert {name: f.args for name, f in _fields(models["t"]).items()} == {
+        "big": "NOT NULL DEFAULT INF",
+        "small": "NOT NULL DEFAULT -INF",
+        "near": "NOT NULL DEFAULT 1.0E+308",
+    }
+    assert "after" in models
+
+
+@pytest.mark.parametrize("where", ["parse", "run"])
+def test_an_unexpected_error_skips_only_its_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                      where: str) -> None:
+    from orm_lens import eloquent_parser
+
+    def boom(*_args: object) -> None:
+        raise ZeroDivisionError("a bug in the reader")
+
+    if where == "parse":
+        monkeypatch.setattr(eloquent_parser._Parser, "file", boom)
+    else:
+        monkeypatch.setattr(eloquent_parser._Runner, "binary", boom)
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('first', function (Blueprint $table) { $table->id(); });
+        $x = 1 + 1;
+        Schema::create('skipped', function (Blueprint $table) { $table->id(); });"""),
+        "database/migrations/2024_01_02_000000_b.php": f"{HEAD}\nSchema::create('after', function ($table) {{ $table->id(); }});\n",
+    })
+    models = _models(tmp_path)
+    # A file that can't be parsed is skipped whole; one that fails running
+    # keeps what ran before. The old-style file b is parsed too: with the
+    # parser broken it is skipped as well.
+    expected = set() if where == "parse" else {"first", "after"}
+    assert set(models) == expected
+
+
+def _connection_config(driver: str) -> str:
+    return f"<?php\n\nreturn ['default' => 'main', 'connections' => ['main' => ['driver' => '{driver}']]];\n"
+
+
+def test_the_dump_is_read_with_its_connections_driver(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/database.php": _connection_config("mariadb"),
+        "database/schema/main-schema.sql": """CREATE TABLE `logs` (
+  `body` varchar(255) NOT NULL,
+  KEY `lookup_idx` (`body`)
+);
+CREATE TABLE `users` (
+  `note` varchar(255) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lookup_idx ON users (note);
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration(
+            "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
+    })
+    assert _models(tmp_path)["users"].meta.get("indexes") == "lookup_idx (note)"
+
+
+def test_index_owners_are_compared_by_resolved_connection(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/database.php": _connection_config("sqlite"),
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('logs', function (Blueprint $table) {
+            $table->string('body');
+            $table->index('body', 'lookup_idx');
+        });
+        Schema::connection('main')->create('users', function (Blueprint $table) {
+            $table->string('note');
+        });
+        DB::statement('CREATE INDEX IF NOT EXISTS lookup_idx ON users (note)');"""),
+    })
+    assert "indexes" not in _models(tmp_path)["users"].meta
+
+
+def test_int_cast_of_a_string_reads_its_numeric_prefix(tmp_path: Path) -> None:
+    # The values are what PHP 8.4 gives.
+    cases = {"months": ("12 months", 12), "signed": ("  -3.9e1x", -39), "inf": ("1e400", 0),
+             "dot": (".5", 0), "big": ("1e30", 9223372036854775807), "none": ("abc", 0)}
+    columns = "\n".join(f"            $table->integer('{name}')->default((int) '{text}');"
+                        for name, (text, _) in cases.items())
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration(
+        f"        Schema::create('t', function (Blueprint $table) {{\n{columns}\n        }});")})
+    fields = _fields(_models(tmp_path)["t"])
+    assert {name: f.args for name, f in fields.items()} == {
+        name: f"NOT NULL DEFAULT {value}" for name, (_, value) in cases.items()}
+
+
+def test_an_int_and_a_float_are_ordered_as_floats(tmp_path: Path) -> None:
+    # php: PHP_INT_MAX < PHP_INT_MAX + 1 is false, the two are the same double.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration(
+        "        Schema::create(PHP_INT_MAX < PHP_INT_MAX + 1 ? 'less' : 'not_less', "
+        "function (Blueprint $table) { $table->id(); });")})
+    assert set(_models(tmp_path)) == {"not_less"}
