@@ -170,6 +170,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
   full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
 
+### Fixed
+
+- **parser: find a base class in a neighbouring source folder.** In a monorepo
+  with several source folders on the Python path, an absolute import that finds
+  nothing above the importing file is now tried in the other source folders,
+  but only when exactly one of them has the module. Files that `exclude_globs`
+  skips don't count as a match, and `from core import models` tries `core.models`
+  before the other source folders. Fixes #462.
+
 ## [py-1.18.8] - 2026-12-01
 
 > Fewer false drift reports, and more third-party fields recognised.
