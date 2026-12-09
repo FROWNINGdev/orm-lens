@@ -1252,3 +1252,88 @@ def test_broken_php_is_skipped_not_raised(tmp_path: Path) -> None:
             "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
     })
     assert "after" in _models(tmp_path)
+
+
+# -- review of #505, round 7 --------------------------------------------------
+
+
+def test_integers_overflow_to_floats_as_in_php(tmp_path: Path) -> None:
+    # The defaults are what var_export gives in PHP 8.4 for the same code.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $n = 2;
+        foreach ([1, 2, 3, 4, 5, 6, 7] as $i) {
+            $n = $n * $n;
+        }
+        Schema::create('t', function (Blueprint $table) use ($n) {
+            $table->float('squared')->default($n);
+            $table->float('max_plus_one')->default(PHP_INT_MAX + 1);
+            $table->float('negated_min')->default(-PHP_INT_MIN);
+            $table->bigInteger('cast_back')->default((int) (PHP_INT_MAX + 1));
+            $table->float('min_minus_one')->default(PHP_INT_MIN - 1);
+            $table->float('literal')->default(9223372036854775808);
+            $table->float('half')->default(0.5);
+            $table->float('whole')->default(2.0);
+            $table->string('c_' . (PHP_INT_MAX + 1));
+        });""")})
+    fields = _fields(_models(tmp_path)["t"])
+    assert {name: f.args for name, f in fields.items()} == {
+        "squared": "NOT NULL DEFAULT 3.402823669209385E+38",
+        "max_plus_one": "NOT NULL DEFAULT 9.223372036854776E+18",
+        "negated_min": "NOT NULL DEFAULT 9.223372036854776E+18",
+        "cast_back": "NOT NULL DEFAULT -9223372036854775807-1",
+        "min_minus_one": "NOT NULL DEFAULT -9.223372036854776E+18",
+        "literal": "NOT NULL DEFAULT 9.223372036854776E+18",
+        "half": "NOT NULL DEFAULT 0.5",
+        "whole": "NOT NULL DEFAULT 2.0",
+        "c_9.2233720368548E+18": "NOT NULL",
+    }
+
+
+def test_squaring_in_a_loop_is_bounded(tmp_path: Path) -> None:
+    rounds = ", ".join(str(i) for i in range(40))
+    models = _bounded_scan(tmp_path, f"""        $n = 2;
+        foreach ([{rounds}] as $i) {{
+            $n = $n * $n;
+        }}
+        Schema::create('t', function (Blueprint $table) use ($n) {{
+            $table->float('big')->default($n);
+        }});""")
+    assert _fields(models["t"])["big"].args == "NOT NULL DEFAULT INF"
+
+
+def test_by_reference_foreach_stores_values(tmp_path: Path) -> None:
+    # php: $rows ends [['a', 'b']], and so does $snapshot. (No unset($r):
+    # reading $r for it would hide the bug.)
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $rows = [['a']];
+        foreach ($rows as &$r) {
+            $r[] = 'b';
+        }
+        $snapshot = $rows;
+        foreach ($rows as $row) {
+            $row[] = 'c';
+        }
+        Schema::create('t', function (Blueprint $table) use ($rows, $snapshot) {
+            $table->string('rows_' . implode('_', $rows[0]));
+            $table->string('snapshot_' . implode('_', $snapshot[0]));
+        });""")})
+    assert list(_fields(_models(tmp_path)["t"])) == ["rows_a_b", "snapshot_a_b"]
+
+
+@pytest.mark.parametrize(("driver", "expected"), [
+    ("pgsql", None),
+    ("sqlite", None),
+    ("mariadb", "users_idx (note)"),
+])
+def test_index_names_are_schema_wide_outside_mysql(tmp_path: Path, driver: str, expected: str | None) -> None:
+    _write(tmp_path, {
+        "config/database.php": f"<?php\n\nreturn ['default' => 'main', 'connections' => "
+                               f"['main' => ['driver' => '{driver}']]];\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('logs', function (Blueprint $table) {
+            $table->string('body');
+            $table->index('body', 'users_idx');
+        });
+        Schema::create('users', function (Blueprint $table) {
+            $table->string('note');
+        });
+        DB::statement('CREATE INDEX IF NOT EXISTS users_idx ON users (note)');"""),
+    })
+    assert _models(tmp_path)["users"].meta.get("indexes") == expected

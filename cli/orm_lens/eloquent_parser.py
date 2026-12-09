@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import stat
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -308,17 +310,63 @@ def _interpolated(body: str, quote: str) -> list[Any]:
     return parts
 
 
+_INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 63 - 1
+
+
+def _php_int(v: int) -> int | float:
+    """An integer as PHP keeps it: past 64 bits it is a float."""
+    return v if _INT_MIN <= v <= _INT_MAX else float(v)
+
+
+def _wrap_int(v: float) -> int:
+    """``(int)`` of a float, as PHP 8 on 64 bits: truncated, then taken
+    modulo 2**64; not a number or infinite is 0."""
+    if not math.isfinite(v):
+        return 0
+    n = int(v) % 2 ** 64
+    return n - 2 ** 64 if n > _INT_MAX else n
+
+
+def _php_float(v: float, export: bool) -> str:
+    """A float as PHP writes it: ``var_export`` (the shortest form that
+    reads back) when ``export``, else ``(string)`` (14 digits)."""
+    if math.isnan(v):
+        return "NAN"
+    if math.isinf(v):
+        return "INF" if v > 0 else "-INF"
+    sign = "-" if math.copysign(1.0, v) < 0 else ""
+    if v == 0:
+        return sign + ("0.0" if export else "0")
+    t = Decimal(repr(abs(v)) if export else format(abs(v), ".13e")).as_tuple()
+    digits = "".join(map(str, t.digits))
+    decpt = len(digits) + int(t.exponent)
+    digits = digits.rstrip("0") or "0"
+    ndigit = 17 if export else 14
+    if decpt > ndigit or decpt < -3:
+        e = decpt - 1
+        out = f"{digits[0]}.{digits[1:] or '0'}E{'+' if e >= 0 else '-'}{abs(e)}"
+    elif decpt <= 0:
+        out = "0." + "0" * -decpt + digits
+    elif len(digits) <= decpt:
+        out = digits + "0" * (decpt - len(digits))
+    else:
+        out = digits[:decpt] + "." + digits[decpt:]
+    if export and "." not in out:
+        out += ".0"
+    return sign + out
+
+
 def _number(text: str) -> Any:
     raw = text.replace("_", "")
     try:
         if re.fullmatch(r"0[xX][0-9a-fA-F]+", raw):
-            return int(raw, 16)
+            return _php_int(int(raw, 16))
         if re.fullmatch(r"0[bB][01]+", raw):
-            return int(raw, 2)
+            return _php_int(int(raw, 2))
         if re.fullmatch(r"0[0-7]+", raw):
-            return int(raw, 8)
+            return _php_int(int(raw, 8))
         if re.fullmatch(r"\d+", raw):
-            return int(raw)
+            return _php_int(int(raw))
         return float(raw)
     except ValueError:
         return 0
@@ -1604,10 +1652,13 @@ class _SqlApplier:
     """Applies SQL DDL to the schema state: a ``schema:dump`` file, or the
     SQL of a ``DB::statement``."""
 
-    def __init__(self, schema: _Schema, file: str, connection: str | None = None) -> None:
+    def __init__(self, schema: _Schema, file: str, connection: str | None = None, driver: Any = None) -> None:
         self.schema = schema
         self.file = file
         self.connection = connection
+        self.driver = driver
+        """The connection's driver, when known: index names are per table
+        only on MySQL and MariaDB."""
 
     def apply(self, text: str, base_line: int = 0) -> None:
         text = _blank_copy_data(text)
@@ -1654,7 +1705,10 @@ class _SqlApplier:
             close = _paren_body(masked, m.end() - 1)
             cols = _sql_cols(masked[m.end():close])
             name = _sql_unquote(m.group(3)) if m.group(3) else f"{tbl.name}_{'_'.join(cols)}_index"
-            if m.group(2) and name.lower() in tbl.indexes:
+            if m.group(2) and (name.lower() in tbl.indexes or (
+                    self.driver not in ("mysql", "mariadb") and any(
+                        name.lower() in t.indexes for t in self.schema.tables.values()
+                        if t.connection == tbl.connection))):
                 return
             word = masked[: m.end()].upper()
             kind = "unique" if m.group(1) else "fulltext" if "FULLTEXT" in word else "spatialIndex" if "SPATIAL" in word else "index"
@@ -2120,8 +2174,10 @@ def _to_str(v: Any) -> Any:
         return "1"
     if v is False or v is None:
         return ""
-    if isinstance(v, (int, float)):
-        return str(v) if not isinstance(v, float) or not v.is_integer() else str(int(v))
+    if isinstance(v, float):
+        return _php_float(v, export=False)
+    if isinstance(v, int):
+        return str(v)
     return UNKNOWN
 
 
@@ -2144,7 +2200,7 @@ def _norm_key(k: Any) -> Any:
     if isinstance(k, bool):
         return int(k)
     if isinstance(k, float):
-        return int(k)
+        return _wrap_int(k)
     if k is None:
         return ""
     return k
@@ -2652,7 +2708,7 @@ class _Runner:
                 except _Continue:
                     pass
                 if source is not None:
-                    self.write_index(env, source, item_key, _get(env, target.a[0]), False)
+                    self.write_index(env, source, item_key, self.release(_get(env, target.a[0])), False)
                 if stop:
                     break
         elif k == "block":
@@ -2796,7 +2852,7 @@ class _Runner:
                 t = _truth(v)
                 return UNKNOWN if t is None else not t
             if op == "-" and isinstance(v, (int, float)) and not isinstance(v, bool):
-                return -v
+                return _php_int(-v) if isinstance(v, int) else -v
             if op in ("@", "&", "+"):
                 return v
             return UNKNOWN
@@ -2815,10 +2871,16 @@ class _Runner:
             if kind == "string":
                 return _to_str(v)
             if kind in ("int", "integer") and isinstance(v, (str, int, float, bool)):
+                if isinstance(v, (bool, int)):
+                    return int(v)
+                if isinstance(v, float):
+                    return _wrap_int(v)
+                # A numeric string past 64 bits saturates.
                 try:
-                    return int(float(v)) if not isinstance(v, bool) else int(v)
-                except ValueError:
+                    parsed = int(v) if re.fullmatch(r"\s*[+-]?\d+\s*", v) else int(float(v))
+                except (ValueError, OverflowError):
                     return 0
+                return min(max(parsed, _INT_MIN), _INT_MAX)
             if kind in ("bool", "boolean"):
                 t = _truth(v)
                 return UNKNOWN if t is None else t
@@ -2958,12 +3020,10 @@ class _Runner:
         if op in ("!==", "!=", "<>"):
             return not self.same(a, b)
         if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
-            if op == "+":
-                return a + b
-            if op == "-":
-                return a - b
-            if op == "*":
-                return a * b
+            if op in ("+", "-", "*"):
+                # int64, as PHP: a result past it is a float (finite, or INF).
+                r = a + b if op == "+" else a - b if op == "-" else a * b
+                return _php_int(r) if isinstance(r, int) else r
             if op == "<":
                 return a < b
             if op == ">":
@@ -2996,6 +3056,8 @@ class _Runner:
         lower = name.lower().lstrip("\\")
         if lower == "php_eol":
             return "\n"
+        if lower in ("php_int_max", "php_int_min", "php_int_size"):
+            return {"php_int_max": _INT_MAX, "php_int_min": _INT_MIN, "php_int_size": 8}[lower]
         return UNKNOWN
 
     def class_const(self, cls_node: _N, name: Any, env: dict[str, Any], frame: _Frame) -> Any:
@@ -3499,7 +3561,7 @@ class _Runner:
             if isinstance(sql, _Raw):
                 sql = sql.sql
             if isinstance(sql, str):
-                _SqlApplier(self.p.schema, str(frame.file.path), c.name).apply(sql, line)
+                _SqlApplier(self.p.schema, str(frame.file.path), c.name, self.p.driver(c.name)).apply(sql, line)
             return True
         if name == "raw":
             return _Raw(str(pos[0])) if pos and isinstance(pos[0], (str, int, float)) else UNKNOWN
@@ -4502,10 +4564,11 @@ def _php_scalar(v: Any) -> str:
         return "NULL"
     if isinstance(v, str):
         return "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
-    if isinstance(v, float) and v.is_integer():
-        return str(int(v))
-    if isinstance(v, (int, float)):
-        return str(v)
+    if isinstance(v, float):
+        return _php_float(v, export=True)
+    if isinstance(v, int):
+        # var_export's form: -9223372036854775808 would read as a float.
+        return "-9223372036854775807-1" if v == _INT_MIN else str(v)
     return "?"
 
 
