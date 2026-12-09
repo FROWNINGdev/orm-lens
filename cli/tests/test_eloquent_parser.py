@@ -1012,3 +1012,75 @@ def test_comparing_arrays_appended_to_themselves_is_bounded(tmp_path: Path, size
         }}""")
     # Two equal values: the comparison finishes, within the step budget.
     assert "equal" in models
+
+
+# -- review of #505, round 5 --------------------------------------------------
+
+
+def test_overwriting_keys_of_a_full_array(tmp_path: Path) -> None:
+    items = ", ".join(str(i) for i in range(100_000))
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration(f"""        $a = [{items}];
+        $a[0] = 'first';
+        $a[1] = 'second';
+        $kept = $a;
+        $a[] = 'one_too_many';
+        Schema::create('t', function (Blueprint $table) use ($a, $kept) {{
+            $table->string($kept[0]);
+            $table->string($kept[1]);
+            $table->string(is_array($a) ? 'still_an_array' : 'unknown');
+        }});""")})
+    assert [f.name for f in _models(tmp_path)["t"].fields] == ["first", "second"]
+
+
+def test_the_key_is_evaluated_before_the_array_is_written(tmp_path: Path) -> None:
+    # php -r: $a = ['old']; $a[0] = 'old'; $a[count($snapshot = $a)] = 'new';
+    # leaves $a ['old', 'new'] and $snapshot ['old'].
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $a = ['old'];
+        $a[0] = 'old';
+        $a[count($snapshot = $a)] = 'new';
+        Schema::create('t', function (Blueprint $table) use ($a, $snapshot) {
+            foreach ($a as $c) {
+                $table->string('a_' . $c);
+            }
+            foreach ($snapshot as $c) {
+                $table->string('s_' . $c);
+            }
+        });""")})
+    assert [f.name for f in _models(tmp_path)["t"].fields] == ["a_old", "a_new", "s_old"]
+
+
+def test_references(tmp_path: Path) -> None:
+    # The names are what PHP 8.4 gives for the same code.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $cols = ['a'];
+        $fn = function () use (&$cols) { $cols[] = 'b'; };
+        $fn();
+        $seen = function () use (&$cols) { return $cols; };
+        $kept = $cols;
+        $cols = ['z'];
+        $later = $seen();
+        $x = [1];
+        $y = &$x;
+        $y[] = 2;
+        $rows = [[1], [2]];
+        foreach ($rows as &$r) {
+            $r[] = 9;
+        }
+        unset($r);
+        $p = [];
+        $this->add($p);
+        Schema::create('t', function (Blueprint $table) use ($kept, $later, $x, $rows, $p) {
+            $table->string('use_' . implode('_', $kept));
+            $table->string('outer_' . implode('_', $later));
+            $table->string('alias_' . implode('_', $x));
+            foreach ($rows as $row) {
+                $table->string('row_' . implode('_', $row));
+            }
+            $table->string('param_' . implode('_', $p));
+        });
+    }
+
+    private function add(array &$arr): void
+    {
+        $arr[] = 'p';""")})
+    assert [f.name for f in _models(tmp_path)["t"].fields] == [
+        "use_a_b", "outer_z", "alias_1_2", "row_1_9", "row_2_9", "param_p"]

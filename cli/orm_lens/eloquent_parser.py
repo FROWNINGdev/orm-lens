@@ -486,6 +486,7 @@ class _Param:
     name: str
     default: _N | None = None
     variadic: bool = False
+    byref: bool = False
 
 
 @dataclass
@@ -1017,16 +1018,18 @@ class _Parser:
         self.expect("(")
         out: list[_Param] = []
         while not self.at(")") and self.peek().kind != "eof":
-            variadic = False
+            variadic = byref = False
             while self.peek().kind != "var" and not self.at(")") and self.peek().kind != "eof":
                 if self.at("..."):
                     variadic = True
+                if self.at("&"):
+                    byref = True
                 self.next()
             if self.peek().kind != "var":
                 break
             name = str(self.next().value)
             default = self.expr() if self.accept("=") else None
-            out.append(_Param(name, default, variadic))
+            out.append(_Param(name, default, variadic, byref))
             if not self.accept(","):
                 break
         self.expect(")")
@@ -1056,10 +1059,12 @@ class _Parser:
                 if min_bp > 3:
                     break
                 self.next()
-                if op == "=" and self.at("&"):
-                    self.next()
+                byref = op == "=" and self.accept("&")
                 value = self.expr(3)
-                left = self.node("assign", tok, op, left, value)
+                if byref and left.k == "var" and value.k == "var":
+                    left = self.node("assignref", tok, left, value)
+                else:
+                    left = self.node("assign", tok, op, left, value)
                 continue
             if op == "?":
                 if min_bp > 4:
@@ -1141,8 +1146,9 @@ class _Parser:
         if self.accept("use"):
             self.expect("(")
             while not self.at(")") and self.peek().kind != "eof":
-                self.accept("&")
-                uses.append(str(self.next().value))
+                # A name captured by reference keeps its "&".
+                byref = self.accept("&")
+                uses.append(("&" if byref else "") + str(self.next().value))
                 if not self.accept(","):
                     break
             self.expect(")")
@@ -1927,6 +1933,37 @@ class _Raw:
     sql: str
 
 
+class _Ref:
+    """A PHP reference: the one value several names are bound to
+    (``use (&$x)``, ``$b = &$a``, a ``&$param``)."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+def _get(env: dict[str, Any], name: str) -> Any:
+    value = env.get(name)
+    return value.value if isinstance(value, _Ref) else value
+
+
+def _set(env: dict[str, Any], name: str, value: Any) -> None:
+    cur = env.get(name)
+    if isinstance(cur, _Ref):
+        cur.value = value
+    else:
+        env[name] = value
+
+
+def _ref_of(env: dict[str, Any], name: str) -> _Ref:
+    cur = env.get(name)
+    if isinstance(cur, _Ref):
+        return cur
+    ref = env[name] = _Ref(cur)
+    return ref
+
+
 @dataclass
 class _ClosureVal:
     params: list[_Param]
@@ -2365,18 +2402,42 @@ class _Runner:
         values, so one that may be held elsewhere (read from the variable,
         captured, passed, appended) is copied first, against the budget.
         ``None`` when it would pass the size cap."""
-        arr = env.get(name)
+        arr = _get(env, name)
         if not isinstance(arr, dict):
             arr = {}
         elif self.owned.get(id(arr)) is not arr:
             if not self.fits(items=len(arr)):
                 return None
             arr = dict(arr)
-        elif len(arr) >= _MAX_ITEMS:
-            return None
-        env[name] = arr
+        _set(env, name, arr)
         self.owned[id(arr)] = arr
         return arr
+
+    def write_index(self, env: dict[str, Any], name: str, key: Any, value: Any, append: bool) -> None:
+        """``$name[key] = value``, or ``$name[] = value``, with the key and
+        the value already evaluated: PHP evaluates the key, then the value,
+        then fetches the array to write. Only a new key counts against the
+        size cap."""
+        cur = _get(env, name)
+        if isinstance(cur, dict) and (append or key not in cur) and len(cur) >= _MAX_ITEMS:
+            arr = None
+        else:
+            arr = self.writable(env, name)
+        if arr is None:
+            _set(env, name, UNKNOWN)
+            return
+        if append:
+            key = max((k for k in arr if isinstance(k, int)), default=-1) + 1
+        arr[key] = value
+
+    def pass_refs(self, params: list[_Param], raw: list[tuple[str | None, _N, bool]], pos: list[Any],
+                  env: dict[str, Any]) -> None:
+        """Binds a ``&$param`` to the caller's variable given for it."""
+        for i, (p, (name, node, spread)) in enumerate(zip(params, raw)):
+            if spread or name is not None or p.variadic:
+                break
+            if p.byref and i < len(pos) and node.k == "var" and isinstance(node.a[0], str) and node.a[0] != "this":
+                pos[i] = _ref_of(env, node.a[0])
 
     def same(self, a: Any, b: Any) -> bool:
         """``a == b`` with nested arrays compared element by element, each
@@ -2517,16 +2578,27 @@ class _Runner:
                 items = items.items
             if not isinstance(items, dict):
                 return
+            byref = value.k == "un" and value.a[0] == "&" and value.a[1].k == "var"
+            target = value.a[1] if byref else value
+            source = subject.a[0] if byref and subject.k == "var" and isinstance(subject.a[0], str) else None
             for item_key, item in list(items.items()):
                 if key is not None:
                     self.assign(key, item_key, env, frame)
-                self.assign(value, item, env, frame)
+                if byref:
+                    env[target.a[0]] = item  # bound anew, as a reference is
+                else:
+                    self.assign(target, item, env, frame)
+                stop = False
                 try:
                     self.run(body, env, frame)
                 except _Break:
-                    break
+                    stop = True
                 except _Continue:
-                    continue
+                    pass
+                if source is not None:
+                    self.write_index(env, source, item_key, _get(env, target.a[0]), False)
+                if stop:
+                    break
         elif k == "block":
             self.run(s.a[0], env, frame)
         elif k == "try":
@@ -2557,11 +2629,11 @@ class _Runner:
                 pass
         elif k == "staticvar":
             for name, value in s.a[0]:
-                env[name] = self.ev(value, env, frame)
+                _set(env, name, self.ev(value, env, frame))
 
     def assign(self, target: _N, value: Any, env: dict[str, Any], frame: _Frame) -> None:
         if target.k == "var":
-            env[target.a[0]] = value
+            _set(env, target.a[0], value)
         elif target.k == "arr":
             values = value if isinstance(value, dict) else {}
             index = 0
@@ -2580,14 +2652,8 @@ class _Runner:
         elif target.k == "idx":
             base = target.a[0]
             if base.k == "var":
-                arr = self.writable(env, base.a[0])
-                if arr is None:
-                    env[base.a[0]] = UNKNOWN
-                    return
-                if target.a[1] is None:
-                    arr[max((k for k in arr if isinstance(k, int)), default=-1) + 1] = value
-                else:
-                    arr[_norm_key(self.ev(target.a[1], env, frame))] = value
+                key = None if target.a[1] is None else _norm_key(self.ev(target.a[1], env, frame))
+                self.write_index(env, base.a[0], key, value, target.a[1] is None)
 
     # -- expressions -----------------------------------------------------------
 
@@ -2602,7 +2668,7 @@ class _Runner:
             name = n.a[0]
             if name == "this":
                 return frame.this
-            return self.release(env.get(name))
+            return self.release(_get(env, name))
         if k == "istr":
             out = []
             for p in n.a[0]:
@@ -2637,8 +2703,17 @@ class _Runner:
                     if isinstance(kk, int) and kk >= nxt:
                         nxt = kk + 1
             return arr
+        if k == "assignref":
+            ref = _ref_of(env, n.a[1].a[0])
+            env[n.a[0].a[0]] = ref
+            return ref.value
         if k == "assign":
             op, target, value = n.a
+            if op == "=" and target.k == "idx" and target.a[0].k == "var" and target.a[0].a[0] != "this":
+                key = None if target.a[1] is None else _norm_key(self.ev(target.a[1], env, frame))
+                v = self.ev(value, env, frame)
+                self.write_index(env, target.a[0].a[0], key, v, target.a[1] is None)
+                return v
             v = self.ev(value, env, frame)
             if op == ".=":
                 cur, add = _to_str(self.ev(target, env, frame)), _to_str(v)
@@ -2704,13 +2779,13 @@ class _Runner:
             return UNKNOWN if t is None else not t
         if k == "closure":
             params, uses, body, _static = n.a
-            captured = {u: self.release(env.get(u)) for u in uses}
+            captured = {u.lstrip("&"): _ref_of(env, u[1:]) if u.startswith("&") else self.release(_get(env, u))
+                        for u in uses}
             return _ClosureVal(params, body, False, captured, frame)
         if k == "arrow":
             params, body = n.a
-            for value in env.values():
-                self.release(value)
-            return _ClosureVal(params, body, True, dict(env), frame)
+            # An arrow function captures by value.
+            return _ClosureVal(params, body, True, {k: self.release(_get(env, k)) for k in env}, frame)
         if k == "magic":
             if n.a[0] == "__dir__":
                 return str(frame.file.path.parent)
@@ -2905,7 +2980,10 @@ class _Runner:
         target = n.a[0]
         pos, named = self.args(n.a[1], env, frame)
         if not isinstance(target, str):
-            return self.call_closure(self.ev(target, env, frame), pos)
+            closure = self.ev(target, env, frame)
+            if isinstance(closure, _ClosureVal):
+                self.pass_refs(closure.params, n.a[1], pos, env)
+            return self.call_closure(closure, pos)
         name = target.lstrip("\\").lower()
         if name == "config":
             key = pos[0] if pos else named.get("key")
@@ -3042,6 +3120,7 @@ class _Runner:
         func = self.p.function(name)
         if func is not None:
             method = _Method(name, func.a[1], func.a[2], func.line)
+            self.pass_refs(method.params, n.a[1], pos, env)
             return self.invoke(method, pos, None, frame.cls or _Class("", "", "class", None, 0, frame.file), named)
         return UNKNOWN
 
@@ -3106,6 +3185,7 @@ class _Runner:
             if target is not None:
                 method = self.find_method(target, name)
                 if method is not None:
+                    self.pass_refs(method.params, raw_args, pos, env)
                     return self.invoke(method, pos, frame.this, target, named)
             return UNKNOWN
         model = self.p.model(cls_name)
@@ -3161,6 +3241,7 @@ class _Runner:
         if isinstance(obj, _ThisObj):
             method = self.find_method(obj.cls, name)
             if method is not None:
+                self.pass_refs(method.params, raw_args, pos, env)
                 return self.invoke(method, pos, obj, obj.cls, named)
             if lname == "getconnection":
                 conn = obj.props.get("connection")
