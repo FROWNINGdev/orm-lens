@@ -103,6 +103,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **drift: helper-module operation lookups follow the binding Python runs.**
+  A helper class later replaced by a function is no longer treated as
+  structural. Lookups are cached by the migration's resolved directory,
+  imports inside constant module-level blocks are collected, an imported
+  `AddField` is resolved before the name shortcut, a later import replaces an
+  earlier local class, and an absolute import with more than one defining
+  module stays unresolved. A helper that rebinds a name with an import keeps
+  that import's operation. A migration call keeps the binding in force when
+  its operations list was built, so a later function of the same name does
+  not drop an instance already constructed. An imported base is not treated
+  as structural from its name alone, and one helper file reached through two
+  paths counts once. A ``state_forwards`` or ``__init__`` written in a
+  class-body branch counts only when that branch runs. A helper that first
+  binds a Django operation name to a function or other non-operation is not
+  replayed as that operation, a circular re-export keeps the operation
+  already defined, and a named list passed to ``SeparateDatabaseAndState``
+  keeps the bindings it was built with. A subclass whose base is an operation
+  on a module imported under another name stays structural when that operation
+  does not override state, and ``AddField = dm.AddField`` does too when ``dm``
+  is ``django.db.migrations``. Circular helpers are resolved in import order.
+  A dead operations list does not replay a helper imported inside ``if True``,
+  and the lists that do run are replayed in source order. (#491).
+
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
   from schema output and ER diagrams, matching Sequelize. Fixes #494.
