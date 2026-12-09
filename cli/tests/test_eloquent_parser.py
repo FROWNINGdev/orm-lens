@@ -775,3 +775,104 @@ def test_column_changed_later_points_at_its_file(tmp_path: Path) -> None:
     assert posts["filePath"].endswith("2024_01_02_000000_create_posts_table.php")
     assert fields["title"]["declarationFile"].endswith("2024_01_03_000000_alter_posts.php")
     assert "declarationFile" not in fields["user_id"]
+
+
+# -- review of #505, round 2 --------------------------------------------------
+
+
+SECRET = "APP_KEY=base64:do-not-leak"
+
+
+@pytest.mark.parametrize("target", [
+    "base_path('.env')",
+    "base_path('.env.production')",
+    "base_path('.ENV')",
+    "storage_path('oauth-private.key')",
+    "config_path('services.php')",
+    "base_path('composer.json')",
+])
+def test_migrations_never_read_secrets_into_the_output(tmp_path: Path, target: str) -> None:
+    _write(tmp_path, {
+        ".env": SECRET + "\n",
+        ".env.production": SECRET + "\n",
+        "storage/oauth-private.key": SECRET + "\n",
+        "config/services.php": f"<?php\nreturn ['stripe' => ['secret' => '{SECRET}']];\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration(f"""        Schema::create('leaks', function (Blueprint $table) {{
+            $table->id();
+            $table->string('value')->default(file_get_contents({target}));
+        }});"""),
+    })
+    leaks = _models(tmp_path)["leaks"]
+    assert "do-not-leak" not in json.dumps(leaks.to_dict())
+    # The default is there, but unknown.
+    assert _fields(leaks)["value"].args == "NOT NULL DEFAULT ?"
+
+
+def test_a_link_to_a_secret_is_not_read(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        ".env": SECRET + "\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('leaks', function (Blueprint $table) {
+            $table->string('value')->default(file_get_contents(database_path('sql/extra.sql')));
+        });"""),
+    })
+    try:
+        (tmp_path / "database" / "sql").mkdir()
+        (tmp_path / "database" / "sql" / "extra.sql").symlink_to(tmp_path / ".env")
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert "do-not-leak" not in json.dumps([m.to_dict() for m in _models(tmp_path).values()])
+
+
+def test_sql_files_are_still_read(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/sql/extra.sql": "CREATE TABLE extras (id integer primary key, note text);\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration(
+            "        DB::unprepared(file_get_contents(database_path('sql/extra.sql')));"),
+    })
+    assert [f.name for f in _models(tmp_path)["extras"].fields] == ["id", "note"]
+
+
+@pytest.mark.parametrize(("start", "grow", "rounds"), [
+    ("$a = ['x'];", "$a = array_merge($a, $a);", 24),
+    ("$a = ['x'];", "$a = [...$a, ...$a];", 24),
+    ("$s = 'x';", "$s = $s . $s;", 28),
+    ("$s = 'x';", "$s .= $s;", 28),
+    ("$s = 'x';", '$s = "$s$s";', 28),
+    ("$s = 'x';", "$s = str_replace('x', 'xx', $s);", 28),
+    ("$s = 'x';", "$s = implode('', [$s, $s]);", 28),
+    ("$s = 'x';", "$s = sprintf('%s%s', $s, $s);", 28),
+])
+def test_values_that_double_in_a_loop_stay_bounded(tmp_path: Path, start: str, grow: str, rounds: int) -> None:
+    import time
+    import tracemalloc
+
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration(f"""        {start}
+        foreach ([{', '.join(str(i) for i in range(rounds))}] as $i) {{
+            {grow}
+        }}"""),
+        "database/migrations/2024_01_02_000000_b.php": _migration(
+            "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
+    })
+    tracemalloc.start()
+    began = time.perf_counter()
+    try:
+        models = _models(tmp_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert "after" in models
+    assert peak < 64 * 1024 * 1024
+    assert time.perf_counter() - began < 10
+
+
+@pytest.mark.parametrize("unit", ["$x", "${x}", "\\101", "\\x41", "\\u{41}"])
+def test_long_interpolated_strings_lex_in_linear_time(unit: str) -> None:
+    import time
+
+    from orm_lens.eloquent_parser import parse_php
+
+    text = '<?php\n$s = "' + unit * 400_000 + '";\n'
+    began = time.perf_counter()
+    parse_php(Path("big.php"), text)
+    assert time.perf_counter() - began < 5

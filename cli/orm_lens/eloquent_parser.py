@@ -225,6 +225,14 @@ class _LexError(Exception):
     pass
 
 
+# Matched at a position in the string, never on a copy of its tail.
+_OCTAL_ESCAPE_RE = re.compile(r"[0-7]{1,3}")
+_HEX_ESCAPE_RE = re.compile(r"x([0-9A-Fa-f]{1,2})")
+_UNICODE_ESCAPE_RE = re.compile(r"u\{([0-9A-Fa-f]+)\}")
+_BRACED_VAR_RE = re.compile(r"\$\{(" + _IDENT + r")\}")
+_SIMPLE_VAR_RE = re.compile(r"\$" + _IDENT + r"(?:->" + _IDENT + r"|\[(?:-?\d+|\$?" + _IDENT + r")\])?")
+
+
 def _interpolated(body: str, quote: str) -> list[Any]:
     """Parts of a ``"..."`` string or heredoc: text, and the PHP source of
     each ``$var`` / ``{$expr}`` in it, as ``("expr", source)``."""
@@ -239,17 +247,17 @@ def _interpolated(body: str, quote: str) -> list[Any]:
                 buf.append(_SIMPLE_ESCAPES[d])
                 i += 2
                 continue
-            m = re.match(r"[0-7]{1,3}", body[i + 1:])
+            m = _OCTAL_ESCAPE_RE.match(body, i + 1)
             if m:
                 buf.append(chr(int(m.group(0), 8) & 0xFF))
                 i += 1 + len(m.group(0))
                 continue
-            m = re.match(r"x([0-9A-Fa-f]{1,2})", body[i + 1:])
+            m = _HEX_ESCAPE_RE.match(body, i + 1)
             if m:
                 buf.append(chr(int(m.group(1), 16)))
                 i += 1 + len(m.group(0))
                 continue
-            m = re.match(r"u\{([0-9A-Fa-f]+)\}", body[i + 1:])
+            m = _UNICODE_ESCAPE_RE.match(body, i + 1)
             if m:
                 buf.append(chr(int(m.group(1), 16)))
                 i += 1 + len(m.group(0))
@@ -274,7 +282,7 @@ def _interpolated(body: str, quote: str) -> list[Any]:
             i = j + 1
             continue
         if c == "$":
-            m = re.match(r"\$\{(" + _IDENT + r")\}", body[i:])
+            m = _BRACED_VAR_RE.match(body, i)
             if m:
                 if buf:
                     parts.append("".join(buf))
@@ -282,7 +290,7 @@ def _interpolated(body: str, quote: str) -> list[Any]:
                 parts.append(("expr", "$" + m.group(1)))
                 i += len(m.group(0))
                 continue
-            m = re.match(r"\$" + _IDENT + r"(?:->" + _IDENT + r"|\[(?:-?\d+|\$?" + _IDENT + r")\])?", body[i:])
+            m = _SIMPLE_VAR_RE.match(body, i)
             if m:
                 src = m.group(0)
                 # "$row[key]" reads the key as a string.
@@ -2242,6 +2250,23 @@ class _ModelClass:
 # ---------------------------------------------------------------------------
 
 _STEP_LIMIT = 400_000
+# The largest array and string a value may grow to; a bigger result is
+# UNKNOWN. Copying is charged to the step budget: an element per step, 64
+# characters per step.
+_MAX_ITEMS = 100_000
+_MAX_TEXT = 4 * _MAX_FILE
+_TEXT_PER_STEP = 64
+
+
+def _size(value: Any) -> tuple[int, int]:
+    """``(elements, characters)`` a value holds at its top level."""
+    if isinstance(value, str):
+        return 0, len(value)
+    if isinstance(value, (dict, list, tuple)):
+        return len(value), 0
+    if isinstance(value, _Collection):
+        return len(value.items), 0
+    return 0, 0
 
 
 class _Runner:
@@ -2310,6 +2335,21 @@ class _Runner:
                 if trait is not None and name.lower() in trait.methods:
                     return trait.methods[name.lower()]
         return None
+
+    def fits(self, items: int = 0, chars: int = 0) -> bool:
+        """Whether a value of this size may be made; if so, its copying is
+        charged to the budget. Checked before the value is built."""
+        if items > _MAX_ITEMS or chars > _MAX_TEXT:
+            return False
+        self.steps += items + chars // _TEXT_PER_STEP
+        if self.steps > _STEP_LIMIT:
+            raise _Budget()
+        return True
+
+    def sized(self, value: Any) -> Any:
+        """``value``, or UNKNOWN when it is over the caps (it was made by
+        code that can't check first)."""
+        return value if self.fits(*_size(value)) else UNKNOWN
 
     def fresh(self) -> None:
         """A new budget, unless this runs inside a migration that has one."""
@@ -2505,7 +2545,7 @@ class _Runner:
                 if v is UNKNOWN:
                     return UNKNOWN
                 out.append(v)
-            return "".join(out)
+            return "".join(out) if self.fits(chars=sum(len(v) for v in out)) else UNKNOWN
         if k == "arr":
             arr: dict[Any, Any] = {}
             nxt = 0
@@ -2514,7 +2554,10 @@ class _Runner:
                     continue
                 v = self.ev(value, env, frame)
                 if spread:
-                    for item in _values(v) or []:
+                    items = _values(v) or []
+                    if not self.fits(items=len(arr) + len(items)):
+                        return UNKNOWN
+                    for item in items:
                         arr[nxt] = item
                         nxt += 1
                     continue
@@ -2533,8 +2576,9 @@ class _Runner:
             op, target, value = n.a
             v = self.ev(value, env, frame)
             if op == ".=":
-                cur = _to_str(self.ev(target, env, frame))
-                v = cur + _to_str(v) if isinstance(cur, str) and isinstance(_to_str(v), str) else UNKNOWN
+                cur, add = _to_str(self.ev(target, env, frame)), _to_str(v)
+                v = cur + add if isinstance(cur, str) and isinstance(add, str) and self.fits(
+                    chars=len(cur) + len(add)) else UNKNOWN
             elif op == "??=":
                 cur = self.ev(target, env, frame)
                 if cur is not None:
@@ -2646,15 +2690,15 @@ class _Runner:
                 return obj[key]
             return UNKNOWN
         if k == "call":
-            return self.call(n, env, frame)
+            return self.sized(self.call(n, env, frame))
         if k == "mcall":
             obj = self.ev(n.a[0], env, frame)
             name = n.a[1] if isinstance(n.a[1], str) else self.ev(n.a[1], env, frame)
             if not isinstance(name, str):
                 return UNKNOWN
-            return self.method(obj, name, n.a[2], env, frame, n.line)
+            return self.sized(self.method(obj, name, n.a[2], env, frame, n.line))
         if k == "scall":
-            return self.static_call(n, env, frame)
+            return self.sized(self.static_call(n, env, frame))
         if k == "new":
             return self.new(n, env, frame)
         if k == "match":
@@ -2702,7 +2746,9 @@ class _Runner:
         b = self.ev(right, env, frame)
         if op == ".":
             sa, sb = _to_str(a), _to_str(b)
-            return sa + sb if isinstance(sa, str) and isinstance(sb, str) else UNKNOWN
+            if isinstance(sa, str) and isinstance(sb, str) and self.fits(chars=len(sa) + len(sb)):
+                return sa + sb
+            return UNKNOWN
         if a is UNKNOWN or b is UNKNOWN or isinstance(a, (_Opaque, _Raw)) or isinstance(b, (_Opaque, _Raw)):
             return UNKNOWN
         if op in ("===", "=="):
@@ -2740,6 +2786,8 @@ class _Runner:
                 named[name] = v
             else:
                 pos.append(v)
+        for v in (*pos, *named.values()):
+            self.fits(*_size(v))
         return pos, named
 
     def constant(self, name: str) -> Any:
@@ -2816,7 +2864,7 @@ class _Runner:
             return str(path / sub) if sub else str(path)
         if name == "file_get_contents":
             if pos and isinstance(pos[0], str):
-                text = self.p.read_inside(pos[0])
+                text = self.p.read_sql(pos[0])
                 return text if text is not None else UNKNOWN
             return UNKNOWN
         if name in ("collect", "collection"):
@@ -2830,11 +2878,11 @@ class _Runner:
                     return _ModelObj(model)
             return OPAQUE
         if name == "array_merge":
+            if not all(isinstance(a, dict) for a in pos) or not self.fits(items=sum(len(a) for a in pos)):
+                return UNKNOWN
             out: dict[Any, Any] = {}
             nxt = 0
             for a in pos:
-                if not isinstance(a, dict):
-                    return UNKNOWN
                 for kk, v in a.items():
                     if isinstance(kk, int):
                         out[nxt] = v
@@ -2863,7 +2911,8 @@ class _Runner:
             vals = _values(items)
             if isinstance(glue, str) and vals is not None:
                 strs = [_to_str(v) for v in vals]
-                if all(isinstance(s, str) for s in strs):
+                if all(isinstance(s, str) for s in strs) and self.fits(
+                        chars=sum(len(s) for s in strs) + len(glue) * len(strs)):
                     return glue.join(strs)
             return UNKNOWN
         if name == "explode" and len(pos) >= 2 and isinstance(pos[0], str) and isinstance(pos[1], str) and pos[0]:
@@ -2872,6 +2921,8 @@ class _Runner:
             fmt_args = [_to_str(v) for v in pos[1:]]
             if any(not isinstance(v, str) for v in fmt_args):
                 return UNKNOWN
+            if not self.fits(chars=len(pos[0]) + sum(len(v) for v in fmt_args)):
+                return UNKNOWN
             it = iter(fmt_args)
             try:
                 return re.sub(r"%(?:\d+\$)?[-+ 0]*\d*(?:\.\d+)?([sdu%])",
@@ -2879,7 +2930,10 @@ class _Runner:
             except StopIteration:
                 return UNKNOWN
         if name in ("str_replace",) and len(pos) == 3 and all(isinstance(v, str) for v in pos):
-            return pos[2].replace(pos[0], pos[1])
+            if not pos[0]:
+                return pos[2]
+            grown = pos[2].count(pos[0]) * max(0, len(pos[1]) - len(pos[0]))
+            return pos[2].replace(pos[0], pos[1]) if self.fits(chars=len(pos[2]) + grown) else UNKNOWN
         if name in ("strtolower", "mb_strtolower") and pos and isinstance(pos[0], str):
             return pos[0].lower()
         if name in ("strtoupper", "mb_strtoupper") and pos and isinstance(pos[0], str):
@@ -3778,11 +3832,22 @@ class _Project:
         self.files_read += 1
         return text
 
-    def read_inside(self, raw: str) -> str | None:
-        """A file a migration reads (``file_get_contents``), only inside the workspace."""
+    def read_sql(self, raw: str) -> str | None:
+        """A file a migration reads (``file_get_contents``): only a ``.sql``
+        file inside the workspace, the name asked for and the file a link
+        leads to alike, never an ``.env`` file. That is what a migration
+        reads to build a schema (``DB::unprepared``); keys, ``.env`` files,
+        configs and manifests could reach the output through a column's
+        default."""
         path = Path(raw)
         if not path.is_absolute():
             path = self.root / path
+        try:
+            names = (path.name, path.resolve().name)
+        except (OSError, RuntimeError):
+            return None
+        if any(not n.lower().endswith(".sql") or n.lower().startswith(".env") for n in names):
+            return None
         return self.read(path)
 
     # -- settings --------------------------------------------------------------
