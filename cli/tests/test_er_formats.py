@@ -482,6 +482,25 @@ class DottedAppNameTest(unittest.TestCase):
         self.assertIn('Ref: "api.v2".Post.userId > "api.v2".User.id [delete: cascade]', dbml)
         self.assertNotIn("Table api.v2.", dbml)
 
+    def test_dbml_keeps_a_dotted_model_name_in_its_own_schema(self) -> None:
+        with TemporaryDirectory() as td:
+            app = Path(td) / "svc"
+            (app / "models").mkdir(parents=True)
+            (app / "package.json").write_text('{"dependencies": {"sequelize": "6"}}', encoding="utf-8")
+            (app / "models" / "audit.js").write_text(
+                "const { DataTypes } = require('sequelize');\n"
+                "module.exports = (sequelize) => {\n"
+                "  const User = sequelize.define('User', { name: DataTypes.STRING });\n"
+                "  const Log = sequelize.define('Audit.Log', { msg: DataTypes.STRING });\n"
+                "  Log.belongsTo(User);\n"
+                "  return Log;\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            dbml = build_dbml(scan_workspace(td, DEFAULT_EXCLUDES, include_other_orms=True))
+        self.assertIn('Table sequelize."Audit.Log" {', dbml)
+        self.assertIn('Ref: sequelize."Audit.Log".UserId > sequelize.User.id', dbml)
+
 
 if __name__ == "__main__":
     unittest.main()

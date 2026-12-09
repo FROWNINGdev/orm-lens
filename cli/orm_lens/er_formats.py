@@ -265,12 +265,11 @@ def _dbml_name(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _dbml_table(qualified: str) -> str:
-    """``app.Model`` as a DBML schema-qualified table name. An app named after
-    its directory may hold a dot or a dash (``laravel.io``), which DBML only
-    reads in double quotes; a model name never has a dot, so the last one
-    splits them."""
-    app, _, model = qualified.rpartition(".")
+def _dbml_table(app: str, model: str) -> str:
+    """A model as a DBML schema-qualified table name. An app named after its
+    directory may hold a dot or a dash (``laravel.io``), and a Sequelize model
+    defined as ``define('Audit.Log', ...)`` a dot: DBML reads either only in
+    double quotes, so each part is quoted on its own."""
     return f"{_dbml_name(app)}.{_dbml_name(model)}"
 
 
@@ -281,10 +280,17 @@ def build_dbml(index: WorkspaceIndex) -> str:
         "// Paste into https://dbdiagram.io/d — apps map to DBML schemas.",
         "",
     ]
+    # Edges carry "app.Model"; keep both parts apart, since either may hold a dot.
+    parts = {f"{a.name}.{m.name}": (a.name, m.name) for a in index.apps for m in a.models}
+
+    def ref_table(qualified: str) -> str:
+        app, model = parts.get(qualified) or qualified.split(".", 1)
+        return _dbml_table(app, model)
+
     for app in index.apps:
         for model in app.models:
             pk = _pk_field(model)
-            lines.append(f"Table {_dbml_table(f'{app.name}.{model.name}')} {{")
+            lines.append(f"Table {_dbml_table(app.name, model.name)} {{")
             if pk is None:
                 lines.append(f"  id {_implicit_pk_type(model)} [pk]")
             pk_columns = _primary_key_columns(model)
@@ -326,7 +332,7 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if len(e.columns) > 1:
             source = f"({', '.join(map(_dbml_name, e.columns))})"
             target = f"({', '.join(map(_dbml_name, e.references))})"
-        lines.append(f"Ref: {_dbml_table(e.src)}.{source} {arrow} {_dbml_table(e.target)}.{target}{suffix}")
+        lines.append(f"Ref: {ref_table(e.src)}.{source} {arrow} {ref_table(e.target)}.{target}{suffix}")
     return "\n".join(lines).rstrip() + "\n"
 
 
