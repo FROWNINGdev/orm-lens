@@ -39,7 +39,6 @@ from typing import Any
 
 from .models import ParsedField, ParsedModel, ParsedRelationship
 from .sql_migration_risk import _DEFAULT_SCHEMAS
-from .sql_migration_risk import _ident as _sql_ident
 from .sql_migration_risk import _split as _split_sql
 
 _SKIP_DIRS = frozenset(
@@ -81,7 +80,8 @@ _UNINFLECTED = (
     "traffic", "travel", "trousers", "trout", "tuna", "us", "vermontese", "vinegar", "weather",
     "wenchowese", "wheat", "whiting", "wildebeest", "wood", "wool", "yengeese",
 )
-_UNINFLECTED_RE = re.compile("^(?:" + "|".join(_UNINFLECTED) + ")$", re.I)
+# doctrine compiles these without /u: \w and the case folding are ASCII.
+_UNINFLECTED_RE = re.compile("^(?:" + "|".join(_UNINFLECTED) + ")$", re.I | re.A)
 # Inflectible::getIrregular(): whole words, matched in lower case.
 _IRREGULAR = dict(
     pair.split(":")
@@ -108,7 +108,7 @@ _IRREGULAR = dict(
 )
 # Inflectible::getPlural(): the first pattern that matches is applied.
 _PLURAL_RULES = [
-    (re.compile(p, re.I), r)
+    (re.compile(p, re.I | re.A), r)
     for p, r in (
         (r"(s)tatus$", r"\1\2tatuses"), (r"(quiz)$", r"\1zes"), (r"^(ox)$", r"\1\2en"),
         (r"([m|l])ouse$", r"\1ice"), (r"(matr|vert|ind)(ix|ex)$", r"\1ices"),
@@ -141,10 +141,10 @@ def _inflect_plural(word: str) -> str:
     """doctrine/inflector's ``pluralize`` with the English rules."""
     if word == "" or _UNINFLECTED_RE.match(word):
         return word
-    lower = word.lower()
+    lower = word.translate(_ASCII_LOWER)  # strtolower
     if lower in _IRREGULAR:
         to = _IRREGULAR[lower]
-        return to[0].upper() + to[1:] if lower[0] != word[0] else to
+        return to[0].translate(_ASCII_UPPER) + to[1:] if lower[0] != word[0] else to
     for rx, template in _PLURAL_RULES:
         if rx.search(word):
             return rx.sub(lambda m, t=template: _php_replace(m, t), word)  # type: ignore[misc]
@@ -173,7 +173,7 @@ def _php_ucwords(s: str) -> str:
 
 def plural(value: str) -> str:
     """``Str::plural`` (``Pluralizer::plural`` with a count of 2)."""
-    if value.lower() in _LARAVEL_UNCOUNTABLE or not re.search(r"[A-Za-z0-9\u0080-\uffff]$", value):
+    if value.translate(_ASCII_LOWER) in _LARAVEL_UNCOUNTABLE or not re.search(r"[A-Za-z0-9\u0080-\uffff]$", value):
         return value
     out = _inflect_plural(value)
     # Pluralizer::matchCase
@@ -232,7 +232,7 @@ _PHP_S = r"[ \t\n\r]"
 _NAME_RE = re.compile(rf"\\?{_IDENT}(?:\\{_IDENT})*")
 _VAR_RE = re.compile(rf"\${_IDENT}")
 _NUM_RE = re.compile(
-    r"0[xX][0-9a-fA-F_]+|0[bB][01_]+|(?:[0-9][0-9_]*(?:\.[0-9][0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?"
+    r"0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:[0-9][0-9_]*(?:\.[0-9][0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?"
 )
 _OPS = (
     "===", "!==", "<=>", "**=", "...", "??=", "?->", "<<=", ">>=",
@@ -395,6 +395,9 @@ def _number(text: str) -> Any:
             return _php_int(int(raw, 2))
         if re.fullmatch(r"0[0-7]+", raw):
             return _php_int(int(raw, 8))
+        if re.fullmatch(r"0[oO][0-7]+", raw):
+            # PHP 8.1's explicit octal prefix.
+            return _php_int(int(raw[2:], 8))
         if re.fullmatch(r"[0-9]+", raw):
             # Past int64 a decimal literal is a float; read as one, so
             # thousands of digits never reach int() (Python caps it).
@@ -1605,8 +1608,24 @@ class _Schema:
 
 #: One part of an SQL name: quoted, or unquoted with any character from 0x80
 #: up (MySQL and PostgreSQL take them).
-_SQL_PART = r'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\x80-\U0010ffff][0-9A-Za-z_$\x80-\U0010ffff]*)'
+_SQL_W = r"[0-9A-Za-z_$\x80-\U0010ffff]"
+_SQL_PART = rf'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_\x80-\U0010ffff]{_SQL_W}*)'
 _SQL_NAME = rf"{_SQL_PART}(?:\s*\.\s*{_SQL_PART})*"
+#: Where an SQL keyword starts and ends: not next to a character that would
+#: carry on a name (``checké`` is one name, not CHECK and a letter).
+_KW_START = rf"(?<!{_SQL_W})"
+_KW_END = rf"(?!{_SQL_W})"
+#: SQL's whitespace: PostgreSQL's and MySQL's lexers take ASCII only, and
+#: U+00A0 and the like are name characters.
+_SQL_SPACE = " \t\n\r\f\v"
+
+
+def _sql_ident(part: str) -> str:
+    """One part of a name: quoted as written, else folded as PostgreSQL
+    folds it (ASCII letters only)."""
+    if part[0] in "\"`[":
+        return part[1:-1].replace('""', '"')
+    return part.translate(_ASCII_LOWER)
 
 
 def _sql_unquote(name: str) -> str:
@@ -1638,11 +1657,11 @@ _ALTER_TABLE_RE = re.compile(rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?
 _DROP_TABLE_RE = re.compile(rf"^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({_SQL_NAME}(?:\s*,\s*{_SQL_NAME})*)", re.I | re.A)
 _DROP_INDEX_RE = re.compile(rf"^DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?({_SQL_NAME})(?:\s+ON\s+({_SQL_NAME}))?", re.I | re.A)
 _RENAME_TABLE_RE = re.compile(r"^RENAME\s+TABLE\s+(.+)$", re.I | re.S | re.A)
-_SQL_ON_DELETE_RE = re.compile(r"\bON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)", re.I | re.A)
+_SQL_ON_DELETE_RE = re.compile(rf"{_KW_START}ON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)", re.I | re.A)
 _COLUMN_STOP_RE = re.compile(
-    r"\b(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|REFERENCES|AUTO_INCREMENT|AUTOINCREMENT|"
-    r"COLLATE|CHARACTER\s+SET|CHARSET|COMMENT|GENERATED|AS\s*\(|CHECK|CONSTRAINT|ON\s+UPDATE|"
-    r"IDENTITY|INVISIBLE|VISIBLE|STORED|VIRTUAL|SRID|FIRST|AFTER)\b",
+    rf"{_KW_START}(?:(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|UNIQUE|REFERENCES|AUTO_INCREMENT|AUTOINCREMENT|"
+    r"COLLATE|CHARACTER\s+SET|CHARSET|COMMENT|GENERATED|CHECK|CONSTRAINT|ON\s+UPDATE|"
+    rf"IDENTITY|INVISIBLE|VISIBLE|STORED|VIRTUAL|SRID|FIRST|AFTER){_KW_END}|AS\s*\()",
     re.I | re.A,
 )
 
@@ -1674,7 +1693,7 @@ def _split_commas(text: str) -> list[str]:
             parts.append(text[start:i])
             start = i + 1
     parts.append(text[start:])
-    return [p for p in parts if p.strip()]
+    return [p for p in parts if p.strip(_SQL_SPACE)]
 
 
 def _paren_body(masked: str, open_at: int) -> int:
@@ -1695,6 +1714,17 @@ def _paren_body(masked: str, open_at: int) -> int:
             if depth == 0:
                 return i
     return len(masked)
+
+
+def _ref_columns(masked: str, at: int) -> tuple[list[str], int]:
+    """The ``(columns)`` after ``REFERENCES table`` at ``at``, matched with
+    quoted names skipped, and where they end; none when the list is left
+    out (the referenced table's primary key is meant)."""
+    start = len(masked) - len(masked[at:].lstrip(_SQL_SPACE))
+    if not masked.startswith("(", start):
+        return [], at
+    close = _paren_body(masked, start)
+    return _sql_cols(masked[start + 1:close]), close + 1
 
 
 def _on_delete(text: str) -> str | None:
@@ -1734,7 +1764,7 @@ class _SqlApplier:
         for stmt in _split_sql(text, backslash_escapes=True):
             # ``masked`` keeps the offsets of ``raw`` (strings and comments
             # are blanked, not removed); ``raw`` starts where the statement does.
-            lead = len(stmt.masked) - len(stmt.masked.lstrip())
+            lead = len(stmt.masked) - len(stmt.masked.lstrip(_SQL_SPACE))
             masked, raw = _strip_pair(stmt.masked[lead:], stmt.raw)
             try:
                 self.statement(masked, raw, line_of(stmt.offset))
@@ -1769,7 +1799,7 @@ class _SqlApplier:
                 return
             word = masked[: m.end()].upper()
             kind = "unique" if m.group(1) else "fulltext" if "FULLTEXT" in word else "spatialIndex" if "SPATIAL" in word else "index"
-            partial = bool(re.search(r"\bWHERE\b", masked[close:], re.I | re.A)) or not cols
+            partial = bool(re.search(rf"{_KW_START}WHERE{_KW_END}", masked[close:], re.I | re.A)) or not cols
             tbl.indexes[name.lower()] = _Index(name, kind, cols, partial)
             return
         m = _ALTER_TABLE_RE.match(masked)
@@ -1786,7 +1816,7 @@ class _SqlApplier:
         m = _DROP_TABLE_RE.match(masked)
         if m:
             for part in _split_commas(m.group(1)):
-                self.schema.drop(_sql_table(part.strip()))
+                self.schema.drop(_sql_table(part.strip(_SQL_SPACE)))
             return
         m = _DROP_INDEX_RE.match(masked)
         if m:
@@ -1819,10 +1849,10 @@ class _SqlApplier:
             elif ch == ")":
                 depth -= 1
             elif ch == "," and depth == 0:
-                if masked[begin:i].strip():
+                if masked[begin:i].strip(_SQL_SPACE):
                     yield masked[begin:i], raw[begin:i]
                 begin = i + 1
-        if masked[begin:end].strip():
+        if masked[begin:end].strip(_SQL_SPACE):
             yield masked[begin:end], raw[begin:end]
 
     def table_item(self, tbl: _Tbl, masked: str, raw: str, line: int) -> None:
@@ -1833,7 +1863,7 @@ class _SqlApplier:
         raw_body = raw[cm.end():] if cm else raw
         if self.constraint(tbl, body, constraint, line):
             return
-        if re.match(r"(?:CHECK|EXCLUDE)\b", body, re.I | re.A):
+        if re.match(rf"(?:CHECK|EXCLUDE){_KW_END}", body, re.I | re.A):
             return
         self.column(tbl, body, raw_body, line, replace_at=None)
 
@@ -1845,7 +1875,7 @@ class _SqlApplier:
             tbl.primary_name = name or "primary"
             return True
         m = re.match(rf"(UNIQUE|FULLTEXT|SPATIAL)?\s*(?:KEY|INDEX)?\s*({_SQL_NAME})?\s*(?:USING\s+\w+\s*)?\(", body, re.I | re.A)
-        if m and (m.group(1) or re.match(r"(?:KEY|INDEX)\b", body, re.I | re.A)):
+        if m and (m.group(1) or re.match(rf"(?:KEY|INDEX){_KW_END}", body, re.I | re.A)):
             word = (m.group(1) or "").upper()
             close = _paren_body(body, m.end() - 1)
             cols = _sql_cols(body[m.end():close])
@@ -1857,13 +1887,13 @@ class _SqlApplier:
         if m:
             close = _paren_body(body, m.end() - 1)
             cols = _sql_cols(body[m.end():close])
-            ref = re.match(rf"\s*REFERENCES\s+({_SQL_NAME})\s*(?:\(([^)]*)\))?", body[close + 1:], re.I | re.A)
+            ref = re.compile(rf"\s*REFERENCES\s+({_SQL_NAME})", re.I | re.A).match(body, close + 1)
             if ref:
                 fk_name = name or (_sql_unquote(m.group(1)) if m.group(1) else f"{tbl.name}_{'_'.join(cols)}_foreign")
                 tbl.fks = [fk for fk in tbl.fks if fk.name.lower() != fk_name.lower()]
                 tbl.fks.append(_FK(
                     name=fk_name, columns=cols, table=_sql_table(ref.group(1)),
-                    references=_sql_cols(ref.group(2) or ""), on_delete=_on_delete(body[close:]), line=line,
+                    references=_ref_columns(body, ref.end())[0], on_delete=_on_delete(body[close:]), line=line,
                 ))
             return True
         return False
@@ -1877,23 +1907,24 @@ class _SqlApplier:
         rest_masked = body[m.end():]
         rest_raw = raw[m.end():] if len(raw) >= len(body) else rest_masked
         stop = _COLUMN_STOP_RE.search(rest_masked)
-        type_text = re.sub(r"\s+", " ", rest_raw[: stop.start() if stop else len(rest_raw)], flags=re.A).strip().lower()
-        upper = rest_masked.upper()
-        not_null = bool(re.search(r"\bNOT\s+NULL\b", upper, re.A)) or bool(re.search(r"\bPRIMARY\s+KEY\b", upper, re.A))
-        auto = bool(re.search(r"\bAUTO_?INCREMENT\b|\bIDENTITY\b|\bSERIAL\b", upper, re.A)) or bool(
-            re.match(r"(?:small|big)?serial\b", type_text, re.A))
+        type_text = re.sub(r"\s+", " ", rest_raw[: stop.start() if stop else len(rest_raw)],
+                           flags=re.A).strip(_SQL_SPACE).translate(_ASCII_LOWER)
+        upper = rest_masked.translate(_ASCII_UPPER)
+        not_null = bool(re.search(rf"{_KW_START}(?:NOT\s+NULL|PRIMARY\s+KEY){_KW_END}", upper, re.A))
+        auto = bool(re.search(rf"{_KW_START}(?:AUTO_?INCREMENT|IDENTITY|SERIAL){_KW_END}", upper, re.A)) or bool(
+            re.match(rf"(?:small|big)?serial{_KW_END}", type_text, re.A))
         default: Any = None
         has_default = False
-        dm = re.search(r"\bDEFAULT\s+", rest_masked, re.I | re.A)
+        dm = re.search(rf"{_KW_START}DEFAULT\s+", rest_masked, re.I | re.A)
         if dm:
             has_default = True
             after = rest_masked[dm.end():]
             # The value's first token is always part of it (``DEFAULT NULL``).
             first = re.match(r"\([^)]*\)|\S+", after, re.A)
             end = _COLUMN_STOP_RE.search(after, first.end() if first else 0)
-            default_text = rest_raw[dm.end(): dm.end() + (end.start() if end else len(after))].strip()
+            default_text = rest_raw[dm.end(): dm.end() + (end.start() if end else len(after))].strip(_SQL_SPACE)
             # pg_dump casts it: DEFAULT NULL::character varying.
-            is_null = re.fullmatch(r"\(?NULL\)?(?:::[\w\s\".]+(?:\[\])?)?", default_text, re.I | re.A)
+            is_null = re.fullmatch(rf"\(?NULL\)?(?:::(?:{_SQL_W}|[\s\".])+(?:\[\])?)?", default_text, re.I | re.A)
             default = None if is_null else _Raw(default_text)
         attrs: dict[str, Any] = {"type": "_sql", "sql": type_text, "nullable": not not_null}
         if auto:
@@ -1907,17 +1938,18 @@ class _SqlApplier:
             tbl.columns[name] = col
         else:
             tbl.add_column(col)
-        if re.search(r"\bPRIMARY\s+KEY\b", upper, re.A):
+        if re.search(rf"{_KW_START}PRIMARY\s+KEY{_KW_END}", upper, re.A):
             tbl.primary = [name]
             tbl.primary_name = "primary"
-        if re.search(r"\bUNIQUE\b", upper, re.A):
+        if re.search(rf"{_KW_START}UNIQUE{_KW_END}", upper, re.A):
             iname = f"{tbl.name}_{name}_unique"
             tbl.indexes[iname.lower()] = _Index(iname, "unique", [name])
-        ref = re.search(rf"\bREFERENCES\s+({_SQL_NAME})\s*(?:\(([^)]*)\))?", rest_masked, re.I | re.A)
+        ref = re.search(rf"{_KW_START}REFERENCES\s+({_SQL_NAME})", rest_masked, re.I | re.A)
         if ref:
+            references, ref_end = _ref_columns(rest_masked, ref.end())
             tbl.fks.append(_FK(
                 name=f"{tbl.name}_{name}_foreign", columns=[name], table=_sql_table(ref.group(1)),
-                references=_sql_cols(ref.group(2) or ""), on_delete=_on_delete(rest_masked[ref.end():]), line=line,
+                references=references, on_delete=_on_delete(rest_masked[ref_end:]), line=line,
             ))
 
     def alter_item(self, tbl: _Tbl, masked: str, raw: str, line: int) -> str | None:
@@ -1941,7 +1973,8 @@ class _SqlApplier:
                     return None
             self.column(tbl, body, raw_body, line, replace_at=None)
             return None
-        m = re.match(r"DROP\s+(?:PRIMARY\s+KEY|CONSTRAINT|FOREIGN\s+KEY|INDEX|KEY)\b\s*(?:IF\s+EXISTS\s+)?", masked, re.I | re.A)
+        m = re.match(rf"DROP\s+(?:PRIMARY\s+KEY|CONSTRAINT|FOREIGN\s+KEY|INDEX|KEY){_KW_END}\s*(?:IF\s+EXISTS\s+)?",
+                     masked, re.I | re.A)
         if m:
             if re.match(r"DROP\s+PRIMARY", masked, re.I | re.A):
                 tbl.primary = []
@@ -1959,7 +1992,7 @@ class _SqlApplier:
             tbl.drop_column(_sql_unquote(m.group(1)))
             return None
         m = re.match(rf"RENAME\s+(?:COLUMN\s+)?({_SQL_NAME})\s+TO\s+({_SQL_NAME})", masked, re.I | re.A)
-        if m and m.group(1).upper() not in ("TO", "INDEX", "KEY", "CONSTRAINT"):
+        if m and m.group(1).translate(_ASCII_UPPER) not in ("TO", "INDEX", "KEY", "CONSTRAINT"):
             self.schema.rename_column(tbl, _sql_unquote(m.group(1)), _sql_unquote(m.group(2)))
             return None
         m = re.match(rf"RENAME\s+(?:TO|AS)\s+({_SQL_NAME})", masked, re.I | re.A)
@@ -1994,7 +2027,7 @@ class _SqlApplier:
             elif re.match(r"DROP\s+NOT\s+NULL", action, re.I | re.A):
                 col.attrs["nullable"] = True
             elif re.match(r"SET\s+DEFAULT\s+", action, re.I | re.A):
-                text = raw[m.start(2):].strip()
+                text = raw[m.start(2):].strip(_SQL_SPACE)
                 text = re.sub(r"^SET\s+DEFAULT\s+", "", text, flags=re.I | re.A)
                 if text.lower().startswith("nextval("):
                     col.attrs["autoIncrement"] = True
@@ -2002,24 +2035,25 @@ class _SqlApplier:
                     col.attrs["default"] = _Raw(text)
             elif re.match(r"DROP\s+DEFAULT", action, re.I | re.A):
                 col.attrs.pop("default", None)
-            elif re.match(r"ADD\s+GENERATED\b", action, re.I | re.A):
+            elif re.match(rf"ADD\s+GENERATED{_KW_END}", action, re.I | re.A):
                 col.attrs["autoIncrement"] = True
             else:
-                tm = re.match(r"(?:SET\s+DATA\s+)?TYPE\s+(.+?)(?:\s+USING\b.*)?$", action, re.I | re.S | re.A)
+                tm = re.match(rf"(?:SET\s+DATA\s+)?TYPE\s+(.+?)(?:\s+USING{_KW_END}.*)?$", action, re.I | re.S | re.A)
                 if tm:
-                    col.attrs = {**col.attrs, "type": "_sql", "sql": re.sub(r"\s+", " ", raw[m.start(2) + tm.start(1): m.start(2) + tm.end(1)], flags=re.A).strip().lower()}
+                    col.attrs = {**col.attrs, "type": "_sql", "sql": re.sub(r"\s+", " ", raw[m.start(2) + tm.start(1): m.start(2) + tm.end(1)], flags=re.A).strip(_SQL_SPACE).translate(_ASCII_LOWER)}
             return None
         return None
 
 
 def _strip_pair(masked: str, raw: str) -> tuple[str, str]:
-    """Strip the whitespace around ``masked`` and cut ``raw`` the same way."""
-    lead = len(masked) - len(masked.lstrip())
-    end = len(masked.rstrip())
+    """Strip the SQL whitespace around ``masked`` and cut ``raw`` the same
+    way (U+00A0 is a name character, not whitespace)."""
+    lead = len(masked) - len(masked.lstrip(_SQL_SPACE))
+    end = len(masked.rstrip(_SQL_SPACE))
     return masked[lead:end], raw[lead:end]
 
 
-_MIGRATIONS_TABLE = r"""(?:(?:[`"]?\w+[`"]?)\.)?[`"]?migrations[`"]?"""
+_MIGRATIONS_TABLE = rf"""(?:{_SQL_PART}\s*\.\s*)?[`"]?migrations[`"]?"""
 _MIGRATION_ROWS_RE = re.compile(
     rf"^INSERT\s+INTO\s+{_MIGRATIONS_TABLE}(?=[\s(])[^;]*"
     rf"|^COPY\s+{_MIGRATIONS_TABLE}\s*(?:\([^)]*\))?\s+FROM\s+stdin;\n.*?^\\\.",
@@ -2251,17 +2285,36 @@ def _php_array(items: Sequence[Any]) -> dict[Any, Any]:
     return dict(enumerate(items))
 
 
-def _norm_key(k: Any) -> Any:
-    if isinstance(k, str) and re.fullmatch(r"-?[1-9][0-9]{0,18}|0", k) and _INT_MIN <= int(k) <= _INT_MAX:
-        # A decimal integer string in the int64 range is an integer key.
-        return int(k)
+class _IllegalOffset(Exception):
+    """An array or an object used as an array key: PHP throws a TypeError
+    ("Cannot access offset of type array"), which ends the migration."""
+
+
+def _norm_key(k: Any) -> int | str | _Unknown:
+    """A value as PHP casts it to an array key: an int or a string, or
+    ``UNKNOWN`` when the value isn't known."""
     if isinstance(k, bool):
         return int(k)
+    if isinstance(k, int):
+        return k
+    if isinstance(k, str):
+        if re.fullmatch(r"-?[1-9][0-9]{0,18}|0", k) and _INT_MIN <= int(k) <= _INT_MAX:
+            # A decimal integer string in the int64 range is an integer key.
+            return int(k)
+        return k
     if isinstance(k, float):
         return _wrap_int(k)
     if k is None:
         return ""
-    return k
+    if k is UNKNOWN or isinstance(k, _Opaque):
+        return UNKNOWN
+    raise _IllegalOffset(type(k).__name__)
+
+
+def _is_key(k: Any) -> bool:
+    """A key ``_norm_key`` gives: the only values a PHP array is indexed by
+    here (an array, a dict, never is)."""
+    return isinstance(k, (int, str, _Unknown))
 
 
 def _columns_arg(v: Any) -> list[str] | None:
@@ -2574,6 +2627,8 @@ class _Runner:
         the value already evaluated: PHP evaluates the key, then the value,
         then fetches the array to write. Only a new key counts against the
         size cap."""
+        if not append and not _is_key(key):
+            raise _IllegalOffset(type(key).__name__)
         cur = _get(env, name)
         if isinstance(cur, dict) and (append or key not in cur) and len(cur) >= _MAX_ITEMS:
             arr = None
@@ -2766,6 +2821,8 @@ class _Runner:
                 except _Break:
                     stop = True
                 except _Continue:
+                    # ``continue`` ends this pass of the body; the loop goes
+                    # on, after the write-back below.
                     pass
                 if source is not None:
                     self.write_index(env, source, item_key, self.release(_get(env, target.a[0])), False)
@@ -2798,6 +2855,7 @@ class _Runner:
                     if matched:
                         self.run(body, env, frame)
             except _Break:
+                # ``break`` leaves the ``switch``, and nothing more is done.
                 pass
         elif k == "staticvar":
             for name, value in s.a[0]:
@@ -3860,9 +3918,9 @@ class _Runner:
             expression = expression.sql if isinstance(expression, _Raw) else expression
             if not isinstance(expression, str):
                 return None
-            parts = [p.strip() for p in expression.split(",")]
-            plain = [re.fullmatch(r"[`\"]?(\w+)[`\"]?(?:\s+(?:asc|desc))?", p, re.I) for p in parts]
-            columns = [m.group(1) for m in plain if m] if all(plain) else [expression.strip()]
+            parts = [p.strip(_SQL_SPACE) for p in expression.split(",")]
+            plain = [re.fullmatch(rf"[`\"]?({_SQL_W}+)[`\"]?(?:\s+(?:asc|desc))?", p, re.I | re.A) for p in parts]
+            columns = [m.group(1) for m in plain if m] if all(plain) else [expression.strip(_SQL_SPACE)]
             return self.command(bp, "index", line, index=a.get("name"), columns=columns, raw=True)
         if name == "foreign":
             cols = _columns_arg(a.get("columns")) or []
@@ -5043,7 +5101,7 @@ def _model_sources(project: Path, root: Path, exclude_globs: Sequence[str]) -> I
             yield path
 
 
-_CLASS_HINT = re.compile(rf"\b(?:class|trait){_PHP_S}+{_PHP_W}|^[ \t]*function{_PHP_S}", re.M)
+_CLASS_HINT = re.compile(rf"(?<!{_PHP_W})(?:class|trait){_PHP_S}+{_PHP_W}|^[ \t]*function{_PHP_S}", re.M)
 
 
 def _load_project(directory: Path, root: Path, exclude_globs: Sequence[str]) -> _Project:

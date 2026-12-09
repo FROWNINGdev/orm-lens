@@ -1540,7 +1540,6 @@ def test_numbers_are_ascii_and_any_length(tmp_path: Path) -> None:
             $table->integer('long')->default((int) '{nines}');
             $table->integer('short')->default((int) '99999999999999999999 x');
             $table->float('literal')->default(1{zeros});
-            $table->string('c_' . \u0661\u0662);
         }});
         $keys = ['99999999999999999999' => 'big', '\u0661' => 'arabic', '7' => 'seven', '-0' => 'negzero'];
         Schema::create('k', function (Blueprint $table) use ($keys) {{
@@ -1588,3 +1587,130 @@ def test_sql_whitespace_is_ascii_and_names_are_not(tmp_path: Path) -> None:
     _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        DB::statement("CREATE\\u{a0}TABLE spaced (id int)");
         DB::statement('CREATE TABLE \u00e9t\u00e9 (id int)');""")})
     assert set(_models(tmp_path)) == {"\u00e9t\u00e9"}
+
+
+def test_an_array_as_an_array_key_ends_the_migration(tmp_path: Path) -> None:
+    # PHP 8.4: TypeError "Cannot access offset of type array on array".
+    for statement in ("$a[$k] = 'x';", "$v = $a[$k];", "$a = [$k => 'x'];"):
+        root = tmp_path / str(len(list(tmp_path.iterdir())))
+        _write(root, {
+            "database/migrations/2024_01_01_000000_a.php": _migration(f"""        Schema::create('before', function (Blueprint $table) {{ $table->id(); }});
+        $k = [1];
+        $a = [];
+        {statement}
+        Schema::create('after', function (Blueprint $table) {{ $table->id(); }});"""),
+            "database/migrations/2024_01_02_000000_b.php": _migration(
+                "        Schema::create('next', function (Blueprint $table) { $table->id(); });"),
+        })
+        assert set(_models(root)) == {"before", "next"}, statement
+
+
+def test_explicit_octal_literals(tmp_path: Path) -> None:
+    # PHP 8.1: 0o17 and 0O17 are 15, as 017 is.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('t', function (Blueprint $table) {
+            $table->integer('a')->default(0o17);
+            $table->integer('b')->default(0O17);
+            $table->integer('c')->default(0o1_7);
+            $table->integer('d')->default(017);
+        });""")})
+    assert {name: f.args for name, f in _fields(_models(tmp_path)["t"]).items()} == {
+        name: "NOT NULL DEFAULT 15" for name in "abcd"}
+
+
+def test_a_php_name_may_look_like_a_number(tmp_path: Path) -> None:
+    # PHP 8.4: \u0661\u0662 is a name (bytes from 0x80 up), so it can be a constant.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": f"""{HEAD}
+return new class extends Migration
+{{
+    const \u0661\u0662 = 'x';
+
+    public function up(): void
+    {{
+        Schema::create('t', function (Blueprint $table) {{
+            $table->string('c_' . self::\u0661\u0662);
+        }});
+    }}
+}};
+"""})
+    assert list(_fields(_models(tmp_path)["t"])) == ["c_x"]
+
+
+def _sql_models(tmp_path: Path, sql: str, driver: str = "pgsql") -> dict[str, ParsedModel]:
+    _write(tmp_path, {
+        "config/database.php": _connection_config(driver),
+        "database/migrations/2024_01_01_000000_a.php": _migration(
+            "        DB::unprepared(<<<'SQL'\n" + sql + "\nSQL);"),
+    })
+    return _models(tmp_path)
+
+
+def test_sql_names_fold_only_ascii_letters(tmp_path: Path) -> None:
+    # PostgreSQL (UTF-8) lower-cases only A-Z in an unquoted name.
+    models = _sql_models(tmp_path, """CREATE TABLE \u00c9v\u00e9nements (id int);
+ALTER TABLE "\u00c9v\u00e9nements" ADD COLUMN note text;
+CREATE TABLE EVENTS (id int);
+ALTER TABLE "events" ADD COLUMN note text;""")
+    assert set(models) == {"\u00c9v\u00e9nements", "events"}
+    assert list(_fields(models["\u00c9v\u00e9nements"])) == ["id", "note"]
+    assert list(_fields(models["events"])) == ["id", "note"]
+
+
+def test_sql_keywords_end_where_a_name_would(tmp_path: Path) -> None:
+    # check\u00e9 and exclude_x are names; U+00A0 is a name character, not
+    # whitespace; AS (( ... )) still ends the type.
+    models = _sql_models(tmp_path, """CREATE TABLE settings (
+    check\u00e9 integer,
+    exclude_x integer,
+    \u00a0id integer,
+    total integer AS ((check\u00e9 + 1)),
+    CHECK (check\u00e9 > 0),
+    CHECK(exclude_x > 0)
+);""", driver="mysql")
+    fields = _fields(models["settings"])
+    assert list(fields) == ["check\u00e9", "exclude_x", "\u00a0id", "total"]
+    assert fields["total"].type == fields["check\u00e9"].type
+
+
+def test_references_lists_are_read_past_quoted_parentheses(tmp_path: Path) -> None:
+    models = _sql_models(tmp_path, """CREATE TABLE parent (id int PRIMARY KEY, "key)part" int UNIQUE);
+CREATE TABLE child (
+    a int REFERENCES parent ("key)part") ON DELETE CASCADE,
+    b int,
+    c int REFERENCES parent,
+    FOREIGN KEY (b) REFERENCES parent ("key)part")
+);""")
+    fields = _fields(models["child"])
+    assert (fields["a"].references, fields["a"].on_delete) == (("key)part",), "CASCADE")
+    assert fields["b"].references == ("key)part",)
+    assert fields["c"].references == ("id",)
+
+
+def test_migration_rows_in_a_schema_with_a_non_ascii_name(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "database/schema/pgsql-schema.sql": """CREATE TABLE public.users (
+    id bigint NOT NULL,
+    email character varying(255) NOT NULL
+);
+COPY "m\u00e9tier".migrations (id, migration, batch) FROM stdin;
+1\t2024_01_01_000000_create_users_table\t1
+\\.
+""",
+        "database/migrations/2024_01_01_000000_create_users_table.php": _migration(
+            "        Schema::create('users', function (Blueprint $table) { $table->id(); $table->string('old'); });"),
+    })
+    assert list(_fields(_models(tmp_path)["users"])) == ["id", "email"]
+
+
+def test_inflector_patterns_are_ascii() -> None:
+    # doctrine/inflector compiles its rules without /u: \\w is ASCII there.
+    assert plural("Software") == "Software"
+    assert plural("\u00c9ware") == "\u00c9wares"
+
+
+def test_raw_index_columns_are_sql_names(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('t', function (Blueprint $table) {
+            $table->string('a$b');
+            $table->string('c');
+            $table->rawIndex('a$b, c DESC', 't_idx');
+        });""")})
+    assert _models(tmp_path)["t"].meta["indexes"] == "t_idx (a$b, c)"
