@@ -121,6 +121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fields declared in another file say which one.** For Prisma, Drizzle,
+  Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
+  whose `lineNumber` is in another file than the model's `filePath` (a
+  mapped superclass, an embedded struct, a later migration) now carries
+  `declarationFile` in the JSON. Django and SQLAlchemy output is unchanged.
+- **`describe app.Model` finds apps with a dot in their name.** An app named
+  after its directory (`api.v2`) is matched on each dot in turn, so the name
+  `list` prints (`api.v2.User`) resolves.
+
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
   from schema output and ER diagrams, matching Sequelize. Fixes #494.

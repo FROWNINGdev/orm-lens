@@ -106,10 +106,13 @@ def _declaration(model: ParsedModel) -> str:
         return f"@Entity class {model.name} (table {table})"
     if model.orm == "eloquent":
         table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        # A table the migrations only alter (by Schema::table or SQL) was
+        # created elsewhere: no Schema::create to point at.
+        label = f"table {table}" if "createdOutside" in model.meta else f"Schema::create({table})"
         model_class = model.meta.get("eloquentModel")
         if model_class:
-            return f"Schema::create({table}) (model {model_class.split(' ')[0]})"
-        return f"Schema::create({table})"
+            return f"{label} (model {model_class.split(' ')[0]})"
+        return label
     if model.orm == "rails":
         return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"

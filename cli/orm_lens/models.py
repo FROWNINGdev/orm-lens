@@ -262,6 +262,13 @@ class ParsedModel:
             "fields": [f.to_dict() for f in self.fields],
             "meta": dict(self.meta),
         }
+        if self.orm in SCHEMA_ORMS:
+            # A column declared in another file than the model's (a later
+            # migration, a mapped superclass, an embedded struct): its
+            # lineNumber is in that file.
+            for f, row in zip(self.fields, out["fields"]):
+                if f.declaration_file and f.declaration_file != self.file_path:
+                    row["declarationFile"] = f.declaration_file
         if self.orm != "django":
             out["orm"] = self.orm
             out["tableName"] = self.table_name
@@ -370,13 +377,17 @@ def find_model(
     consistent — a divergence used to silently return wrong results when the
     two lookup paths drifted.
     """
-    if "." in ref:
-        app_name, model_name = ref.split(".", 1)
+    # An app named after a directory may have dots (``api.v2``): try each
+    # dot in turn, the first one first.
+    start = ref.find(".")
+    while start > 0:
+        app_name, model_name = ref[:start], ref[start + 1:]
         for app in index.apps:
             if app.name == app_name:
                 for m in app.models:
                     if m.name == model_name:
                         return m
+        start = ref.find(".", start + 1)
     for app in index.apps:
         for m in app.models:
             if m.name == ref:

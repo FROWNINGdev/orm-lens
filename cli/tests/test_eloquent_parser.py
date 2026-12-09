@@ -58,9 +58,9 @@ def _fields(model: ParsedModel) -> dict[str, ParsedField]:
     return {f.name: f for f in model.fields}
 
 
-def _row(model: ParsedModel, name: str) -> tuple[str, str, bool, bool]:
+def _row(model: ParsedModel, name: str) -> tuple[str, str, bool | None, bool]:
     f = _fields(model)[name]
-    return f.type, f.args, bool(f.nullable), bool(f.primary_key)
+    return f.type, f.args, f.nullable, f.primary_key
 
 
 USERS = _migration("""        Schema::create('users', function (Blueprint $table) {
@@ -599,3 +599,179 @@ CREATE UNIQUE INDEX tags_slug_unique ON public.tags USING btree (slug) WHERE (na
     # A partial unique index doesn't make the column unique, but is listed.
     assert _row(tags, "slug") == ("character varying(255)", "NOT NULL", False, False)
     assert "tags_slug_unique (slug) UNIQUE" in tags.meta["indexes"]
+
+
+# -- review of #505 -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("rename", [
+    "Schema::table('accounts', function (Blueprint $table) { $table->renameColumn('id', 'account_no'); });",
+    "DB::statement('ALTER TABLE accounts RENAME COLUMN id TO account_no');",
+    "DB::statement('ALTER TABLE accounts CHANGE id account_no BIGINT UNSIGNED NOT NULL AUTO_INCREMENT');",
+])
+def test_renaming_a_referenced_column_moves_the_keys(tmp_path: Path, rename: str) -> None:
+    # MySQL 8, PostgreSQL and SQLite all point the keys at the new name.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration(f"""        Schema::create('accounts', function (Blueprint $table) {{ $table->id(); }});
+        Schema::create('orders', function (Blueprint $table) {{
+            $table->id();
+            $table->foreignId('account_id')->references('id')->on('accounts');
+        }});
+        {rename}""")})
+    account_id = _fields(_models(tmp_path)["orders"])["account_id"]
+    assert (account_id.related_model, account_id.references) == ("accounts", ("account_no",))
+
+
+@pytest.mark.parametrize("where", ["dump", "statement"])
+def test_parentheses_in_quoted_sql_names(tmp_path: Path, where: str) -> None:
+    sql = 'CREATE TABLE settings ("display)name" text, "a""(b" text, enabled boolean)'
+    if where == "dump":
+        files = {"database/schema/pgsql-schema.sql": sql + ";\n",
+                 "database/migrations/.gitkeep": ""}
+    else:
+        files = {"database/migrations/2024_01_01_000000_a.php": _migration(f"        DB::statement('{sql}');")}
+    _write(tmp_path, files)
+    assert [f.name for f in _models(tmp_path)["settings"].fields] == ["display)name", 'a"(b', "enabled"]
+
+
+def test_has_index_honours_the_type(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('email')->index();
+            $table->string('name')->index();
+        });
+        Schema::table('users', function (Blueprint $table) {
+            if (! Schema::hasIndex('users', ['email'], 'unique')) {
+                $table->unique('email');
+            }
+            if (! Schema::hasIndex('users', 'users_name_index', 'unique')) {
+                $table->unique('name');
+            }
+            if (! Schema::hasIndex('users', ['id'], 'primary')) {
+                $table->string('never_added');
+            }
+        });""")})
+    users = _models(tmp_path)["users"]
+    assert "UNIQUE" in _fields(users)["email"].args
+    assert "UNIQUE" in _fields(users)["name"].args
+    assert "never_added" not in _fields(users)
+
+
+def test_same_table_on_two_connections_is_flagged(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/database.php": """<?php
+return [
+    'default' => 'sqlite',
+    'connections' => [
+        'sqlite' => ['driver' => 'sqlite'],
+        'reporting' => ['driver' => 'mysql'],
+    ],
+];
+""",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('users', function (Blueprint $table) { $table->id(); $table->string('email'); });
+        Schema::connection('sqlite')->table('users', function (Blueprint $table) { $table->string('name'); });
+        Schema::connection('reporting')->create('users', function (Blueprint $table) { $table->id(); $table->integer('visits'); });"""),
+    })
+    users = _models(tmp_path)["users"]
+    # One table per name is kept: the one created last, and it says so.
+    assert [f.name for f in users.fields] == ["id", "visits"]
+    assert users.meta["connection"] == "reporting"
+    assert "sqlite" in users.meta["replacedTable"]
+    assert "2024_01_01_000000_a.php" in users.meta["replacedTable"]
+
+
+def test_same_table_on_the_default_connection_by_name_is_one_table(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "config/database.php": "<?php\nreturn ['default' => 'sqlite', 'connections' => ['sqlite' => ['driver' => 'sqlite']]];\n",
+        "database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('users', function (Blueprint $table) { $table->id(); });
+        Schema::connection('sqlite')->dropIfExists('users');
+        Schema::connection('sqlite')->create('users', function (Blueprint $table) { $table->id(); $table->string('email'); });"""),
+    })
+    assert "replacedTable" not in _models(tmp_path)["users"].meta
+
+
+def test_relationship_named_arguments(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        **BLOG,
+        "app/Models/Role.php": _model("Role"),
+        "app/Models/Team.php": _model("Team", """    public function roles() { return $this->belongsToMany(table: 'role_assignments', related: Role::class); }
+    public function admins() { return $this->belongsToMany(Role::class, table: 'team_admins'); }
+    public function owner() { return $this->belongsTo(foreignKey: 'owner_id', related: User::class); }"""),
+        "database/migrations/2024_01_04_000000_teams.php": _migration("""        Schema::create('teams', function (Blueprint $table) { $table->id(); });
+        Schema::create('roles', function (Blueprint $table) { $table->id(); });"""),
+    })
+    rels = {r.name: (r.target, r.secondary) for r in _models(tmp_path)["teams"].relationships}
+    assert rels == {"roles": ("Role", "role_assignments"), "admins": ("Role", "team_admins"), "owner": ("User", None)}
+
+
+def test_relationships_of_every_model_on_a_table(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        **BLOG,
+        "app/Models/Account.php": _model("Account", """    protected $table = 'users';
+    public function posts() { return $this->hasMany(Post::class); }
+    public function tags() { return $this->belongsToMany(Tag::class, 'account_tag'); }"""),
+    })
+    users = _models(tmp_path)["users"]
+    assert users.meta["eloquentModel"].startswith("App\\Models\\User")
+    # User's `posts` and Account's identical one are listed once.
+    assert sorted((r.name, r.target, r.secondary) for r in users.relationships) == [
+        ("posts", "Post", None), ("tags", "Tag", "account_tag")]
+
+
+def test_composer_manifest_outside_the_workspace_is_not_read(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "composer.json").write_text('{"require": {"laravel/framework": "^11.0"}}', encoding="utf-8")
+    root = tmp_path / "ws"
+    (root / "database" / "migrations").mkdir(parents=True)
+    try:
+        (root / "composer.json").symlink_to(outside / "composer.json")
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert not has_eloquent_project(root)
+    (root / "composer.json").unlink()
+    (root / "composer.json").write_text('{"require": {"laravel/framework": "^11.0"}}', encoding="utf-8")
+    assert has_eloquent_project(root)
+
+
+def test_huge_composer_manifest_is_not_read(tmp_path: Path) -> None:
+    (tmp_path / "database" / "migrations").mkdir(parents=True)
+    (tmp_path / "composer.json").write_text(
+        '{"require": {"laravel/framework": "^11.0"}, "x": "' + "x" * 3_000_000 + '"}', encoding="utf-8")
+    assert not has_eloquent_project(tmp_path)
+
+
+def test_dotted_app_name_resolves(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from orm_lens.models import find_model
+
+    for app in ("api.v2", "web"):
+        _write(tmp_path / app, {"database/migrations/2024_01_01_000000_a.php": USERS,
+                                "app/Models/User.php": _model("User")})
+    index = scan_workspace(str(tmp_path), include_other_orms=True)
+    found = find_model(index, "api.v2.User")
+    assert found is not None and found.app_name == "api.v2"
+    web = find_model(index, "web.User")
+    assert web is not None and web.app_name == "web"
+    assert main(["describe", "api.v2.User", "--path", str(tmp_path)]) == 0
+    assert "api.v2.User" in capsys.readouterr().out
+
+
+def test_table_only_altered_is_not_labelled_create(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(tmp_path, {
+        **BLOG,
+        "app/Models/Entry.php": _model("Entry", "    protected $table = 'telescope_entries';"),
+        "database/migrations/2024_01_04_000000_telescope.php": _migration(
+            "        Schema::table('telescope_entries', function (Blueprint $table) { $table->string('tag'); });"),
+    })
+    assert main(["describe", "Entry", "--path", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert 'table "telescope_entries" (model App\\Models\\Entry)' in out
+    assert "Schema::create" not in out
+
+
+def test_column_changed_later_points_at_its_file(tmp_path: Path) -> None:
+    _write(tmp_path, BLOG)
+    posts = _models(tmp_path)["posts"].to_dict()
+    fields = {f["name"]: f for f in posts["fields"]}
+    assert posts["filePath"].endswith("2024_01_02_000000_create_posts_table.php")
+    assert fields["title"]["declarationFile"].endswith("2024_01_03_000000_alter_posts.php")
+    assert "declarationFile" not in fields["user_id"]

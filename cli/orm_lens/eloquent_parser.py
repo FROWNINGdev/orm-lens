@@ -27,6 +27,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -1414,6 +1415,9 @@ class _Tbl:
     created: bool = True
     """False for a table only altered by the files read (made by a package's
     migrations, or by SQL this reader didn't see)."""
+    replaced: str = ""
+    """Set when this table took the place of one of the same name on
+    another connection."""
 
     def add_column(self, col: _Col, after: Any = None, first: bool = False) -> None:
         old = self.columns.pop(col.name, None)
@@ -1472,6 +1476,17 @@ class _Schema:
 
     def drop(self, name: str) -> None:
         self.tables.pop(name, None)
+
+    def rename_column(self, tbl: _Tbl, old: str, new: str) -> None:
+        """Renames a column and moves the keys that point at it, as MySQL 8,
+        PostgreSQL and SQLite all do."""
+        if old not in tbl.columns:
+            return
+        tbl.rename_column(old, new)
+        for other in self.tables.values():
+            for fk in other.fks:
+                if fk.table == tbl.name:
+                    fk.references = [new if c == old else c for c in fk.references]
 
     def table_for_alter(self, name: str, file: str, line: int, connection: str | None) -> _Tbl:
         tbl = self.tables.get(name)
@@ -1539,10 +1554,17 @@ def _split_commas(text: str) -> list[str]:
 
 
 def _paren_body(masked: str, open_at: int) -> int:
-    """Index of the ``)`` that closes the ``(`` at ``open_at``."""
-    depth = 0
+    """Index of the ``)`` that closes the ``(`` at ``open_at``. Quoted names
+    are skipped (a doubled quote closes and reopens one, which nets out);
+    string literals are already blanked in ``masked``."""
+    depth, quote = 0, ""
     for i in range(open_at, len(masked)):
-        if masked[i] == "(":
+        if quote:
+            if masked[i] == quote:
+                quote = ""
+        elif masked[i] in "\"`'":
+            quote = masked[i]
+        elif masked[i] == "(":
             depth += 1
         elif masked[i] == ")":
             depth -= 1
@@ -1746,7 +1768,7 @@ class _SqlApplier:
         col = _Col(name=name, attrs=attrs, line=line, file=self.file)
         if replace_at is not None and replace_at in tbl.columns:
             if replace_at != name:
-                tbl.rename_column(replace_at, name)
+                self.schema.rename_column(tbl, replace_at, name)
             tbl.columns[name] = col
         else:
             tbl.add_column(col)
@@ -1799,7 +1821,7 @@ class _SqlApplier:
             return None
         m = re.match(rf"RENAME\s+(?:COLUMN\s+)?({_SQL_NAME})\s+TO\s+({_SQL_NAME})", masked, re.I)
         if m and m.group(1).upper() not in ("TO", "INDEX", "KEY", "CONSTRAINT"):
-            tbl.rename_column(_sql_unquote(m.group(1)), _sql_unquote(m.group(2)))
+            self.schema.rename_column(tbl, _sql_unquote(m.group(1)), _sql_unquote(m.group(2)))
             return None
         m = re.match(rf"RENAME\s+(?:TO|AS)\s+({_SQL_NAME})", masked, re.I)
         if m:
@@ -3080,20 +3102,22 @@ class _Runner:
         rows: list[dict[str, Any]] = []
         if tbl.primary:
             rows.append({"name": f"{tbl.name}_pkey" if driver == "pgsql" else "primary",
-                         "columns": list(tbl.primary), "unique": True, "primary": True})
+                         "columns": list(tbl.primary), "unique": True, "primary": True, "type": "btree"})
         for index in tbl.indexes.values():
             rows.append({"name": index.name, "columns": list(index.columns),
-                         "unique": index.kind in ("unique", "primary"), "primary": False})
+                         "unique": index.kind in ("unique", "primary"), "primary": False,
+                         "type": {"fulltext": "fulltext", "spatialIndex": "spatial"}.get(index.kind, "btree")})
         if driver in ("mysql", "mariadb"):
             # InnoDB adds an index, named after the constraint, for a foreign
             # key whose columns no index starts with.
             for fk in tbl.fks:
                 if fk.name and not any(r["columns"][:len(fk.columns)] == list(fk.columns) for r in rows):
-                    rows.append({"name": fk.name, "columns": list(fk.columns), "unique": False, "primary": False})
+                    rows.append({"name": fk.name, "columns": list(fk.columns), "unique": False, "primary": False,
+                                 "type": "btree"})
         if name == "getindexlisting":
             return _php_array([r["name"] for r in rows])
         return _php_array([
-            {"name": r["name"], "columns": _php_array(r["columns"]), "type": "btree",
+            {"name": r["name"], "columns": _php_array(r["columns"]), "type": r["type"],
              "unique": r["unique"], "primary": r["primary"]} for r in rows])
 
     def schema_method(self, b: _SchemaBuilder, name: str, pos: list[Any], named: dict[str, Any],
@@ -3145,12 +3169,25 @@ class _Runner:
             index = pos[1] if len(pos) > 1 else None
             if tbl is None:
                 return False if isinstance(table, str) else UNKNOWN
-            if isinstance(index, str):
-                return index.lower() in tbl.indexes or index.lower() == tbl.primary_name.lower()
-            cols = _columns_arg(index)
-            if cols is not None:
-                return any(i.columns == cols for i in tbl.indexes.values()) or tbl.primary == cols
-            return UNKNOWN
+            # Builder::hasIndex: by name or by the exact column list, and of
+            # the type asked for (primary, unique, or the index's own type).
+            kind = pos[2] if len(pos) > 2 else named.get("type")
+            if kind is not None and not isinstance(kind, str):
+                return UNKNOWN
+            cols = None if isinstance(index, str) else _columns_arg(index)
+            if not isinstance(index, str) and cols is None:
+                return UNKNOWN
+            wanted = kind.lower() if kind else None
+            for row in self.introspect(tbl, "getindexes", self.p.driver(b.connection)).values():
+                if isinstance(index, str):
+                    hit = row["name"].lower() == index.lower() or (
+                        row["primary"] and bool(tbl.primary_name) and index.lower() == tbl.primary_name.lower())
+                else:
+                    hit = list(row["columns"].values()) == cols
+                if hit and (wanted is None or (wanted == "primary" and row["primary"])
+                            or (wanted == "unique" and row["unique"]) or wanted == row["type"]):
+                    return True
+            return False
         if name in ("getcolumnlisting",):
             tbl = state.get(table) if isinstance(table, str) else None
             return _php_array(list(tbl.columns)) if tbl else {}
@@ -3801,6 +3838,10 @@ class _Project:
         value = self.config("database.default")
         return value if isinstance(value, str) else None
 
+    def connection_name(self, connection: Any) -> str | None:
+        """The connection a schema call uses: its own, else the default."""
+        return connection if isinstance(connection, str) and connection else self.default_connection()
+
     def driver(self, connection: str | None) -> Any:
         name = connection or self.default_connection()
         if not isinstance(name, str):
@@ -3952,6 +3993,17 @@ class _Project:
         has_primary = any(type(c) is _Fluent and c.attrs.get("name") == "primary" for c in sequence)
         if bp.creating:
             tbl = _Tbl(name=bp.table, file=bp.file, line=bp.line, connection=bp.connection)
+            previous = state.get(bp.table)
+            if previous is not None and previous.created:
+                # One table per name is kept, whatever the connection: say
+                # so rather than drop the other one without a word.
+                before, now = self.connection_name(previous.connection), self.connection_name(bp.connection)
+                if before and now and before != now:
+                    where = Path(previous.file)
+                    with contextlib.suppress(ValueError):
+                        where = where.relative_to(self.workspace)
+                    tbl.replaced = (f"a table {bp.table} on connection {before} ({where.as_posix()}:{previous.line + 1})"
+                                    " is not shown: tables of one name on two connections are not kept apart")
             state.tables[bp.table] = tbl
             for col in bp.columns:
                 self.add(tbl, col, has_primary)
@@ -4050,7 +4102,7 @@ class _Project:
                     tbl.drop_column(c)
         elif name == "renameColumn":
             if isinstance(a.get("from"), str) and isinstance(a.get("to"), str):
-                tbl.rename_column(a["from"], a["to"])
+                self.schema.rename_column(tbl, a["from"], a["to"])
         elif name == "renameIndex":
             src, dst = a.get("from"), a.get("to")
             if isinstance(src, str) and isinstance(dst, str):
@@ -4243,7 +4295,8 @@ def _relationships(model: _ModelClass, project: _Project, names: dict[str, str])
         if rel is None:
             continue
         kind, args, line = rel
-        values = [_static_value(a, cls) for _, a, _ in args]
+        # PHP binds the positional arguments first, then the named ones.
+        values = [_static_value(a, cls) for n, a, _ in args if not n]
         named = {n: _static_value(a, cls) for n, a, _ in args if n}
         related = values[0] if values else named.get("related")
         target: str | None = None
@@ -4382,6 +4435,8 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             meta["connection"] = tbl.connection
         if not tbl.created:
             meta["createdOutside"] = "only altered by the migrations read"
+        if tbl.replaced:
+            meta["replacedTable"] = tbl.replaced
         model = ParsedModel(
             name=names[tbl.name],
             app_name=app_name,
@@ -4405,8 +4460,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             if col.file != tbl.file:
                 model.fields[-1].declaration_file = col.file
         _apply_keys(model, tbl, names, table_map)
-        for m in classes[:1]:
-            model.relationships = _relationships(m, project, names)
+        # Every class on the table brings its relationships; one that another
+        # class already gave (an inherited method, say) is listed once.
+        seen: set[tuple[Any, ...]] = set()
+        for m in classes:
+            for rel in _relationships(m, project, names):
+                key = (rel.name, rel.target, rel.collection, rel.secondary)
+                if key not in seen:
+                    seen.add(key)
+                    model.relationships.append(rel)
         out.append(model)
     return out
 
@@ -4424,17 +4486,23 @@ def _inside(path: Path, root: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _is_laravel(directory: Path) -> bool:
+def _is_laravel(directory: Path, root: Path) -> bool:
     database = directory / "database"
     if not (database / "migrations").is_dir() and not (
             (database / "schema").is_dir() and any((database / "schema").glob("*-schema.sql"))):
         return False
     if (directory / "artisan").is_file():
         return True
+    # Only a regular file of a sane size inside the workspace, links followed.
     composer = directory / "composer.json"
     try:
-        text = composer.read_text(encoding="utf-8-sig", errors="replace") if composer.is_file() else ""
-    except OSError:
+        real = composer.resolve()
+        real.relative_to(root)
+        st = real.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE:
+            return False
+        text = real.read_text(encoding="utf-8-sig", errors="replace")
+    except (OSError, RuntimeError, ValueError):
         return False
     return any(f'"{p}"' in text for p in _LARAVEL_PACKAGES)
 
@@ -4460,7 +4528,7 @@ def laravel_projects(root: Path, exclude_globs: Sequence[str] = (), max_depth: i
         except (OSError, ValueError):
             dirnames[:] = []
             continue
-        if _is_laravel(here):
+        if _is_laravel(here, root):
             out.append(here)
     return out
 

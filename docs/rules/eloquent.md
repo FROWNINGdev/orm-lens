@@ -32,7 +32,7 @@ A Laravel project is a directory with `database/migrations` (or only a schema du
 
 `Schema::getIndexes()`, `getIndexListing()`, `getForeignKeys()`, `getColumns()` and `getColumnListing()` answer from the schema built so far, in the shape Laravel returns; on MySQL the indexes include the one InnoDB adds for a foreign key that no index starts with.
 
-**Tables** are the tables the replay ends with, under their own names (without the connection's prefix); the `migrations` table is left out. A table the migrations only alter (one a package's migration creates) is listed too, with `meta.createdOutside`. A table built on another connection has `meta.connection`.
+**Tables** are the tables the replay ends with, under their own names (without the connection's prefix); the `migrations` table is left out. A table the migrations only alter (one a package's migration creates) is listed too, with `meta.createdOutside`, and `describe` labels it `table "name"` rather than `Schema::create`. A table built on another connection has `meta.connection`. Every model that maps a table brings its relationships; one two classes share (an inherited method) is listed once.
 
 **Columns** keep the `Blueprint` type: `unsignedBigInteger` for `id()` and `foreignId()`, `string(255)` (or the `defaultStringLength` a provider sets), `decimal(8, 2)`, `enum('draft', 'live')`, `timestamp`; a column that comes from SQL keeps the SQL type (`varchar(40)`). `args` shows `NOT NULL`, `UNIQUE` (a unique index on that column alone), `AUTO_INCREMENT`, `AS (...)` for a generated column and `DEFAULT ...`. An auto-increment column is the primary key, as MySQL and SQLite make it, unless the blueprint names a `primary` of its own; a composite key is listed in `meta.primaryKey`. The other indexes are in `meta.indexes` with their names. Each column points at the migration line that last defined it; when that is another file than the one that created the table, `declarationFile` says so.
 
@@ -51,6 +51,7 @@ A Laravel project is a directory with `database/migrations` (or only a schema du
 - The indexes listed are the ones the migrations name; the one InnoDB adds by itself for a foreign key is not listed.
 - Types are Laravel's (`string(255)`), not the column types a given database driver writes (`varchar(255)` on MySQL, `varchar` on SQLite); columns that come from SQL (`DB::statement`, a dump) keep their SQL type. Index names are kept, but the default length of indexed strings, collations, comments and the engine are not shown.
 - A table prefix set on the connection is not added to the names.
+- One table is kept per name, whatever the connection: when a migration creates a table whose name another connection already has, the later one replaces it and says so in `meta.replacedTable` (connection, file and line of the one dropped). None of the nine applications read does this.
 - A model whose table comes from code that isn't a plain property or a `getTable()` with a literal (`$this->table` set in the constructor, a trait that computes it) gets the default name. Models in `vendor/` are only known for the packages listed above.
 - `morphTo` has no target model, and the polymorphic keys (`commentable_type`, `commentable_id`) are not foreign keys, since the database has none.
 
