@@ -1007,10 +1007,9 @@ def test_comparing_arrays_appended_to_themselves_is_bounded(tmp_path: Path, size
         $b = [{items}];
         $a[] = $a;
         $b[] = $b;
-        if ($a == $b) {{
-            Schema::create('equal', function (Blueprint $table) {{ $table->id(); }});
-        }}""")
-    # Two equal values: the comparison finishes, within the step budget.
+        Schema::create($a == $b ? 'equal' : 'unequal', function (Blueprint $table) {{ $table->id(); }});""")
+    # Two equal values: the comparison finishes, within the step budget, and
+    # is known to be true (an unknown result names no table).
     assert "equal" in models
 
 
@@ -1084,3 +1083,172 @@ def test_references(tmp_path: Path) -> None:
         $arr[] = 'p';""")})
     assert [f.name for f in _models(tmp_path)["t"].fields] == [
         "use_a_b", "outer_z", "alias_1_2", "row_1_9", "row_2_9", "param_p"]
+
+
+# -- review of #505, round 6 --------------------------------------------------
+
+
+def test_static_before_visibility_does_not_hang(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": f"""{HEAD}
+return new class extends Migration
+{{
+    static public function name(): string
+    {{
+        return 'made';
+    }}
+
+    public function up(): void
+    {{
+        Schema::create($this->name(), function (Blueprint $table) {{ $table->id(); }});
+    }}
+}};
+"""})
+    code = ("import sys\nfrom orm_lens.eloquent_parser import scan_eloquent_models\n"
+            "print(sorted(m.table_name for _, m in scan_eloquent_models(sys.argv[1])[0]))")
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
+                          timeout=60, cwd=Path(__file__).resolve().parents[1], check=True)
+    assert done.stdout.strip() == "['made']"
+
+
+def test_if_not_exists_keeps_what_exists(tmp_path: Path) -> None:
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('email');
+            $table->index('email', 'users_email_idx');
+        });
+        DB::statement('CREATE TABLE IF NOT EXISTS users (id integer)');
+        DB::statement('CREATE INDEX IF NOT EXISTS users_email_idx ON users (id)');
+        DB::statement('ALTER TABLE users ADD COLUMN IF NOT EXISTS email text');
+        DB::statement('CREATE TABLE IF NOT EXISTS logs (id integer)');
+        DB::statement('ALTER TABLE logs ADD COLUMN IF NOT EXISTS note text');
+        DB::statement('CREATE INDEX IF NOT EXISTS logs_note_idx ON logs (note)');""")})
+    models = _models(tmp_path)
+    users, logs = models["users"], models["logs"]
+    assert [(f.name, f.type) for f in users.fields] == [("id", "unsignedBigInteger"), ("email", "string(255)")]
+    assert users.meta["indexes"] == "users_email_idx (email)"
+    assert [(f.name, f.type) for f in logs.fields] == [("id", "integer"), ("note", "text")]
+    assert logs.meta["indexes"] == "logs_note_idx (note)"
+
+
+def test_dump_skips_only_the_migrations_its_rows_record(tmp_path: Path) -> None:
+    mysql = """-- 2024_02_01_000000_add_plan was planned for the next release.
+CREATE TABLE `teams` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB;
+CREATE TABLE `notes` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `body` varchar(255) NOT NULL DEFAULT '2024_03_01_000000_add_owner',
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB;
+INSERT INTO `migrations` VALUES (1,'2024_01_01_000000_create_teams_table',1);
+"""
+    pgsql = """-- 2024_02_01_000000_add_plan was planned for the next release.
+CREATE TABLE public.teams (
+    id bigint NOT NULL
+);
+CREATE TABLE public.notes (
+    id bigint NOT NULL,
+    body character varying(255) DEFAULT '2024_03_01_000000_add_owner'::character varying NOT NULL
+);
+COPY public.migrations (id, migration, batch) FROM stdin;
+1\t2024_01_01_000000_create_teams_table\t1
+\\.
+"""
+    for name, dump in (("mysql", mysql), ("pgsql", pgsql)):
+        root = tmp_path / name
+        _write(root, {
+            f"database/schema/{name}-schema.sql": dump,
+            "database/migrations/2024_01_01_000000_create_teams_table.php": _migration(
+                "        Schema::create('teams', function (Blueprint $table) { $table->id(); $table->string('old'); });"),
+            "database/migrations/2024_02_01_000000_add_plan.php": _migration(
+                "        Schema::table('teams', function (Blueprint $table) { $table->string('plan'); });"),
+            "database/migrations/2024_03_01_000000_add_owner.php": _migration(
+                "        Schema::table('teams', function (Blueprint $table) { $table->string('owner'); });"),
+        })
+        assert list(_fields(_models(root)["teams"])) == ["id", "plan", "owner"], name
+
+
+def test_many_appends_are_linear(tmp_path: Path) -> None:
+    items = ", ".join(str(i) for i in range(20_000))
+    models = _bounded_scan(tmp_path, f"""        $a = [];
+        foreach ([{items}] as $i) {{
+            $a[] = $i;
+        }}
+        $a[50000] = 'far';
+        $a[] = 'next';
+        Schema::create('t', function (Blueprint $table) use ($a) {{
+            $table->string('n_' . count($a));
+            $table->string($a[50001]);
+        }});""")
+    assert list(_fields(models["t"])) == ["n_20002", "next"]
+
+
+def test_array_literals_stop_at_the_item_cap(tmp_path: Path) -> None:
+    def table(name: str, size: int) -> str:
+        items = ", ".join("0" for _ in range(size))
+        return _migration(f"""        $a = [{items}];
+        Schema::create('{name}', function (Blueprint $table) use ($a) {{
+            $table->id();
+            $table->string('n_' . count($a));
+        }});""")
+
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": table("fits", 100_000),
+        "database/migrations/2024_01_02_000000_b.php": table("over", 100_001),
+    })
+    models = _models(tmp_path)
+    assert list(_fields(models["fits"])) == ["id", "n_100000"]
+    assert list(_fields(models["over"])) == ["id"]
+
+
+def test_reference_parameters(tmp_path: Path) -> None:
+    # Types are not checked: only "&" right before the variable makes a
+    # reference, not the one of an intersection type.
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $it = ['a'];
+        $this->clear($it);
+        $cols = [];
+        $this->add(columns: $cols);
+        Schema::create('t', function (Blueprint $table) use ($it, $cols) {
+            $table->string(is_null($it) ? 'cleared' : 'kept');
+            $table->string('named_' . implode('_', $cols));
+        });
+    }
+
+    private function clear(Countable&Iterator $arg): void
+    {
+        $arg = null;
+    }
+
+    private function add(array &$columns): void
+    {
+        $columns[] = 'p';""")})
+    assert list(_fields(_models(tmp_path)["t"])) == ["kept", "named_p"]
+
+
+def test_a_reference_assignment_gives_a_copy(tmp_path: Path) -> None:
+    # php: $a = ['old']; $a[0] = 'old'; $snapshot = ($b = &$a); $b[] = 'new';
+    # leaves $a ['old', 'new'] and $snapshot ['old'].
+    _write(tmp_path, {"database/migrations/2024_01_01_000000_a.php": _migration("""        $a = ['old'];
+        $a[0] = 'old';
+        $snapshot = ($b = &$a);
+        $b[] = 'new';
+        Schema::create('t', function (Blueprint $table) use ($a, $snapshot) {
+            $table->string('a_' . implode('_', $a));
+            $table->string('s_' . implode('_', $snapshot));
+        });""")})
+    assert list(_fields(_models(tmp_path)["t"])) == ["a_old_new", "s_old"]
+
+
+def test_broken_php_is_skipped_not_raised(tmp_path: Path) -> None:
+    # Found by mutating the corpus: a group expected after "while" or
+    # "catch" that isn't there.
+    _write(tmp_path, {
+        "database/migrations/2024_01_01_000000_a.php": _migration("        while <= 1 {}\n        try {} catch \\ {}"),
+        "database/migrations/2024_01_02_000000_b.php": _migration(
+            "        Schema::create('after', function (Blueprint $table) { $table->id(); });"),
+    })
+    assert "after" in _models(tmp_path)

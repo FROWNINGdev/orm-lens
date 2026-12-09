@@ -607,8 +607,9 @@ class _Parser:
     def skip_balanced(self) -> None:
         """Skip one ``(...)``, ``[...]`` or ``{...}`` group."""
         pairs = {"(": ")", "[": "]", "{": "}"}
-        opening = self.next().value
-        stack = [pairs[opening]]
+        if self.peek().kind != "op" or self.peek().value not in pairs:
+            raise _ParseError(f"expected a group at line {self.peek().line + 1}")
+        stack = [pairs[self.next().value]]
         while stack:
             tok = self.next()
             if tok.kind == "eof":
@@ -677,12 +678,16 @@ class _Parser:
     def statement(self) -> _N | None:
         start = self.i
         try:
-            return self._statement()
+            s = self._statement()
         except (_ParseError, RecursionError):
             if self.i == start:
                 self.next()
             self.recover()
             return None
+        if self.i == start:
+            # Never stall the loop reading statements.
+            self.next()
+        return s
 
     def _statement(self) -> _N | None:
         tok = self.peek()
@@ -952,6 +957,8 @@ class _Parser:
                 if self.i == start:
                     self.next()
                 self.recover()
+            if self.i == start:
+                self.next()
         self.accept("}")
 
     def member(self, cls: _Class) -> None:
@@ -973,7 +980,8 @@ class _Parser:
             return
         static = False
         while self.peek().kind == "name" and str(self.peek().value).lower() in _MODIFIERS:
-            static = static or str(self.next().value).lower() == "static"
+            if str(self.next().value).lower() == "static":
+                static = True
         if self.accept("const"):
             # ``const string NAME = ...`` (PHP 8.3) has a type first.
             while True:
@@ -1022,7 +1030,7 @@ class _Parser:
             while self.peek().kind != "var" and not self.at(")") and self.peek().kind != "eof":
                 if self.at("..."):
                     variadic = True
-                if self.at("&"):
+                if self.at("&") and (self.peek(1).kind == "var" or self.at("...", 1)):
                     byref = True
                 self.next()
             if self.peek().kind != "var":
@@ -1516,11 +1524,11 @@ class _Schema:
 _SQL_NAME = r'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*))*'
 _CREATE_TABLE_RE = re.compile(
     rf"^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+"
-    rf"(?:IF\s+NOT\s+EXISTS\s+)?({_SQL_NAME})\s*\(",
+    rf"(IF\s+NOT\s+EXISTS\s+)?({_SQL_NAME})\s*\(",
     re.I,
 )
 _CREATE_INDEX_RE = re.compile(
-    rf"^CREATE\s+(UNIQUE\s+)?(?:FULLTEXT\s+|SPATIAL\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
+    rf"^CREATE\s+(UNIQUE\s+)?(?:FULLTEXT\s+|SPATIAL\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(IF\s+NOT\s+EXISTS\s+)?"
     rf"({_SQL_NAME})?\s*ON\s+(?:ONLY\s+)?({_SQL_NAME})\s*(?:USING\s+\w+\s*)?\(",
     re.I,
 )
@@ -1628,8 +1636,8 @@ class _SqlApplier:
     def statement(self, masked: str, raw: str, line: int) -> None:
         m = _CREATE_TABLE_RE.match(masked)
         if m:
-            name = _sql_table(m.group(1))
-            if name.startswith("sqlite_"):
+            name = _sql_table(m.group(2))
+            if name.startswith("sqlite_") or (m.group(1) and self.schema.get(name) is not None):
                 return
             close = _paren_body(masked, m.end() - 1)
             tbl = _Tbl(name=name, file=self.file, line=line, connection=self.connection)
@@ -1639,13 +1647,15 @@ class _SqlApplier:
             return
         m = _CREATE_INDEX_RE.match(masked)
         if m:
-            target = self.schema.get(_sql_table(m.group(3)))
+            target = self.schema.get(_sql_table(m.group(4)))
             if target is None:
                 return
             tbl = target
             close = _paren_body(masked, m.end() - 1)
             cols = _sql_cols(masked[m.end():close])
-            name = _sql_unquote(m.group(2)) if m.group(2) else f"{tbl.name}_{'_'.join(cols)}_index"
+            name = _sql_unquote(m.group(3)) if m.group(3) else f"{tbl.name}_{'_'.join(cols)}_index"
+            if m.group(2) and name.lower() in tbl.indexes:
+                return
             word = masked[: m.end()].upper()
             kind = "unique" if m.group(1) else "fulltext" if "FULLTEXT" in word else "spatialIndex" if "SPATIAL" in word else "index"
             partial = bool(re.search(r"\bWHERE\b", masked[close:], re.I)) or not cols
@@ -1809,11 +1819,15 @@ class _SqlApplier:
             body, raw_body = masked[m.end():], raw[m.end():]
             if self.constraint(tbl, body, None, line):
                 return None
-            cm2 = re.match(r"COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?", body, re.I)
+            cm2 = re.match(r"COLUMN\s+(IF\s+NOT\s+EXISTS\s+)?", body, re.I)
             if cm2:
                 body, raw_body = body[cm2.end():], raw_body[cm2.end():]
             if body.startswith("("):
                 return None
+            if cm2 and cm2.group(1):
+                nm = re.match(_SQL_NAME, body)
+                if nm and _sql_unquote(nm.group(0)) in tbl.columns:
+                    return None
             self.column(tbl, body, raw_body, line, replace_at=None)
             return None
         m = re.match(r"DROP\s+(?:PRIMARY\s+KEY|CONSTRAINT|FOREIGN\s+KEY|INDEX|KEY)\b\s*(?:IF\s+EXISTS\s+)?", masked, re.I)
@@ -1892,6 +1906,28 @@ def _strip_pair(masked: str, raw: str) -> tuple[str, str]:
     lead = len(masked) - len(masked.lstrip())
     end = len(masked.rstrip())
     return masked[lead:end], raw[lead:end]
+
+
+_MIGRATIONS_TABLE = r"""(?:(?:[`"]?\w+[`"]?)\.)?[`"]?migrations[`"]?"""
+_MIGRATION_ROWS_RE = re.compile(
+    rf"^INSERT\s+INTO\s+{_MIGRATIONS_TABLE}(?=[\s(])[^;]*"
+    rf"|^COPY\s+{_MIGRATIONS_TABLE}\s*(?:\([^)]*\))?\s+FROM\s+stdin;\n.*?^\\\.",
+    re.I | re.M | re.S,
+)
+
+
+def _dump_migrations(text: str) -> set[str]:
+    """The names in the ``migrations`` rows of a schema dump: ``INSERT``
+    (mysqldump, SQLite) or ``COPY ... FROM stdin`` (pg_dump)."""
+    out: set[str] = set()
+    for m in _MIGRATION_ROWS_RE.finditer(text):
+        rows = m.group(0)
+        if rows[:4].upper() == "COPY":
+            for line in rows.splitlines()[1:]:
+                out.update(line.split("\t"))
+        else:
+            out.update(v.replace("''", "'") for v in re.findall(r"'((?:[^'\\]|\\.|'')*)'", rows))
+    return out
 
 
 def _blank_copy_data(text: str) -> str:
@@ -2311,8 +2347,9 @@ class _Runner:
         self.p = project
         self.steps = 0
         self.depth = 0
-        self.owned: dict[int, dict[Any, Any]] = {}
-        """Arrays only one variable holds, by id: changed in place."""
+        self.owned: dict[int, tuple[dict[Any, Any], list[int]]] = {}
+        """Arrays only one variable holds, by id: changed in place. With
+        each, the next index ``$a[]`` gives (PHP's nNextFreeElement)."""
 
     # -- entry points --------------------------------------------------------
 
@@ -2405,12 +2442,15 @@ class _Runner:
         arr = _get(env, name)
         if not isinstance(arr, dict):
             arr = {}
-        elif self.owned.get(id(arr)) is not arr:
+        else:
+            entry = self.owned.get(id(arr))
+            if entry is not None and entry[0] is arr:
+                return arr
             if not self.fits(items=len(arr)):
                 return None
             arr = dict(arr)
         _set(env, name, arr)
-        self.owned[id(arr)] = arr
+        self.owned[id(arr)] = (arr, [max((k for k in arr if isinstance(k, int)), default=-1) + 1])
         return arr
 
     def write_index(self, env: dict[str, Any], name: str, key: Any, value: Any, append: bool) -> None:
@@ -2426,18 +2466,34 @@ class _Runner:
         if arr is None:
             _set(env, name, UNKNOWN)
             return
+        following = self.owned[id(arr)][1]
         if append:
-            key = max((k for k in arr if isinstance(k, int)), default=-1) + 1
+            key = following[0]
         arr[key] = value
+        if isinstance(key, int) and key >= following[0]:
+            following[0] = key + 1
 
     def pass_refs(self, params: list[_Param], raw: list[tuple[str | None, _N, bool]], pos: list[Any],
-                  env: dict[str, Any]) -> None:
-        """Binds a ``&$param`` to the caller's variable given for it."""
-        for i, (p, (name, node, spread)) in enumerate(zip(params, raw)):
-            if spread or name is not None or p.variadic:
+                  named: dict[str, Any], env: dict[str, Any]) -> None:
+        """Binds a ``&$param`` to the caller's variable given for it, by
+        position or by name."""
+        by_name = {p.name: p for p in params}
+        i = 0
+        for name, node, spread in raw:
+            if spread:
                 break
-            if p.byref and i < len(pos) and node.k == "var" and isinstance(node.a[0], str) and node.a[0] != "this":
-                pos[i] = _ref_of(env, node.a[0])
+            if name is None:
+                p, slot = (params[i] if i < len(params) else None), i
+                i += 1
+            else:
+                p, slot = by_name.get(name), -1
+            if p is None or not p.byref or p.variadic or node.k != "var" or not isinstance(node.a[0], str) \
+                    or node.a[0] == "this":
+                continue
+            if name is None and slot < len(pos):
+                pos[slot] = _ref_of(env, node.a[0])
+            elif name is not None and name in named:
+                named[name] = _ref_of(env, node.a[0])
 
     def same(self, a: Any, b: Any) -> bool:
         """``a == b`` with nested arrays compared element by element, each
@@ -2693,12 +2749,16 @@ class _Runner:
                         nxt += 1
                     continue
                 if key is None:
+                    if len(arr) >= _MAX_ITEMS:
+                        return UNKNOWN
                     arr[nxt] = v
                     nxt += 1
                 else:
                     kk = _norm_key(self.ev(key, env, frame))
                     if kk is UNKNOWN:
                         continue
+                    if kk not in arr and len(arr) >= _MAX_ITEMS:
+                        return UNKNOWN
                     arr[kk] = v
                     if isinstance(kk, int) and kk >= nxt:
                         nxt = kk + 1
@@ -2706,7 +2766,7 @@ class _Runner:
         if k == "assignref":
             ref = _ref_of(env, n.a[1].a[0])
             env[n.a[0].a[0]] = ref
-            return ref.value
+            return self.release(ref.value)
         if k == "assign":
             op, target, value = n.a
             if op == "=" and target.k == "idx" and target.a[0].k == "var" and target.a[0].a[0] != "this":
@@ -2928,8 +2988,8 @@ class _Runner:
                 named[name] = v
             else:
                 pos.append(v)
-        for v in (*pos, *named.values()):
-            self.fits(*_size(v))
+        pos = [v if self.fits(*_size(v)) else UNKNOWN for v in pos]
+        named = {k: v if self.fits(*_size(v)) else UNKNOWN for k, v in named.items()}
         return pos, named
 
     def constant(self, name: str) -> Any:
@@ -2982,7 +3042,7 @@ class _Runner:
         if not isinstance(target, str):
             closure = self.ev(target, env, frame)
             if isinstance(closure, _ClosureVal):
-                self.pass_refs(closure.params, n.a[1], pos, env)
+                self.pass_refs(closure.params, n.a[1], pos, {}, env)
             return self.call_closure(closure, pos)
         name = target.lstrip("\\").lower()
         if name == "config":
@@ -3120,7 +3180,7 @@ class _Runner:
         func = self.p.function(name)
         if func is not None:
             method = _Method(name, func.a[1], func.a[2], func.line)
-            self.pass_refs(method.params, n.a[1], pos, env)
+            self.pass_refs(method.params, n.a[1], pos, named, env)
             return self.invoke(method, pos, None, frame.cls or _Class("", "", "class", None, 0, frame.file), named)
         return UNKNOWN
 
@@ -3185,7 +3245,7 @@ class _Runner:
             if target is not None:
                 method = self.find_method(target, name)
                 if method is not None:
-                    self.pass_refs(method.params, raw_args, pos, env)
+                    self.pass_refs(method.params, raw_args, pos, named, env)
                     return self.invoke(method, pos, frame.this, target, named)
             return UNKNOWN
         model = self.p.model(cls_name)
@@ -3241,7 +3301,7 @@ class _Runner:
         if isinstance(obj, _ThisObj):
             method = self.find_method(obj.cls, name)
             if method is not None:
-                self.pass_refs(method.params, raw_args, pos, env)
+                self.pass_refs(method.params, raw_args, pos, named, env)
                 return self.invoke(method, pos, obj, obj.cls, named)
             if lname == "getconnection":
                 conn = obj.props.get("connection")
@@ -4859,8 +4919,7 @@ def _load_project(directory: Path, root: Path, exclude_globs: Sequence[str]) -> 
         text = p.read(dump)
         if text:
             _SqlApplier(p.schema, str(dump)).apply(text)
-            names = {m.stem for m in migrations}
-            ran = {name for name in names if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text)}
+            ran = _dump_migrations(text) & {m.stem for m in migrations}
     for path in migrations:
         if path.stem in ran:
             continue
