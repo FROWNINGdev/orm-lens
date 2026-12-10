@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Django drift replay.** Replay the list assigned to `Migration.operations`,
+  including an explicitly assigned alias, without replaying unrelated module
+  bindings or earlier assignments to that attribute. Refs #501.
+
 - **Fields declared in another file say which one.** For Prisma, Drizzle,
   Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
   whose `lineNumber` is in another file than the model's `filePath` (a

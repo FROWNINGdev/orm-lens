@@ -402,7 +402,7 @@ class _ListBinding:
     to.
     """
 
-    value: ast.expr
+    value: ast.List | ast.Tuple
     env: dict[str, _ListBinding]
 
 
@@ -456,16 +456,6 @@ def _body_lists(
     return lists
 
 
-def _module_level_lists(tree: ast.AST) -> dict[str, _ListBinding]:
-    """Module-scope ``NAME = [...]`` bindings, by name.
-
-    Hand-written migrations sometimes hoist a shared operations list into a
-    constant and pass it as ``state_operations=NAME``. Those are statically
-    determinable, so resolve them instead of dropping the wrapper contents.
-    """
-    return _body_lists(getattr(tree, "body", []))
-
-
 _STATE_OPERATIONS_POSITION = {"SeparateDatabaseAndState": 1, "RunSQL": 2}
 
 
@@ -516,33 +506,32 @@ def _state_operations(
 
 
 def _operations(tree: ast.AST) -> list[ast.Call]:
-    """Every call inside a ``Migration.operations = [...]`` list."""
-    out: list[ast.Call] = []
-    module_constants = _module_level_lists(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            assigned = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            assigned = [node.target]
+    """Replay the list bound to the module's Migration.operations."""
+    body = getattr(tree, "body", [])
+    migration = next(
+        (
+            node for node in reversed(body)
+            if isinstance(node, ast.ClassDef) and node.name == "Migration"
+        ),
+        None,
+    )
+    if migration is None:
+        return []
+
+    # A module list is available to the class, but is not a migration
+    # operation list until the class assigns it to its own attribute.
+    for statement in reversed(migration.body):
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets = [statement.target]
         else:
             continue
-        targets = [t.id for t in assigned if isinstance(t, ast.Name)]
-        if "operations" not in targets:
-            continue
-        if not isinstance(node.value, (ast.List, ast.Tuple)):
-            continue
-        # Django's own docs put shared lists on the ``Migration`` class, where
-        # the name is only bound inside that class body — so class bindings
-        # shadow (and extend) the module-level ones for this assignment. Only
-        # the ones made before it: a name bound again below is a different
-        # object by then, and the wrapper keeps the one it was given.
-        constants = module_constants
-        for cls in ast.walk(tree):
-            if isinstance(cls, ast.ClassDef) and any(stmt is node for stmt in cls.body):
-                constants = _body_lists(cls.body, before=node, base=module_constants)
-                break
-        out.extend(_state_operations(node.value.elts, constants))
-    return out
+        if any(isinstance(target, ast.Name) and target.id == "operations" for target in targets):
+            constants = _body_lists(body, before=migration)
+            binding = _body_lists(migration.body, base=constants).get("operations")
+            return _state_operations(binding.value.elts, binding.env) if binding else []
+    return []
 
 
 def _apply(state: dict[str, set[str]], op: str, call: ast.Call) -> None:

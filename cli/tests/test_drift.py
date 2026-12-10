@@ -76,6 +76,30 @@ class ReplayTest(unittest.TestCase):
         report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
         self.assertEqual(report.drifted, [])
 
+    def test_drift_only_replays_operations_bound_by_migration_class(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = self.migrations / "0002_note.py"
+        for body, expected in [
+            ("    operations = []\n", {"title"}),
+            ("    pass\n", {"title"}),
+            ("    operations = operations\n", {"title", "note"}),
+            ("    operations = operations\n    operations = []\n", {"title"}),
+        ]:
+            with self.subTest(body=body):
+                migration.write_text(
+                    HEADER
+                    + 'operations = [migrations.AddField("post", "note", None)]\n'
+                    + "class Migration(migrations.Migration):\n"
+                    + '    dependencies = [("blog", "0001_initial")]\n'
+                    + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
+
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
             "0001_initial.py",
