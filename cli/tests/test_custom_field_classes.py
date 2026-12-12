@@ -13,6 +13,7 @@ FIELDS = '''
 from django import forms
 from django.db import models
 from django.db.models import DecimalField as Decimal
+from core.types import CharField, TextBase
 
 
 class NormalizedDecimalField(Decimal):
@@ -43,12 +44,25 @@ class ColourField(forms.CharField):
     pass
 
 
+class PassedOnFormField(CharField):
+    pass
+
+
+class PassedOnField(TextBase):
+    pass
+
+
 class Loop(Loop):
     pass
 
 
 class Helper(dict):
     pass
+'''
+
+TYPES = '''
+from django.db.models import TextField as TextBase
+from django.forms import CharField
 '''
 
 MODELS = '''
@@ -89,7 +103,13 @@ class Product(Base):
     shown = Shown()
     made = make_thing("x")
     items = Helper.Manager()
+    widget = fields.PassedOnFormField()
+    notes = fields.PassedOnField()
+    gone = fields.RegexField()
+    gone = None
 '''
+
+FILES = {"core/types.py": TYPES, "core/fields.py": FIELDS, "shop/models.py": MODELS}
 
 
 def _scan(files: dict[str, str]) -> dict[str, ParsedModel]:
@@ -104,7 +124,7 @@ def _scan(files: dict[str, str]) -> dict[str, ParsedModel]:
 
 class CustomFieldClassTest(unittest.TestCase):
     def test_fields_are_resolved_through_imports(self) -> None:
-        product = _scan({"core/fields.py": FIELDS, "shop/models.py": MODELS})["Product"]
+        product = _scan(FILES)["Product"]
         self.assertEqual(
             [(f.name, f.type) for f in product.fields],
             [
@@ -116,13 +136,14 @@ class CustomFieldClassTest(unittest.TestCase):
                 ("groups", "ManyToManyField"),
                 ("owner", "ForeignKey"),
                 ("long", "CharField"),
+                ("notes", "TextField"),
             ],
         )
         self.assertEqual([(f.name, f.type) for f in product.inherited_fields], [("slug", "TextField")])
         self.assertIn("decimal_places=4", product.fields[0].args)
 
     def test_relation_subclasses_keep_their_relation(self) -> None:
-        product = _scan({"core/fields.py": FIELDS, "shop/models.py": MODELS})["Product"]
+        product = _scan(FILES)["Product"]
         groups, owner = (next(f for f in product.fields if f.name == n) for n in ("groups", "owner"))
         self.assertEqual((groups.related_model, groups.related_name), ("auth.Group", "products"))
         self.assertEqual((owner.related_model, owner.on_delete), ("auth.User", "CASCADE"))

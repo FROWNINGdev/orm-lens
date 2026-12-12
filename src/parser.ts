@@ -692,7 +692,10 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
         // declaration; an import after the class is not in scope yet (#497).
         const castAlias = castCallee ? fieldAliases.get(castCallee) : undefined;
         if (!castCallee || !castAlias || castAlias.line > j) {
-          (model.removedFields ??= []).push(...removed[1].split(/\s*=\s*/));
+          const names = removed[1].split(/\s*=\s*/);
+          (model.removedFields ??= []).push(...names);
+          const calls = customFields.get(model);
+          if (calls) customFields.set(model, calls.filter((c) => !names.includes(c.name)));
           j++;
           continue;
         }
@@ -1370,6 +1373,13 @@ function resolveCustomFields(allDefs: ParsedModel[], finder: ModuleFinder): void
       }
     } else if (target?.name) {
       name = target.name;
+    }
+    if (module) {
+      // A project module may only pass the name on: `core/types.py` with
+      // `from django.forms import CharField`.
+      for (const candidate of moduleFiles(module, file, root)) {
+        if (finder.load(candidate, root)?.imports.has(name)) return fieldType(candidate, name, root);
+      }
     }
     if (NOT_MODEL_FIELD_MODULE.test(module)) return undefined;
     const known =

@@ -39,9 +39,9 @@ const block = (name) => python.match(new RegExp(`^${name} = '''\\r?\\n([\\s\\S]*
 test('fields of project field classes are resolved through imports', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orm-lens-fields-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  for (const [rel, text] of [['core/fields.py', block('FIELDS')], ['shop/models.py', block('MODELS')]]) {
+  for (const [rel, name] of [['core/types.py', 'TYPES'], ['core/fields.py', 'FIELDS'], ['shop/models.py', 'MODELS']]) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
-    fs.writeFileSync(path.join(root, rel), text);
+    fs.writeFileSync(path.join(root, rel), block(name));
   }
   vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: root, scheme: 'file' } }];
   const { apps } = await scanWorkspace([]);
@@ -55,6 +55,7 @@ test('fields of project field classes are resolved through imports', async (t) =
     ['groups', 'ManyToManyField'],
     ['owner', 'ForeignKey'],
     ['long', 'CharField'],
+    ['notes', 'TextField'],
   ]);
   assert.deepEqual(product.inheritedFields.map((f) => [f.name, f.type]), [['slug', 'TextField']]);
   const by = Object.fromEntries(product.fields.map((f) => [f.name, f]));

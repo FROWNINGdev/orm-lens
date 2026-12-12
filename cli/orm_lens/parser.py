@@ -1309,7 +1309,11 @@ def _collect_defs(
                         field_aliases.get(cast_callee) if cast_callee else None
                     )
                     if cast_alias is None or cast_alias[1] > j:
-                        model.removed_fields.extend(re.split(r"\s*=\s*", removed[1]))
+                        names = re.split(r"\s*=\s*", removed[1])
+                        model.removed_fields.extend(names)
+                        model.custom_fields = [
+                            call for call in model.custom_fields if call.name not in names
+                        ]
                         j += 1
                         continue
                     # ``cast`` is a field class imported as an alias and bound
@@ -2745,6 +2749,13 @@ class _WorkspaceResolver:
                     module = _join_module(module, part)
             elif target[1] is not None:
                 name = target[1]
+        if module:
+            # A project module may only pass the name on: ``core/types.py``
+            # with ``from django.forms import CharField``.
+            for candidate in self.module_files(module, str(path)):
+                passed_on = self.load(candidate)
+                if passed_on is not None and name in passed_on.imports:
+                    return self.field_type(candidate, name)
         if _NOT_MODEL_FIELD_MODULE.search(module):
             return None
         if name in _BARE_FIELD_NAMES or (
