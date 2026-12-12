@@ -448,7 +448,12 @@ def _body_lists(
                 # ``STATE += [...]`` adds to the list; a value that cannot be
                 # resolved leaves at least what was there.
                 current = lists.get(names[0]) if names else None
+                if not isinstance(node.op, ast.Add):
+                    current = binding = None
                 binding = _joined(current, binding, lists) if binding else current
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                lists.pop(alias.asname or alias.name.split(".")[0], None)
         # ``def STATE`` and ``STATE, = ([],)`` rebind a name to something that
         # is not resolved here. The earlier list is still reachable through a
         # binding that captured it.
@@ -465,7 +470,9 @@ def _branches(node: ast.stmt) -> list[list[ast.stmt]]:
     if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
         return []
     bodies = [getattr(node, part, []) for part in ("body", "orelse", "finalbody")]
-    return bodies + [handler.body for handler in getattr(node, "handlers", [])]
+    # ``except`` handlers and ``match`` cases.
+    parts = [*getattr(node, "handlers", []), *getattr(node, "cases", [])]
+    return bodies + [part.body for part in parts]
 
 
 def _contains(body: list[ast.stmt], stmt: ast.stmt) -> bool:

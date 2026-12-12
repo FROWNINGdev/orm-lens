@@ -136,6 +136,9 @@ class ReplayTest(unittest.TestCase):
              {"title", "note", "extra"}),
             ("", f"    operations = [{add}]\n    if VENDOR:\n        operations = [{more}]\n"
              "    operations = operations + []\n", {"title", "note", "extra"}),
+            # Anything else that rebinds the name ends the list.
+            (f"OPS = [{add}]\nfrom .constants import OPS\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\nOPS *= 0\n", "    operations = OPS\n", {"title"}),
             # A branch sees what is bound above it, not below.
             ("", f"    OPS = [{add}]\n    if VENDOR:\n        operations = OPS\n    OPS = []\n",
              {"title", "note"}),
