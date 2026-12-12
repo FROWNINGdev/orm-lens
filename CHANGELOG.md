@@ -26,7 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
   and the JSON for Django and SQLAlchemy models is unchanged. See
   [Prisma schemas](docs/rules/prisma.md).
-
 - **Drizzle schemas (preview).** The same commands and MCP tools read the
   snapshot `drizzle-kit generate` writes next to every migration, in both
   layouts (0.x `meta/` and 1.x migration folders), on PostgreSQL, MySQL and
@@ -36,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace that only has a Drizzle snapshot, and `migration-risk` reads
   the SQL migrations of drizzle-kit 1.x folders too. See
   [Drizzle schemas](docs/rules/drizzle.md).
-
 - **Rails schemas (preview).** The same commands and MCP tools read
   `db/schema.rb` and the per-database `db/*_schema.rb` of Rails 8, with no
   Ruby or database: tables, primary keys from `id:` / `primary_key:`,
@@ -44,7 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `column:` is left out, the singular of the target table is worked out and
   checked against the table's columns. Checked on 9 projects (777 tables,
   671 foreign keys). See [Rails schemas](docs/rules/rails.md).
-
 - **EF Core schemas (preview).** The same commands and MCP tools read the
   `*ModelSnapshot.cs` of EF Core migrations, with no .NET SDK or build:
   entities with their table and schema, columns (`HasColumnName`,
@@ -53,7 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folded into their base table, as the database has them. Checked on 11
   snapshots of 7 projects (491 tables, 621 foreign keys). See
   [EF Core schemas](docs/rules/efcore.md).
-
 - **TypeORM entities (preview).** The same commands and MCP tools read the
   `@Entity()` classes of the packages that depend on `typeorm`, with no Node
   or compiler: columns with the names and types TypeORM gives them, the
@@ -63,7 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inheritance. Checked on n8n, Twenty, ToolJet, Vendure and Medusa (544
   tables, 79 join tables, 785 foreign keys). See
   [TypeORM entities](docs/rules/typeorm.md).
-
 - **Sequelize models (preview).** The same commands and MCP tools read the
   models of the packages that depend on `sequelize`: sequelize-typescript
   classes, `Model.init` and `sequelize.define`, with the associations made
@@ -72,7 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete policy it gives each constraint. Checked on PeerTube, Outline, the
   Open Collective API and Juice Shop (192 models, 426 foreign keys). See
   [Sequelize models](docs/rules/sequelize.md).
-
 - **GORM models (preview).** The same commands and MCP tools read the Go
   structs of the modules that require `gorm.io/gorm`: the tables
   `AutoMigrate` builds, with embedded structs, GORM's names (`TableName()`,
@@ -80,7 +74,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   many2many keys it finds, with their `constraint:` delete policy. Checked
   on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
   tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
-
 - **JPA entities (preview).** The same commands and MCP tools read the
   `@Entity` classes of the Maven and Gradle modules that depend on JPA
   (Hibernate, Spring Data JPA, EclipseLink): their tables with
@@ -95,7 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4197 columns and 384 of 579 foreign keys (the others are on columns the
   entities map as plain ids). Kotlin entities are not read yet. See
   [JPA entities](docs/rules/jpa.md).
-
 - **Laravel Eloquent (preview).** The same commands and MCP tools read
   Laravel projects with no PHP, Composer or database: the migrations in
   `database/migrations` are replayed in the order `php artisan migrate` runs
@@ -114,7 +106,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   foreign keys (the rest are on tables of packages' migrations in `vendor/`,
   or on a column renamed from data). See
   [Laravel Eloquent](docs/rules/eloquent.md).
-
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
@@ -136,7 +127,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field is listed with that type; a `ForeignKey` or `ManyToManyField` subclass
   keeps its relation. `drift` no longer lists these columns as "migrated but no
   longer declared". Same in the CLI and the extension. Fixes #254.
-
 - **Django drift replay.** Replay the list assigned to `Migration.operations`,
   including an explicitly assigned alias, without replaying unrelated module
   bindings or earlier assignments to that attribute. Lists joined with `+` or
@@ -151,11 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `lineNumber` is in another file than the model's `filePath` (a
   mapped superclass, an embedded struct, a later migration) now carries
   `declarationFile` in the JSON. Django and SQLAlchemy output is unchanged.
-
 - **`describe app.Model` finds apps with a dot in their name.** An app named
   after its directory (`api.v2`) is matched on each dot in turn, so the name
   `list` prints (`api.v2.User`) resolves.
-
 - **DBML export quotes app and model names that are not plain identifiers.**
   An app named after its directory, such as `laravel.io` or `api.v2`, produced
   `Table laravel.io.User`, and a Sequelize `define('Audit.Log', ...)` model
