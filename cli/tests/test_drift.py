@@ -76,6 +76,89 @@ class ReplayTest(unittest.TestCase):
         report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
         self.assertEqual(report.drifted, [])
 
+    def test_drift_only_replays_operations_bound_by_migration_class(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = self.migrations / "0002_note.py"
+        for body, expected in [
+            ("    operations = []\n", {"title"}),
+            ("    pass\n", {"title"}),
+            ("    operations = operations\n", {"title", "note"}),
+            ("    operations = operations\n    operations = []\n", {"title"}),
+        ]:
+            with self.subTest(body=body):
+                migration.write_text(
+                    HEADER
+                    + 'operations = [migrations.AddField("post", "note", None)]\n'
+                    + "class Migration(migrations.Migration):\n"
+                    + '    dependencies = [("blog", "0001_initial")]\n'
+                    + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
+
+    def test_drift_keeps_operations_lists_it_cannot_fully_evaluate(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        add = 'migrations.AddField("post", "note", None)'
+        more = 'migrations.AddField("post", "extra", None)'
+        drop = 'migrations.RemoveField("post", "title")'
+        back = 'migrations.AddField("post", "title", None)'
+        migration = self.migrations / "0002_note.py"
+        for module, body, expected in [
+            # label-studio and wagtail pick the list by database vendor.
+            ("", f"    if VENDOR:\n        operations = [{add}]\n    else:\n        operations = []\n",
+             {"title", "note"}),
+            ("", f"    operations = []\n    if VENDOR:\n        operations = [{add}]\n",
+             {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations = list(operations)\n", {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"operations = [{add}]\n", "    operations = operations + []\n", {"title", "note"}),
+            (f"OPS = [{add}]\n", "    operations = OPS\n", {"title", "note"}),
+            # The name no longer holds the list when the class reads it.
+            (f"OPS = [{add}]\nOPS, = ([],)\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\ndef OPS(): pass\n", "    operations = OPS\n", {"title"}),
+            # Concatenation is read in operand order.
+            (f"FIRST = [{add}]\n", f"    operations = FIRST + [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"OPS = [{drop}]\nOPS += [{back}]\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{back}]\n", f"    operations = OPS + [{drop}]\n", set()),
+            # ``+=`` extends a list picked in a branch, and the module's list.
+            (f"OPS = [{drop}]\n",
+             f"    if VENDOR:\n        operations = OPS\n    operations += [{add}]\n", {"note"}),
+            (f"operations = [{add}]\n", f"    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            ("", f"    operations = [{add}]\n    if VENDOR:\n        operations = [{more}]\n"
+             "    operations = operations + []\n", {"title", "note", "extra"}),
+            # Anything else that rebinds the name ends the list.
+            (f"OPS = [{add}]\nfrom .constants import OPS\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\nOPS *= 0\n", "    operations = OPS\n", {"title"}),
+            # A branch sees what is bound above it, not below.
+            ("", f"    OPS = [{add}]\n    if VENDOR:\n        operations = OPS\n    OPS = []\n",
+             {"title", "note"}),
+            ("", f"    if VENDOR:\n        OPS = [{add}]\n        operations = OPS\n",
+             {"title", "note"}),
+            # A class Migration inherits from counts, an unrelated one does not.
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = Holder.operations\n",
+             {"title", "note"}),
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = []\n", {"title"}),
+            (f"def build():\n    operations = [{add}]\n    return operations\n",
+             "    operations = build()\n", {"title", "note"}),
+        ]:
+            with self.subTest(module=module, body=body):
+                migration.write_text(
+                    HEADER + module + "class Migration(migrations.Migration):\n" + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
+
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
             "0001_initial.py",
