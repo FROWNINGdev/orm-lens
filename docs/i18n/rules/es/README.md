@@ -2,7 +2,7 @@
 
 Esta sección contiene el índice en español de las reglas de ORM Lens. Cada código `DOL` identifica una comprobación estática que la extensión de VS Code ejecuta mientras escribes código.
 
-Esta traducción cubre las familias de reglas de queryset (`DOL001`–`DOL008`) y de modelo (`DOL011`–`DOL015`). Para el resto de las reglas, consulta la [referencia completa en inglés](../../../rules/README.md).
+Esta traducción cubre todas las familias de reglas `DOL` (`DOL001`–`DOL041`) y la comprobación de [deriva de esquema (`drift`)](drift.md). Para las guías de otros ORM y migraciones, consulta la [referencia completa en inglés](../../../rules/README.md).
 
 ## Reglas de queryset
 
@@ -26,3 +26,27 @@ Esta traducción cubre las familias de reglas de queryset (`DOL001`–`DOL008`) 
 | [DOL013](DOL013.md) | `ForeignKey` o `OneToOneField` sin `on_delete` | model | error | suggestion |
 | [DOL014](DOL014.md) | `CharField` sin `max_length` | model | error | suggestion |
 | [DOL015](DOL015.md) | `max_length` en `TextField` no tiene efecto en la BD | model | hint | suggestion |
+
+## Reglas de fecha y hora
+
+| Código | Regla | Categoría | Severidad predeterminada | Aplicabilidad |
+|---|---|---|---|---|
+| [DOL021](DOL021.md) | `datetime.now()` debería ser `timezone.now()` | datetime | warning | suggestion |
+| [DOL022](DOL022.md) | `datetime.utcnow()` está obsoleto | datetime | warning | suggestion |
+
+## Reglas de formularios y vistas
+
+| Código | Regla | Categoría | Severidad predeterminada | Aplicabilidad |
+|---|---|---|---|---|
+| [DOL031](DOL031.md) | `render()` con `locals()` como contexto | forms | warning | suggestion |
+| [DOL032](DOL032.md) | `fields = '__all__'` en `Meta` | forms | warning | unsafe |
+
+## Reglas de SQL crudo
+
+| Código | Regla | Categoría | Severidad predeterminada | Aplicabilidad |
+|---|---|---|---|---|
+| [DOL041](DOL041.md) | Configuración del planificador sobrescrita en SQL crudo | raw SQL | warning | unsafe |
+
+## Comprobaciones de esquema
+
+- [Deriva de esquema (`drift`)](drift.md) — detecta diferencias entre `models.py` y las migraciones sin arrancar Django.
