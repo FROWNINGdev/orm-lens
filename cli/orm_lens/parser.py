@@ -1183,6 +1183,8 @@ def _collect_defs(
                         if isinstance(header, ast.ClassDef) and not header.keywords:
                             model.meta_bases = [ast.unparse(base) for base in header.bases]
                     except SyntaxError:
+                        # The header runs onto the next line or does not parse:
+                        # the bases stay unresolved, as set above.
                         pass
                 meta_items = _inline_meta_items(stripped)
                 k = j + 1
@@ -2566,7 +2568,7 @@ class _WorkspaceResolver:
             return False, None
         defs, imports, non_models = entry.defs, entry.imports, entry.non_models
         *qual, name = base.split(".")
-        head_fallback: str | None = None
+        head_fallback: tuple[str, str] | None = None
         if not qual:
             if name in defs:
                 return True, defs[name]
@@ -2597,7 +2599,7 @@ class _WorkspaceResolver:
                     found = self._lookup(candidate, nested, hops + 1)
                     if found[0]:
                         return found
-                head_fallback = head[0]
+                head_fallback = head[0], nested
                 module = _join_module(head[0], head[1])
             for part in qual[1:]:
                 module = _join_module(module, part)
@@ -2608,8 +2610,9 @@ class _WorkspaceResolver:
         if head_fallback is not None:
             # The head's source-folder fallback counts only once the
             # qualified module itself has not been found.
-            for candidate in self.module_files(head_fallback, str(path)):
-                found = self._lookup(candidate, nested, hops + 1)
+            fallback_module, nested_name = head_fallback
+            for candidate in self.module_files(fallback_module, str(path)):
+                found = self._lookup(candidate, nested_name, hops + 1)
                 if found[0]:
                     return found
         return False, None

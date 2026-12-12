@@ -127,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own bases. A chain of `Meta.abstract` classes that ends in a package the
   scanner cannot read, such as openwisp's `TimeStampedEditableModel`, is
   recognised too. Same in the CLI and the extension. Fixes #379.
+- **Django drift replay.** Replay the list assigned to `Migration.operations`,
+  including an explicitly assigned alias, without replaying unrelated module
+  bindings or earlier assignments to that attribute. Lists joined with `+` or
+  `+=`, and lists picked in an `if` block, are read too. Refs #501.
 
 - **GORM scalar type chains across packages.** Keep columns whose scalar type
   refers to a same-named type in another package, such as `type Status core.Status`.

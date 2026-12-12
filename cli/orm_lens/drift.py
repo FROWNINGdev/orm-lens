@@ -31,6 +31,7 @@ migrations" side alone.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -402,7 +403,7 @@ class _ListBinding:
     to.
     """
 
-    value: ast.expr
+    value: ast.List | ast.Tuple
     env: dict[str, _ListBinding]
 
 
@@ -429,41 +430,87 @@ def _body_lists(
     for node in body:
         if node is before:
             break
+        if before is not None:
+            # An assignment inside ``if`` sees what its branch bound so far,
+            # and nothing written below it.
+            branch = next((b for b in _branches(node) if _contains(b, before)), None)
+            if branch is not None:
+                return _body_lists(branch, before, lists)
+        binding: _ListBinding | None = None
+        names: list[str] = []
         if isinstance(node, ast.Assign):
-            value = node.value
+            binding = _list_value(node.value, lists)
             names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            value = node.value
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
             names = [node.target.id] if isinstance(node.target, ast.Name) else []
-        else:
-            continue
-        binding: _ListBinding | None
-        if isinstance(value, (ast.List, ast.Tuple)):
-            binding = _ListBinding(value, dict(lists))
-        elif isinstance(value, ast.Name) and value.id in lists:
-            # ``STATE = EMPTY`` keeps the same list object, and that list
-            # resolved its own names when it was built.
-            binding = lists[value.id]
-        else:
-            # The name now holds something we cannot resolve. The earlier
-            # list is still reachable through a binding that captured it.
-            binding = None
-        for name in names:
-            if binding is None:
+            binding = _list_value(node.value, lists)
+            if isinstance(node, ast.AugAssign):
+                # ``STATE += [...]`` adds to the list; a value that cannot be
+                # resolved leaves at least what was there.
+                current = lists.get(names[0]) if names else None
+                if not isinstance(node.op, ast.Add):
+                    current = binding = None
+                binding = _joined(current, binding, lists) if binding else current
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                lists.pop(alias.asname or alias.name.split(".")[0], None)
+        # ``def STATE`` and ``STATE, = ([],)`` rebind a name to something that
+        # is not resolved here. The earlier list is still reachable through a
+        # binding that captured it.
+        for name in _rebound_names(node):
+            if binding is None or name not in names:
                 lists.pop(name, None)
             else:
                 lists[name] = binding
     return lists
 
 
-def _module_level_lists(tree: ast.AST) -> dict[str, _ListBinding]:
-    """Module-scope ``NAME = [...]`` bindings, by name.
+def _branches(node: ast.stmt) -> list[list[ast.stmt]]:
+    """Bodies nested in ``node`` that run in the same scope."""
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+    bodies = [getattr(node, part, []) for part in ("body", "orelse", "finalbody")]
+    # ``except`` handlers and ``match`` cases.
+    parts = [*getattr(node, "handlers", []), *getattr(node, "cases", [])]
+    return bodies + [part.body for part in parts]
 
-    Hand-written migrations sometimes hoist a shared operations list into a
-    constant and pass it as ``state_operations=NAME``. Those are statically
-    determinable, so resolve them instead of dropping the wrapper contents.
+
+def _contains(body: list[ast.stmt], stmt: ast.stmt) -> bool:
+    return any(node is stmt for node in _scope_statements(body))
+
+
+def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Statements of one scope in source order, without nested scopes.
+
+    Branches are included: ``if connection.vendor == ...:`` around an
+    ``operations`` list runs in the class body like any other statement.
     """
-    return _body_lists(getattr(tree, "body", []))
+    for node in body:
+        yield node
+        for branch in _branches(node):
+            yield from _scope_statements(branch)
+
+
+def _joined(
+    left: _ListBinding | None, right: _ListBinding | None, lists: dict[str, _ListBinding]
+) -> _ListBinding | None:
+    if left is None or right is None:
+        return None
+    value = ast.List(elts=[*left.value.elts, *right.value.elts], ctx=ast.Load())
+    return _ListBinding(value, {**lists, **right.env, **left.env})
+
+
+def _list_value(value: ast.expr, lists: dict[str, _ListBinding]) -> _ListBinding | None:
+    """The list ``value`` builds, or ``None`` when it cannot be resolved."""
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return _ListBinding(value, dict(lists))
+    if isinstance(value, ast.Name):
+        # ``STATE = EMPTY`` keeps the same list object, and that list resolved
+        # its own names when it was built.
+        return lists.get(value.id)
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+        return _joined(_list_value(value.left, lists), _list_value(value.right, lists), lists)
+    return None
 
 
 _STATE_OPERATIONS_POSITION = {"SeparateDatabaseAndState": 1, "RunSQL": 2}
@@ -515,33 +562,120 @@ def _state_operations(
     return out
 
 
-def _operations(tree: ast.AST) -> list[ast.Call]:
-    """Every call inside a ``Migration.operations = [...]`` list."""
+def _binds_operations(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(isinstance(t, ast.Name) and t.id == "operations" for t in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        return (
+            node.value is not None
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "operations"
+        )
+    return False
+
+
+def _mentions_operations(value: ast.expr | None) -> bool:
+    return value is not None and any(
+        isinstance(node, ast.Name) and node.id == "operations" for node in ast.walk(value)
+    )
+
+
+def _migration_classes(tree: ast.AST) -> list[ast.ClassDef]:
+    """``Migration`` and the classes of this file it refers to.
+
+    ``class Migration(Base)`` and ``operations = Holder.operations`` take the
+    list from another class. A class ``Migration`` never mentions does not
+    reach Django.
+    """
+    classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+    used = [cls for cls in classes if cls.name == "Migration"]
+    if not used:
+        return classes
+    for cls in used:
+        names = {node.id for node in ast.walk(cls) if isinstance(node, ast.Name)}
+        inner = {id(node) for node in ast.walk(cls)} - {id(cls)}
+        used.extend(
+            other
+            for other in classes
+            if (other.name in names or id(other) in inner) and all(other is not u for u in used)
+        )
+    return used
+
+
+def _class_operations(
+    cls: ast.ClassDef, outer: dict[str, _ListBinding]
+) -> list[ast.Call]:
+    """Calls in the lists ``cls`` binds to ``operations``.
+
+    A later list replaces an earlier one. When some assignment builds the
+    value in a way this scanner cannot evaluate (``list(operations)``), an
+    earlier list may still be part of it, so every list is read instead.
+    """
     out: list[ast.Call] = []
-    module_constants = _module_level_lists(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            assigned = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            assigned = [node.target]
-        else:
-            continue
-        targets = [t.id for t in assigned if isinstance(t, ast.Name)]
-        if "operations" not in targets:
-            continue
-        if not isinstance(node.value, (ast.List, ast.Tuple)):
-            continue
-        # Django's own docs put shared lists on the ``Migration`` class, where
-        # the name is only bound inside that class body — so class bindings
-        # shadow (and extend) the module-level ones for this assignment. Only
-        # the ones made before it: a name bound again below is a different
-        # object by then, and the wrapper keeps the one it was given.
-        constants = module_constants
-        for cls in ast.walk(tree):
-            if isinstance(cls, ast.ClassDef) and any(stmt is node for stmt in cls.body):
-                constants = _body_lists(cls.body, before=node, base=module_constants)
-                break
-        out.extend(_state_operations(node.value.elts, constants))
+    assigned = [node for node in _scope_statements(cls.body) if _binds_operations(node)]
+    scopes = [_body_lists(cls.body, before=node, base=outer) for node in assigned]
+    values: list[_ListBinding | None] = []
+    for node, lists in zip(assigned, scopes):
+        value = getattr(node, "value", None)
+        starred = isinstance(value, (ast.List, ast.Tuple)) and any(
+            isinstance(elt, ast.Starred) for elt in value.elts
+        )
+        values.append(None if value is None or starred else _list_value(value, lists))
+    if all(binding is not None for binding in values):
+        start = 0
+        in_branch = False
+        for i, node in enumerate(assigned):
+            if not any(node is stmt for stmt in cls.body):
+                in_branch = True
+            elif not isinstance(node, ast.AugAssign) and not (
+                in_branch and _mentions_operations(getattr(node, "value", None))
+            ):
+                # Unconditional, and not built on a list picked in a branch.
+                start, in_branch = i, False
+        if assigned and isinstance(assigned[0], ast.AugAssign):
+            # ``operations += [...]`` first in the class extends the module's.
+            current = outer.get("operations")
+            if start == 0 and current is not None:
+                out.extend(_state_operations(current.value.elts, current.env))
+        for binding in values[start:]:
+            if binding is not None:
+                out.extend(_state_operations(binding.value.elts, binding.env))
+        return out
+    for node, lists, binding in zip(assigned, scopes, values):
+        value = getattr(node, "value", None)
+        if binding is None and value is not None:
+            if isinstance(value, (ast.List, ast.Tuple)):
+                binding = _ListBinding(value, lists)
+            elif _mentions_operations(value):
+                # ``list(operations)`` in the class still starts from the
+                # module's list when the class has not bound its own.
+                binding = outer.get("operations")
+                if binding is not lists.get("operations"):
+                    binding = None
+        if binding is not None:
+            out.extend(_state_operations(binding.value.elts, binding.env))
+    return out
+
+
+def _operations(tree: ast.AST) -> list[ast.Call]:
+    """Every call in the ``operations`` list Django reads from ``Migration``.
+
+    A module-level ``operations = [...]`` counts when the class uses it
+    (``operations = operations``) and not otherwise.
+    """
+    body: list[ast.stmt] = getattr(tree, "body", [])
+    out: list[ast.Call] = []
+    for cls in _migration_classes(tree):
+        # A class body reads the module names bound by the time it runs.
+        out.extend(_class_operations(cls, _body_lists(body, before=cls)))
+    module_lists = _body_lists(body)
+    for function in ast.walk(tree):
+        # ``operations = build()``: the list is put together in a function.
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in _scope_statements(function.body):
+                value = getattr(node, "value", None)
+                if _binds_operations(node) and isinstance(value, (ast.List, ast.Tuple)):
+                    out.extend(_state_operations(value.elts, module_lists))
     return out
 
 
