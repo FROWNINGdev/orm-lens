@@ -237,3 +237,14 @@ class Post(TimeStamped):
     'the field crosses the file boundary too'
   );
 });
+
+test('plain helpers named like a Django model are not models', () => {
+  const definitions = [
+    ...collectDefs('shop/models/book.py', 'class Book(models.Model):\n    title = models.CharField(max_length=100)\n'),
+    ...collectDefs('shop/models/plain.py', 'class Book:\n    pass\n'),
+    ...collectDefs('shop/models/explicit.py', 'class Book(object):\n    pass\n'),
+  ];
+  const models = resolveAndFilter(definitions);
+  assert.deepEqual(models.map(m => m.filePath), ['shop/models/book.py']);
+  assert.deepEqual(models[0].fields.map(f => f.name), ['title']);
+});

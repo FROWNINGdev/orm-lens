@@ -70,7 +70,7 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
 
             self.assertEqual(names, ["Page", "PageType"])
 
-    def test_real_model_with_unresolved_abstract_base_is_not_lost_to_test_name(self) -> None:
+    def test_same_named_models_are_recognised_independently(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write(root / "config" / "__init__.py", "")
@@ -100,9 +100,11 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             index = scan_workspace(str(root))
             configs = [m for app in index.apps for m in app.models if m.name == "Config"]
 
-            self.assertEqual(len(configs), 1)
-            self.assertEqual(configs[0].file_path, str(root / "config" / "models.py"))
-            self.assertEqual([f.name for f in configs[0].fields], ["name"])
+            # Both are models, each for its own reason and with its own fields.
+            self.assertEqual(
+                {Path(m.file_path).name: [f.name for f in m.fields] for m in configs},
+                {"models.py": ["name"], "test_config.py": ["test_only"]},
+            )
 
     def test_sample_app_models_under_tests_are_not_production_models(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -220,20 +222,52 @@ class TestCaseNamedLikeModelTest(unittest.TestCase):
             self.assertEqual([f.name for f in books[0].fields], ["title"])
 
 
-class UnresolvedExternalBaseTest(unittest.TestCase):
-    def test_base_suffixed_external_mixin_is_not_a_model_root(self) -> None:
+class AbstractChainTest(unittest.TestCase):
+    def _names(self, source: str) -> list[str]:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write(
-                root / "shop" / "models.py",
-                "class AbstractConfig(ExternalConfigurationBase):\n"
+            _write(Path(tmp) / "shop" / "models.py", source)
+            index = scan_workspace(tmp)
+        return [m.name for app in index.apps for m in app.models]
+
+    def test_abstract_class_with_an_unreadable_base_is_a_model(self) -> None:
+        # ``Meta.abstract`` is Django's, so the external base is taken for a model.
+        self.assertEqual(
+            self._names(
+                "from lib.models import ConfigurationBase\n\n"
+                "class BaseConfig(ConfigurationBase):\n"
                 "    class Meta:\n"
                 "        abstract = True\n\n"
-                "class Config(AbstractConfig):\n"
-                "    name = models.CharField(max_length=100)\n",
-            )
-            index = scan_workspace(str(root))
-            self.assertEqual([m.name for app in index.apps for m in app.models], [])
+                "class Config(BaseConfig):\n"
+                "    pass\n"
+            ),
+            ["Config"],
+        )
+
+    def test_unreadable_base_without_an_abstract_class_is_not_enough(self) -> None:
+        self.assertEqual(
+            self._names(
+                "from lib.config import ConfigurationBase\n\n"
+                "class BaseConfig(ConfigurationBase):\n"
+                "    pass\n\n"
+                "class Config(BaseConfig):\n"
+                "    pass\n"
+            ),
+            [],
+        )
+
+    def test_abstract_chain_known_to_the_end_is_not_a_model(self) -> None:
+        self.assertEqual(
+            self._names(
+                "class Plain(object):\n"
+                "    pass\n\n"
+                "class BaseConfig(Plain):\n"
+                "    class Meta:\n"
+                "        abstract = True\n\n"
+                "class Config(BaseConfig):\n"
+                "    pass\n"
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

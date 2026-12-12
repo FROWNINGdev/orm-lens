@@ -17,7 +17,40 @@ from typing import Any, Literal
 RelationKind = Literal["ForeignKey", "ManyToManyField", "OneToOneField"]
 
 #: Every supported ORM and the name shown for it, in display order.
-ORM_LABELS = {"django": "Django", "sqlalchemy": "SQLAlchemy", "prisma": "Prisma"}
+ORM_LABELS = {
+    "django": "Django",
+    "sqlalchemy": "SQLAlchemy",
+    "prisma": "Prisma",
+    "drizzle": "Drizzle",
+    "rails": "Rails",
+    "efcore": "EF Core",
+    "typeorm": "TypeORM",
+    "sequelize": "Sequelize",
+    "gorm": "GORM",
+    "jpa": "JPA",
+    "eloquent": "Eloquent",
+}
+
+#: ORMs whose models are read from a schema file, TypeScript, Go, Java or PHP rather
+#: than from Python code. A Python relation never points at one of their models, every schema
+#: is an app of its own, and a foreign key is a column with its own type.
+SCHEMA_ORMS = frozenset({"prisma", "drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa", "eloquent"})
+
+
+def schema_model_names(index: Any) -> dict[str, set[str]]:
+    """Names of the schema-file models (Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA, Eloquent) of each app. A key
+    in a schema file always points inside that same schema."""
+    out: dict[str, set[str]] = {}
+    for app in index.apps:
+        names = {m.name for m in app.models if is_schema_model(m)}
+        if names:
+            out.setdefault(app.name, set()).update(names)
+    return out
+
+
+def is_schema_model(model: Any) -> bool:
+    """True when ``model`` comes from a schema file (:data:`SCHEMA_ORMS`)."""
+    return getattr(model, "orm", "django") in SCHEMA_ORMS
 
 
 @dataclass
@@ -40,13 +73,14 @@ class ParsedField:
     """Source module for resolving class references in inherited fields."""
     nullable: bool | None = None
     """Whether the column is optional, for the parsers that record it
-    (Prisma). ``None``, and left out of the JSON, for the others."""
+    (Prisma, Drizzle). ``None``, and left out of the JSON, for the others."""
     primary_key: bool = False
-    """Part of the primary key, for the parsers that record it here (Prisma).
+    """Part of the primary key, for the parsers that record it here (Prisma,
+    Drizzle).
     Django and SQLAlchemy keep ``primary_key=True`` in :attr:`args`."""
     key_columns: tuple[str, ...] = ()
     """All columns of the foreign key, in order, for the parsers that record
-    them (Prisma). Two keys on one column have a row each, so the row's name
+    them (Prisma, Drizzle). Two keys on one column have a row each, so the row's name
     is not always one of them."""
     references: tuple[str, ...] = ()
     """Columns of the related model that :attr:`key_columns` point at."""
@@ -164,7 +198,20 @@ class ParsedModel:
     """The mapped table; not set for Django. SQLAlchemy: ``__tablename__``,
     the naming rule of the declarative base, or the parent's table under
     single-table inheritance, and ``None`` when the source does not determine
-    it. Prisma: ``@@map``, or the model name."""
+    it. Prisma: ``@@map``, or the model name. Drizzle: the table's name, after
+    its schema when that is not the default one. Rails: the table's name.
+    EF Core: ``ToTable``, after its schema when it names one. TypeORM: the
+    name ``@Entity`` gives, or the class name in snake_case, after its schema
+    (``auth.users``) when it names one; a join table is in its own schema or
+    its owner's, the same way. The schema is also ``meta["schema"]``.
+    Sequelize: ``tableName``, or the model name in the plural. GORM: what
+    ``TableName()`` returns, or the struct name in snake_case and plural,
+    or singular with ``SingularTable: true``, after a ``TablePrefix``. JPA:
+    ``@Table(name)``, or the entity name, as the naming strategy writes it
+    (snake_case under Spring Boot), after its schema when it names one.
+    Eloquent: the table the migrations build (``Schema::create``); the
+    model mapped to it has ``$table``, or its class name in snake_case
+    and plural (``Str::snake(Str::pluralStudly())``)."""
     relationships: list[ParsedRelationship] = field(default_factory=list)
     """Attributes that lead to other models without being columns:
     SQLAlchemy ``relationship()`` (own and inherited), Prisma relation fields."""
@@ -215,6 +262,13 @@ class ParsedModel:
             "fields": [f.to_dict() for f in self.fields],
             "meta": dict(self.meta),
         }
+        if self.orm in SCHEMA_ORMS:
+            # A column declared in another file than the model's (a later
+            # migration, a mapped superclass, an embedded struct): its
+            # lineNumber is in that file.
+            for f, row in zip(self.fields, out["fields"]):
+                if f.declaration_file and f.declaration_file != self.file_path:
+                    row["declarationFile"] = f.declaration_file
         if self.orm != "django":
             out["orm"] = self.orm
             out["tableName"] = self.table_name
@@ -281,11 +335,11 @@ def find_user_model(index: WorkspaceIndex) -> ParsedModel | None:
 
     Heuristic: 1) first model whose bases include ``AbstractUser`` /
     ``AbstractBaseUser`` (dotted or bare); 2) fall back to any model named
-    ``User``; 3) ``None`` if nothing matches. A Prisma model is never the
-    Django user, even in a repository that has both. Used to resolve
+    ``User``; 3) ``None`` if nothing matches. A Prisma or Drizzle model is
+    never the Django user, even in a repository that has both. Used to resolve
     ``settings.AUTH_USER_MODEL`` references across parser/signals/query layers.
     """
-    models = [m for app in index.apps for m in app.models if getattr(m, "orm", "django") != "prisma"]
+    models = [m for app in index.apps for m in app.models if not is_schema_model(m)]
     for m in models:
         for b in m.base_classes:
             if b.split(".")[-1] in _USER_BASE_MARKERS:
@@ -323,13 +377,17 @@ def find_model(
     consistent — a divergence used to silently return wrong results when the
     two lookup paths drifted.
     """
-    if "." in ref:
-        app_name, model_name = ref.split(".", 1)
+    # An app named after a directory may have dots (``api.v2``): try each
+    # dot in turn, the first one first.
+    start = ref.find(".")
+    while start > 0:
+        app_name, model_name = ref[:start], ref[start + 1:]
         for app in index.apps:
             if app.name == app_name:
                 for m in app.models:
                     if m.name == model_name:
                         return m
+        start = ref.find(".", start + 1)
     for app in index.apps:
         for m in app.models:
             if m.name == ref:
@@ -401,14 +459,15 @@ def workspace_app_names(index: WorkspaceIndex) -> set[str]:
     it names a workspace app at all, which is what
     :func:`relation_points_at` needs to decide whether the label can filter.
 
-    Prisma schemas are left out: a Python relation never names one, so a
+    Prisma and Drizzle schemas are left out: a Python relation never names
+    one, so a
     schema in a directory called ``wagtailimages`` must not make that label
     look like an app of its own.
     """
     return {
         app.name
         for app in index.apps
-        if not app.models or any(getattr(m, "orm", "django") != "prisma" for m in app.models)
+        if not app.models or any(not is_schema_model(m) for m in app.models)
     }
 
 

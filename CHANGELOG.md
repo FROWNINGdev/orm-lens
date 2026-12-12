@@ -7,16 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **parser: keep models with same-named test fixtures.** Model recognition now
-  tracks class definitions rather than class names, so a test class cannot
-  accidentally make an unrelated production class appear to be a model.
-  Abstract model chains ending in unresolved external bases remain supported.
-  Fixes #379.
-
-
 ### Added
+
+- **Vietnamese rule and schema-drift translations.** Restore the Vietnamese
+  references for `DOL008`, `DOL022`, `DOL031`, `DOL032` and `drift` under
+  `docs/i18n/rules/vi/` and link to them from the Vietnamese rule index.
+  Refs #499.
+
+- **Spanish translations for the queryset rules.** The documentation for
+  `DOL001` through `DOL008` is now available in Spanish under
+  `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
+  to the translated pages. Refs #99.
 
 - **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
   the matching MCP tools now read `.prisma` files, including schemas split
@@ -25,6 +26,203 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
   and the JSON for Django and SQLAlchemy models is unchanged. See
   [Prisma schemas](docs/rules/prisma.md).
+- **Drizzle schemas (preview).** The same commands and MCP tools read the
+  snapshot `drizzle-kit generate` writes next to every migration, in both
+  layouts (0.x `meta/` and 1.x migration folders), on PostgreSQL, MySQL and
+  SQLite, with no Node, drizzle-kit or database. Each foreign key shows its
+  `onDelete`; composite, shared and one-to-one keys are kept. Checked on 13
+  projects (663 tables, 1385 foreign keys). The MCP server also accepts a
+  workspace that only has a Drizzle snapshot, and `migration-risk` reads
+  the SQL migrations of drizzle-kit 1.x folders too. See
+  [Drizzle schemas](docs/rules/drizzle.md).
+- **Rails schemas (preview).** The same commands and MCP tools read
+  `db/schema.rb` and the per-database `db/*_schema.rb` of Rails 8, with no
+  Ruby or database: tables, primary keys from `id:` / `primary_key:`,
+  columns, unique indexes, and `add_foreign_key` with its `on_delete`. When
+  `column:` is left out, the singular of the target table is worked out and
+  checked against the table's columns. Checked on 9 projects (777 tables,
+  671 foreign keys). See [Rails schemas](docs/rules/rails.md).
+- **EF Core schemas (preview).** The same commands and MCP tools read the
+  `*ModelSnapshot.cs` of EF Core migrations, with no .NET SDK or build:
+  entities with their table and schema, columns (`HasColumnName`,
+  `HasColumnType`, nullability, defaults), keys, alternate keys and unique
+  indexes, and relationships with `OnDelete`. Table-per-hierarchy types are
+  folded into their base table, as the database has them. Checked on 11
+  snapshots of 7 projects (491 tables, 621 foreign keys). See
+  [EF Core schemas](docs/rules/efcore.md).
+- **TypeORM entities (preview).** The same commands and MCP tools read the
+  `@Entity()` classes of the packages that depend on `typeorm`, with no Node
+  or compiler: columns with the names and types TypeORM gives them, the
+  columns of base classes and mixins, a project's own column decorators,
+  keys of `@ManyToOne` and owning `@OneToOne` (the `authorId` TypeORM adds
+  included) with `onDelete`, `@JoinTable` join tables and single-table
+  inheritance. Checked on n8n, Twenty, ToolJet, Vendure and Medusa (544
+  tables, 79 join tables, 785 foreign keys). See
+  [TypeORM entities](docs/rules/typeorm.md).
+- **Sequelize models (preview).** The same commands and MCP tools read the
+  models of the packages that depend on `sequelize`: sequelize-typescript
+  classes, `Model.init` and `sequelize.define`, with the associations made
+  anywhere in the package. The `id`, timestamps and keys Sequelize adds are
+  added, with its names (`UserId`, `underscored`, plural table names) and the
+  delete policy it gives each constraint. Checked on PeerTube, Outline, the
+  Open Collective API and Juice Shop (192 models, 426 foreign keys). See
+  [Sequelize models](docs/rules/sequelize.md).
+- **GORM models (preview).** The same commands and MCP tools read the Go
+  structs of the modules that require `gorm.io/gorm`: the tables
+  `AutoMigrate` builds, with embedded structs, GORM's names (`TableName()`,
+  snake_case and plural) and the belongs-to, has-one, has-many and
+  many2many keys it finds, with their `constraint:` delete policy. Checked
+  on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
+  tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
+- **JPA entities (preview).** The same commands and MCP tools read the
+  `@Entity` classes of the Maven and Gradle modules that depend on JPA
+  (Hibernate, Spring Data JPA, EclipseLink): their tables with
+  `@MappedSuperclass` columns, `@Embedded` values, the three inheritance
+  strategies, join tables and `@ElementCollection` tables, and the keys of
+  `@ManyToOne`, `@OneToOne`, `@OneToMany` and `@ManyToMany` with their
+  `@OnDelete` policy (`cascade` is listed apart, as it isn't the
+  database's). Names follow Hibernate's default strategies or Spring
+  Boot's snake_case, and the strategy the configuration names. Checked
+  against the schemas of PetClinic, JHipster, eladmin, Keycloak,
+  ThingsBoard and Fineract: all 446 tables that have an entity, 4139 of
+  4197 columns and 384 of 579 foreign keys (the others are on columns the
+  entities map as plain ids). Kotlin entities are not read yet. See
+  [JPA entities](docs/rules/jpa.md).
+- **Laravel Eloquent (preview).** The same commands and MCP tools read
+  Laravel projects with no PHP, Composer or database: the migrations in
+  `database/migrations` are replayed in the order `php artisan migrate` runs
+  them (after a `schema:dump` when there is one), with the `Blueprint`
+  columns, modifiers, `->change()`, indexes, foreign keys and their delete
+  policy, renames and drops, and the SQL of `DB::statement`. A small
+  interpreter follows the PHP around those calls (variables, loops over
+  arrays, helper methods, static properties, `config()`, `Schema::hasColumn`
+  and `getIndexes`). The Laravel version in `composer.lock` decides what
+  `->change()` keeps and where `constrained()` points. Each table is listed
+  under the Eloquent model that maps it (`$table`, else
+  `Str::snake(Str::pluralStudly())`), with the model's relationships and
+  their pivot tables. Checked against the databases `php artisan migrate`
+  builds for Koel, Monica, Firefly III, Snipe-IT and Akaunting: all 357
+  tables their own migrations create, 3961 of 3979 columns and 442 of 443
+  foreign keys (the rest are on tables of packages' migrations in `vendor/`,
+  or on a column renamed from data). See
+  [Laravel Eloquent](docs/rules/eloquent.md).
+- **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
+  Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
+  dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
+  them with the Alembic rules and severities: a NOT NULL column without a
+  default on a populated table is critical, locking indexes, constraints,
+  type changes, drops and renames are warnings. The dialect comes from
+  `migration_lock.toml`, the Drizzle journal or snapshot, or the directory
+  name, and MySQL and SQLite skip the rules that do not apply to them.
+  Checked on 2539 migrations of Cal.com, Documenso, Umami, Langfuse, Trigger.dev, lobe-chat
+  and openstatus; Django and Alembic findings on the 29 regression projects
+  are unchanged. The MCP server also accepts a workspace that has SQL
+  migrations and no Python project. See `docs/rules/sql-migrations.md`.
+
+### Fixed
+
+- **Models are recognised one class at a time.** A class used to count as a
+  model when any class of that name in the project was one, so `class
+  Book(TestCase)` showed up as a second `Book`. Now each class is judged by its
+  own bases. A chain of `Meta.abstract` classes that ends in a package the
+  scanner cannot read, such as openwisp's `TimeStampedEditableModel`, is
+  recognised too. Same in the CLI and the extension. Fixes #379.
+
+- **GORM scalar type chains across packages.** Keep columns whose scalar type
+  refers to a same-named type in another package, such as `type Status core.Status`.
+  The recursion guard now distinguishes types by package as well as name. Fixes #508.
+
+- **Fields declared in another file say which one.** For Prisma, Drizzle,
+  Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
+  whose `lineNumber` is in another file than the model's `filePath` (a
+  mapped superclass, an embedded struct, a later migration) now carries
+  `declarationFile` in the JSON. Django and SQLAlchemy output is unchanged.
+- **`describe app.Model` finds apps with a dot in their name.** An app named
+  after its directory (`api.v2`) is matched on each dot in turn, so the name
+  `list` prints (`api.v2.User`) resolves.
+- **DBML export quotes app and model names that are not plain identifiers.**
+  An app named after its directory, such as `laravel.io` or `api.v2`, produced
+  `Table laravel.io.User`, and a Sequelize `define('Audit.Log', ...)` model
+  `Table sequelize.Audit.Log`, both of which DBML rejects or misreads. Each
+  part is now quoted on its own (`"laravel.io".User`,
+  `sequelize."Audit.Log"`) in tables and refs. Output for names that are
+  plain identifiers, which covers Django app labels, is unchanged.
+
+- **Sequelize virtual attributes are no longer exported as database columns.**
+  `VIRTUAL` fields stay available for inheritance resolution but are omitted
+  from schema output and ER diagrams, matching Sequelize. Fixes #494.
+
+- **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
+  DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
+  `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
+  the query, not on evaluation. The DOL007 list example had a one-line loop the
+  rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
+  differ on multi-valued relations.
+
+- **Rule pages DOL011, DOL013, DOL014, DOL015 and DOL021 corrected in every language.**
+  They now say that a call split across lines is not checked, and DOL013 that
+  a positional `on_delete` counts. DOL014 notes that PostgreSQL (Django 4.2+)
+  and SQLite (Django 5.2+) accept a `CharField` without `max_length`. DOL015
+  says that only the generated form enforces a `TextField` limit, not
+  `full_clean()`, and that SQLite does not enforce `varchar(n)`. DOL021 no
+  longer claims that `==` between naive and aware datetimes raises, or that
+  `startproject` has set `USE_TZ = True` only since Django 4.0. The Vietnamese rule index listed rules that
+  don't exist: it now matches the pages, DOL021 is retranslated, and five
+  Vietnamese pages that described other rules are removed.
+
+- **SARIF help links for Alembic rules.** They pointed at anchors in
+  `docs/rules/migrations.md` that do not exist; they now open
+  `docs/rules/alembic.md`.
+
+- **parser: custom django-taggit tag and through models are recognized.**
+  The parser includes the inherited `TagBase` fields and respects an earlier
+  plain base that explicitly removes a field with `slug = None`.
+  Fixes #405 (#418).
+
+- **parser: a plain class is never a model, even when a model shares its name.**
+  `class Group:` or `class Group(object):` next to a real `Group(models.Model)`
+  was emitted as a second model. Fixes #401 (#411).
+
+- **parser: django-polymorphic's content-type relation is recognized.**
+  `polymorphic_ctype` belongs to the first concrete `PolymorphicModel` subclass
+  and is not reported again on multi-table children. Fixes #403 (#412).
+
+- **parser: `field = cast(Any, None)` removes an inherited field.** Typed
+  projects such as PostHog write it instead of `= None` so mypy accepts the
+  override; `typing.cast(...)` and types with commas (`dict[str, Any]`) work
+  too. Fixes #408 (#413).
+
+- **parser: a field class imported as `cast` is not read as a removal.**
+  After `from django.db.models import CharField as cast`, the line
+  `username = cast("Display name", None)` declares a `CharField` again, in
+  both parsers. The alias counts only when it is imported before the
+  assignment, so `typing.cast(Any, None)` still removes the field (#497).
+
+- **parser: models in sub-packages below `models/` are scanned.** Both
+  parsers opened only files directly inside a `models/` folder, so PostHog's
+  `models/team/team.py` and Plane's `db/models/integration/` were invisible
+  and drift reported their tables as stale. The search for an enclosing
+  `models/` package stops at the first directory that is not a package, so
+  apps under an unrelated folder named `models` keep their own labels. An
+  excluded helper base such as `Handler` no longer hides an explicit
+  `models.Model` base. Fixes #399 (#435).
+
+- **drift: operation subclasses imported from a helper module are replayed.**
+  A field added with a subclass of `migrations.AddField` defined in another
+  module, such as PostHog's `AddFieldIfMissing`, was reported as never
+  migrated, a blocking finding. The module is now found inside the project
+  and parsed without running it, with the same rules as a subclass defined in
+  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
+  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
+
+### Fixed
+
+- **parser: find a base class in a neighbouring source folder.** In a monorepo
+  with several source folders on the Python path, an absolute import that finds
+  nothing above the importing file is now tried in the other source folders,
+  but only when exactly one of them has the module. Files that `exclude_globs`
+  skips don't count as a match, and `from core import models` tries `core.models`
+  before the other source folders. Fixes #462.
 
 ## [py-1.18.8] - 2026-12-01
 

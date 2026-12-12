@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import os
 
-from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex
+from .drizzle_parser import TABLE_FUNCTIONS
+from .models import ORM_LABELS, ParsedField, ParsedModel, WorkspaceIndex, is_schema_model
 
 
 def format_index(index: WorkspaceIndex, fmt: str = "json") -> str:
@@ -50,14 +51,70 @@ def _relationship_line(r) -> str:
 
 
 def _is_listed_field(model: ParsedModel, f: ParsedField) -> bool:
-    """Non-relations, and Prisma key columns: those are relations too, but
-    the relation lines do not show their type."""
-    return not f.is_relation or (model.orm == "prisma" and f.type != "relationship")
+    """Non-relations, and the key columns of a schema ORM: those are
+    relations too, but the relation lines do not show their type."""
+    return not f.is_relation or (is_schema_model(model) and f.type != "relationship")
 
 
 def _declaration(model: ParsedModel) -> str:
     if model.orm == "prisma":
         return f"model {model.name}"
+    if model.orm == "drizzle":
+        table = model.table_name or model.name
+        function = TABLE_FUNCTIONS.get(model.meta.get("dialect", ""), "table")
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: pgTable("auth.users") keeps its dot.
+        if schema and table.startswith(f"{schema}."):
+            table = table[len(schema) + 1:]
+        if schema and function == "pgTable":
+            return f'pgSchema("{schema}").table("{table}")'
+        return f'{function}("{table}")'
+    if model.orm == "efcore":
+        return f"modelBuilder.Entity<{model.name}>()"
+    if model.orm == "typeorm":
+        if "joinTable" in model.meta:
+            return f"@JoinTable() {model.meta['joinTable']}"
+        decorator = "@ViewEntity" if model.meta.get("view") else "@Entity"
+        table = model.table_name or model.name
+        schema = model.meta.get("schema")
+        # Only the schema in front is dropped: a table name may have a dot.
+        # Names are written as string literals, quotes and backslashes escaped.
+        if schema and table.startswith(f"{schema}."):
+            bare = table[len(schema) + 1:]
+            return (
+                f"{decorator}({{ schema: {json.dumps(schema, ensure_ascii=False)}, "
+                f"name: {json.dumps(bare, ensure_ascii=False)} }}) class {model.name}"
+            )
+        return f"{decorator}({json.dumps(table, ensure_ascii=False)}) class {model.name}"
+    if model.orm == "sequelize":
+        through = model.meta.get("through")
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if through:
+            return f"belongsToMany through {table} ({through})"
+        return f"{model.name} (table {table})"
+    if model.orm == "gorm":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if "joinTable" in model.meta:
+            return f"many2many {table} ({model.meta['joinTable']})"
+        return f"type {model.name} struct (table {table})"
+    if model.orm == "jpa":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        if "joinTable" in model.meta:
+            return f"@JoinTable {table} ({model.meta['joinTable']})"
+        if "collectionTable" in model.meta:
+            return f"@CollectionTable {table} ({model.meta['collectionTable']})"
+        return f"@Entity class {model.name} (table {table})"
+    if model.orm == "eloquent":
+        table = json.dumps(model.table_name or model.name, ensure_ascii=False)
+        # A table the migrations only alter (by Schema::table or SQL) was
+        # created elsewhere: no Schema::create to point at.
+        label = f"table {table}" if "createdOutside" in model.meta else f"Schema::create({table})"
+        model_class = model.meta.get("eloquentModel")
+        if model_class:
+            return f"{label} (model {model_class.split(' ')[0]})"
+        return label
+    if model.orm == "rails":
+        return f'create_table "{model.table_name or model.name}"'
     return f"class {model.name}({', '.join(model.base_classes) or 'models.Model'})"
 
 
@@ -65,7 +122,7 @@ def format_hover(model: ParsedModel) -> str:
     """Compact hover-card markdown — identical spirit to the VS Code hover."""
     lines: list[str] = []
     bases = ", ".join(model.base_classes) or (
-        "Prisma" if model.orm == "prisma" else "models.Model"
+        ORM_LABELS[model.orm] if is_schema_model(model) else "models.Model"
     )
     lines.append(f"**{model.app_name}.{model.name}**")
     lines.append(f"_{bases}_")

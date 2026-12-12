@@ -31,6 +31,21 @@ def _package_dir(fs_path: str) -> str:
     return os.path.dirname(parent) if os.path.basename(parent) == "models" else parent
 
 
+def _models_parent(fs_path: str) -> str | None:
+    """The directory above the nearest enclosing ``models/`` package, if any."""
+    current = os.path.dirname(fs_path)
+    while True:
+        if os.path.basename(current) == "models":
+            return os.path.dirname(current)
+        up = os.path.dirname(current)
+        # Stop at the first directory that is not a package. Otherwise a
+        # project below an unrelated folder named models/ climbs into that
+        # folder and every app under it is labelled with the same name.
+        if up == current or not os.path.isfile(os.path.join(current, "__init__.py")):
+            return None
+        current = up
+
+
 def _app_dir_for(fs_path: str) -> tuple[str, str]:
     """The app directory and label for a models file.
 
@@ -39,14 +54,18 @@ def _app_dir_for(fs_path: str) -> tuple[str, str]:
     app that splits its models into sub-packages (``io_storages/s3/models.py``)
     still belongs to ``io_storages``: when the start directory is not an app
     itself, walk up while the parent is a package and stop at the first
-    directory with ``migrations/`` or ``apps.py``. Nothing found: the start
-    directory, as before.
+    directory with ``migrations/`` or ``apps.py``. Nothing found: the directory
+    above the enclosing ``models/`` package, so nested modules stay with their
+    siblings.
     """
     start = _package_dir(fs_path)
+    # Without an app marker, keep nested modules with the directory above the
+    # enclosing models/ package instead of their immediate sub-package.
+    fallback = _models_parent(fs_path) or start
     current = start
     while not _is_app_dir(current):
         up = os.path.dirname(current)
         if up == current or not os.path.isfile(os.path.join(up, "__init__.py")):
-            return start, os.path.basename(start)
+            return fallback, os.path.basename(fallback)
         current = up
     return current, os.path.basename(current)

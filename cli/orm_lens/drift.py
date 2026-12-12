@@ -46,6 +46,7 @@ from .migrations_parser import (
     _read_migration_tree,
     _replay_order,
 )
+from .parser import _join_module, _module_files
 
 # Operations that change which fields a model has. AlterField is absent on
 # purpose: it changes a column's type or options, never the field's existence,
@@ -190,6 +191,163 @@ def _local_structural_ops(tree: ast.Module) -> dict[str, str | None]:
                 operation = base.attr
         resolved[node.name] = operation
     return resolved
+
+
+def _rebound_names(node: ast.stmt) -> list[str]:
+    """Names a module-level statement binds other than by import."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, ast.AnnAssign):
+        # ``name: type`` alone keeps whatever the name was bound to.
+        if node.value is None:
+            return []
+        targets = [node.target]
+    elif isinstance(node, ast.AugAssign):
+        targets = [node.target]
+    else:
+        return []
+    # ``a, b = ...`` and ``[a, *b] = ...`` bind every name in the target;
+    # ``x.attr = ...`` and ``x[0] = ...`` bind none.
+    names: list[str] = []
+    stack: list[ast.expr] = list(targets)
+    while stack:
+        target = stack.pop()
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            stack.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            stack.append(target.value)
+    return names
+
+
+def _import_bindings(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
+    """Map each name a migration binds by import to ``(module, imported_name)``.
+
+    The same shape as ``_parse_imports`` in the parser:
+    ``from helpers.ops import AddFieldIfMissing as Add`` gives
+    ``Add -> ("helpers.ops", "AddFieldIfMissing")``, ``import helpers.ops as
+    ops`` gives ``ops -> ("helpers.ops", None)``, and a bare ``import
+    helpers.ops`` binds its head, ``helpers -> ("helpers", None)``. Only
+    module-level statements count, and the latest binding of a name wins, as
+    it does when Python runs the module: a later ``def``, ``class`` or
+    assignment to an imported name drops it, since a call through that name
+    no longer reaches the imported class.
+    """
+    out: dict[str, tuple[str, str | None]] = {}
+    for node in tree.body:
+        for name in _rebound_names(node):
+            out.pop(name, None)
+        if isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            for alias in node.names:
+                if alias.name != "*":
+                    out[alias.asname or alias.name] = (module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    out[alias.asname] = (alias.name, None)
+                else:
+                    head = alias.name.split(".")[0]
+                    out[head] = (head, None)
+    return out
+
+
+def _imported_class(
+    func: ast.expr, imports: dict[str, tuple[str, str | None]]
+) -> tuple[str, str] | None:
+    """``(module, class_name)`` for an operation called through an import.
+
+    ``AddFieldIfMissing(...)`` after ``from helpers.ops import
+    AddFieldIfMissing``, ``helpers.ops.AddFieldIfMissing(...)`` after ``import
+    helpers.ops``, and ``ops.AddFieldIfMissing(...)`` after ``import
+    helpers.ops as ops`` or ``from helpers import ops`` all give
+    ``("helpers.ops", "AddFieldIfMissing")``. ``None`` when the callee does not
+    start with an imported name.
+    """
+    attrs: list[str] = []
+    node = func
+    while isinstance(node, ast.Attribute):
+        attrs.insert(0, node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in imports:
+        return None
+    module, imported = imports[node.id]
+    if not attrs:
+        # Calling a name bound by ``import x`` would call a module.
+        return (module, imported) if imported is not None else None
+    if imported is not None:
+        # ``from helpers import ops`` binds the submodule ``helpers.ops``.
+        module = _join_module(module, imported)
+    *submodules, name = attrs
+    for part in submodules:
+        module = _join_module(module, part)
+    return module, name
+
+
+class _HelperModules:
+    """Operation subclasses defined in the modules migrations import (#463).
+
+    A migration can call a subclass of a structural operation that lives in a
+    helper module, such as PostHog's ``AddFieldIfMissing(migrations.AddField)``.
+    The module is found the way the parser follows imports, parsed without
+    being run, and read with the same rules as a class defined in the
+    migration itself, so a subclass that overrides ``state_forwards()`` or
+    ``__init__()`` is still skipped. Only files that resolve inside ``root``
+    are read, each at most once for the lifetime of this object (one drift
+    run). A module that cannot be found or parsed leaves the operation
+    ignored: nothing is guessed from the class name.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self._ops: dict[Path, dict[str, str | None] | None] = {}
+        self._found: dict[tuple[str, str, Path], str | None] = {}
+
+    def _module_ops(self, path: Path) -> dict[str, str | None] | None:
+        if path in self._ops:
+            return self._ops[path]
+        if not path.is_file():
+            # Most candidates do not exist; the miss is cached like a hit,
+            # before paying for ``resolve()`` (see ``_WorkspaceResolver.load``).
+            self._ops[path] = None
+            return None
+        # A symlink can lead outside the project: read the file it resolves
+        # to, only when that is inside the root, and cache by that path so two
+        # links to one file parse it once.
+        resolved = path.resolve()
+        if resolved not in self._ops:
+            if resolved != self.root and self.root not in resolved.parents:
+                self._ops[resolved] = None
+            else:
+                tree = _read_migration_tree(resolved)
+                self._ops[resolved] = None if tree is None else _local_structural_ops(tree)
+        self._ops[path] = self._ops[resolved]
+        return self._ops[path]
+
+    def operation(self, module: str, name: str, from_file: Path) -> str | None:
+        """The structural operation that ``name`` in ``module`` subclasses.
+
+        ``module`` is spelled as ``from_file`` imports it, relative or
+        absolute. ``None`` when no module inside the root defines ``name``,
+        or it is not a structural operation by ``_local_structural_ops``'s
+        rules.
+        """
+        # Every call that is not a structural operation by name comes through
+        # here, ``migrations.RunPython`` included, so remember the answer for
+        # the directory: its files all see the same modules.
+        key = (module, name, from_file.parent)
+        if key not in self._found:
+            found = None
+            for candidate in _module_files(module, str(from_file.resolve()), self.root):
+                ops = self._module_ops(candidate)
+                if ops is not None and name in ops:
+                    found = ops[name]
+                    break
+            self._found[key] = found
+        return self._found[key]
 
 
 def _arg_node(call: ast.Call, op: str | None, name: str) -> ast.expr | None:
@@ -428,6 +586,7 @@ def replay_app(
     *,
     app_label: str | None = None,
     infer_label: bool = True,
+    helpers: _HelperModules | None = None,
 ) -> tuple[dict[str, set[str]], int]:
     """Replay one app's migrations into ``{model_lower: {field_names}}``.
 
@@ -437,8 +596,13 @@ def replay_app(
     :param infer_label: let the migrations' dependency tuples override a
         folder-derived label. Off when ``app_label`` came from ``apps.py``:
         a configured label is authoritative, not a guess to second-guess.
+    :param helpers: where operation subclasses imported by the migrations are
+        looked up. Shared across the apps of one run so each helper module is
+        parsed once; defaults to the directory holding the app's package.
     :returns: the state, and how many migration files contributed to it.
     """
+    if helpers is None:
+        helpers = _HelperModules(migrations_dir.parent.parent)
     state: dict[str, set[str]] = {}
     parsed: list[tuple[Path, ast.Module]] = []
     for path in _iter_migration_files(migrations_dir):
@@ -456,16 +620,25 @@ def replay_app(
     # The directory name is the app's package, which is its label unless
     # `AppConfig.label` overrides it; `_replay_order` checks the dependency
     # tuples before trusting a folder-derived label.
-    for _path, tree in _replay_order(
+    for path, tree in _replay_order(
         parsed,
         app_label=app_label if app_label is not None else migrations_dir.parent.name,
         infer_label=infer_label,
     ):
         local_ops = _local_structural_ops(tree)
+        imports: dict[str, tuple[str, str | None]] | None = None
         for call in _operations(tree):
             op = _op_name(call)
-            if isinstance(call.func, ast.Name):
-                op = local_ops.get(call.func.id, op)
+            if isinstance(call.func, ast.Name) and call.func.id in local_ops:
+                op = local_ops[call.func.id]
+            elif op not in _STRUCTURAL_OPS:
+                # Not a structural operation by name, nor a class defined
+                # here: it may be a subclass imported from a helper (#463).
+                if imports is None:
+                    imports = _import_bindings(tree)
+                target = _imported_class(call.func, imports)
+                if target is not None:
+                    op = helpers.operation(*target, path)
             if op in _STRUCTURAL_OPS:
                 _apply(state, op, call)
     return state, replayed
@@ -519,11 +692,13 @@ def detect_drift(
     # "migrated but no longer declared" at once. Merge the replayed state
     # per label so both sides agree.
     merged: dict[str, dict[str, set[str]]] = {}
+    helpers = _HelperModules(Path(root))
     for app_label, migrations_dir, has_configured_label in resolved:
         migrated, replayed = replay_app(
             migrations_dir,
             app_label=app_label,
             infer_label=not has_configured_label,
+            helpers=helpers,
         )
         report.migrations_replayed += replayed
         into = merged.setdefault(app_label, {})

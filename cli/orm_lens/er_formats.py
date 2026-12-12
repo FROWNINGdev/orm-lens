@@ -25,12 +25,12 @@ Primary keys: Django adds an implicit ``id`` when no field declares
 used when present, otherwise an ``id (AutoField)`` row is synthesized so
 refs always point at a declared column.
 
-Models of the other ORMs (SQLAlchemy, Prisma) are drawn with every column of
-their table, including those from mixins and abstract bases: there is no
-implicit primary key to fall back on, and a mixin's ``id`` is often the
-only one. A SQLAlchemy model whose key could not be found still gets an
-``id (Integer)`` row so its refs resolve. Prisma refs end at the columns the
-schema names, so a Prisma model never gets a made-up row.
+Models of the other ORMs (SQLAlchemy, Prisma, Drizzle) are drawn with every
+column of their table, including those from mixins and abstract bases: there
+is no implicit primary key to fall back on, and a mixin's ``id`` is often
+the only one. A SQLAlchemy model whose key could not be found still gets an
+``id (Integer)`` row so its refs resolve. Prisma and Drizzle refs end at the
+columns the schema names, so their models never get a made-up row.
 """
 
 from __future__ import annotations
@@ -41,14 +41,17 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .drizzle_parser import is_unique_column
 from .models import (
     ORM_LABELS,
     ParsedField,
     ParsedModel,
     WorkspaceIndex,
     find_user_model,
+    is_schema_model,
     related_model_app,
     resolve_related_tail,
+    schema_model_names,
 )
 
 
@@ -65,6 +68,10 @@ class _Edge:
     through: str | None
     columns: tuple[str, ...] = ()  # the whole key, when the parser records it
     references: tuple[str, ...] = ()  # the columns it points at, same order
+    # (app, model) of each end: either name may hold a dot (``laravel.io``,
+    # Sequelize ``define('Audit.Log')``), so "app.Model" cannot be split back.
+    src_parts: tuple[str, str] = ("", "")
+    target_parts: tuple[str, str] = ("", "")
 
 
 def _short_source(app_path: str, app_name: str, model: ParsedModel) -> str:
@@ -101,13 +108,13 @@ def _schema_label(index: WorkspaceIndex) -> str:
 
 
 def _is_primary_key(model: ParsedModel, f: ParsedField) -> bool:
-    if model.orm == "prisma":
+    if is_schema_model(model):
         return f.primary_key
     return bool(_PK_RE.search(f.args or ""))
 
 
 def _needs_implicit_pk(model: ParsedModel) -> bool:
-    return model.orm != "prisma" and not _primary_key_columns(model)
+    return not is_schema_model(model) and not _primary_key_columns(model)
 
 
 def _pk_field(model: ParsedModel) -> ParsedField | None:
@@ -115,13 +122,20 @@ def _pk_field(model: ParsedModel) -> ParsedField | None:
     for f in _columns(model):
         if _is_primary_key(model, f):
             return f
-    if model.orm == "prisma":
-        # Prisma adds no ``id``. A model without ``@id`` has a unique key
-        # instead, so refs point at that column and no row is made up.
+    if is_schema_model(model):
+        # Prisma and Drizzle add no ``id``. A table without a primary key has
+        # a unique key instead, so refs point at that column and no row is
+        # made up.
         columns = [f for f in _columns(model) if _is_column(model, f)]
-        unique = (f for f in columns if re.search(r"(?<!@)@unique\b", f.args))
+        unique = (f for f in columns if _is_unique(model, f))
         return next(unique, columns[0] if columns else None)
     return None
+
+
+def _is_unique(model: ParsedModel, f: ParsedField) -> bool:
+    if model.orm in ("drizzle", "rails", "efcore", "typeorm", "sequelize", "gorm", "jpa", "eloquent"):
+        return is_unique_column(f)
+    return bool(re.search(r"(?<!@)@unique\b", f.args))
 
 
 def _is_column(model: ParsedModel, f: ParsedField) -> bool:
@@ -146,16 +160,18 @@ def _primary_key_columns(model: ParsedModel) -> list[ParsedField]:
 
 
 def relation_targets(index: WorkspaceIndex) -> dict[tuple[bool, str], list[str]]:
-    """Map ``(is_prisma, model name)`` → the apps that define it, in scan order.
+    """Map ``(from a schema file, model name)`` → the apps that define it,
+    in scan order.
 
-    A Python model never points at a Prisma one or the other way round: in a
+    A Python model never points at a Prisma or Drizzle one or the other way
+    round: in a
     repository with a Django API and a Prisma front end, ``auth.User`` is not
     the front end's ``User``.
     """
     out: dict[tuple[bool, str], list[str]] = {}
     for app in index.apps:
         for m in app.models:
-            out.setdefault((m.orm == "prisma", m.name), []).append(app.name)
+            out.setdefault((is_schema_model(m), m.name), []).append(app.name)
     return out
 
 
@@ -163,33 +179,40 @@ def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
     targets = relation_targets(index)
     # Refs must point at a column that actually exists on the target table —
     # the explicit PK when one is declared, Django's implicit "id" otherwise.
-    pk_by_qualified: dict[str, str] = {}
+    pk_by_model: dict[tuple[str, str], str] = {}
     for app in index.apps:
         for m in app.models:
             pk = _pk_field(m)
-            pk_by_qualified[f"{app.name}.{m.name}"] = (
+            pk_by_model[(app.name, m.name)] = (
                 pk.name if pk is not None else "id"
             )
     user_model = find_user_model(index)
     user_name = user_model.name if user_model is not None else None
+    schema_names = schema_model_names(index)
     edges: list[_Edge] = []
     for app in index.apps:
         for model in app.models:
             for f in _columns(model):
                 if not f.is_relation or not f.related_model:
                     continue
-                if f.related_model == "self":
-                    target = f"{app.name}.{model.name}"
+                if is_schema_model(model):
+                    # A schema's keys name a model of the same schema, literally.
+                    if f.related_model not in schema_names.get(app.name, ()):
+                        continue
+                    target_parts = (app.name, f.related_model)
+                elif f.related_model == "self":
+                    target_parts = (app.name, model.name)
                 else:
                     tail = resolve_related_tail(f.related_model, user_name)
-                    target_apps = targets.get((model.orm == "prisma", tail or ""))
+                    target_apps = targets.get((is_schema_model(model), tail or ""))
                     if tail is None or not target_apps:
                         continue
                     target_app = related_model_app(
                         f.related_model, tail, app.name, target_apps
                     )
-                    target = f"{target_app}.{tail}"
-                field, target_pk = f.name, pk_by_qualified.get(target, "id")
+                    target_parts = (target_app, tail)
+                target = ".".join(target_parts)
+                field, target_pk = f.name, pk_by_model.get(target_parts, "id")
                 if f.key_columns and f.references:
                     # A row of its own is named after the relation, not a column.
                     at = f.key_columns.index(f.name) if f.name in f.key_columns else 0
@@ -205,6 +228,8 @@ def _collect_edges(index: WorkspaceIndex) -> list[_Edge]:
                         through=f.through_model,
                         columns=f.key_columns,
                         references=f.references,
+                        src_parts=(app.name, model.name),
+                        target_parts=target_parts,
                     )
                 )
     return edges
@@ -231,6 +256,30 @@ _DBML_ON_DELETE = {
 }
 
 
+def _dbml_type(column_type: str) -> str:
+    """A column type as DBML reads it: in double quotes when it has a space
+    outside brackets (``double precision``); ``varchar(255)`` stays as is."""
+    if re.search(r"\s", re.sub(r"\([^()]*\)", "", column_type)):
+        return '"' + column_type.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return column_type
+
+
+def _dbml_name(name: str) -> str:
+    """A column name as DBML reads it: in double quotes unless it is a plain
+    identifier (``gorm:"column:user name"`` keeps its space)."""
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _dbml_table(app: str, model: str) -> str:
+    """A model as a DBML schema-qualified table name. An app named after its
+    directory may hold a dot or a dash (``laravel.io``), and a Sequelize model
+    defined as ``define('Audit.Log', ...)`` a dot: DBML reads either only in
+    double quotes, so each part is quoted on its own."""
+    return f"{_dbml_name(app)}.{_dbml_name(model)}"
+
+
 def build_dbml(index: WorkspaceIndex) -> str:
     """DBML document — paste into https://dbdiagram.io/d."""
     lines: list[str] = [
@@ -241,18 +290,25 @@ def build_dbml(index: WorkspaceIndex) -> str:
     for app in index.apps:
         for model in app.models:
             pk = _pk_field(model)
-            lines.append(f"Table {app.name}.{model.name} {{")
+            lines.append(f"Table {_dbml_table(app.name, model.name)} {{")
             if pk is None:
                 lines.append(f"  id {_implicit_pk_type(model)} [pk]")
             pk_columns = _primary_key_columns(model)
+            # A composite key is one index (https://dbml.dbdiagram.io/docs/#index-definition),
+            # not a [pk] on each column, which reads as several keys.
+            composite = len(pk_columns) > 1
             for f in _columns(model):
                 if not _is_column(model, f):
                     continue
-                marker = " [pk]" if f in pk_columns else ""
-                lines.append(f"  {f.name} {f.type}{marker}")
+                marker = " [pk]" if f in pk_columns and not composite else ""
+                lines.append(f"  {_dbml_name(f.name)} {_dbml_type(f.type)}{marker}")
             for f in _columns(model):
                 if not _is_column(model, f):
-                    lines.append(f"  {f.name} {f.relation_kind or 'ForeignKey'}")
+                    lines.append(f"  {_dbml_name(f.name)} {f.relation_kind or 'ForeignKey'}")
+            if composite:
+                lines.append("  indexes {")
+                lines.append(f"    ({', '.join(_dbml_name(f.name) for f in pk_columns)}) [pk]")
+                lines.append("  }")
             src = _short_source(app.path, app.name, model).replace("'", "\\'")
             # ParsedModel.line_number is zero-based; DBML notes are shown to
             # users, so keep them consistent with the other human-facing
@@ -272,10 +328,13 @@ def build_dbml(index: WorkspaceIndex) -> str:
         if e.on_delete and e.on_delete.upper() in _DBML_ON_DELETE:
             settings.append(f"delete: {_DBML_ON_DELETE[e.on_delete.upper()]}")
         suffix = f" [{', '.join(settings)}]" if settings else ""
-        source, target = e.field, e.target_pk
+        source, target = _dbml_name(e.field), _dbml_name(e.target_pk)
         if len(e.columns) > 1:
-            source, target = f"({', '.join(e.columns)})", f"({', '.join(e.references)})"
-        lines.append(f"Ref: {e.src}.{source} {arrow} {e.target}.{target}{suffix}")
+            source = f"({', '.join(map(_dbml_name, e.columns))})"
+            target = f"({', '.join(map(_dbml_name, e.references))})"
+        lines.append(
+            f"Ref: {_dbml_table(*e.src_parts)}.{source} {arrow} {_dbml_table(*e.target_parts)}.{target}{suffix}"
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 
