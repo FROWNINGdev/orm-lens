@@ -2160,6 +2160,37 @@ def _attach_inherited_index_options(
                     model.inherited_index_options.setdefault(option, ancestor.meta[option])
 
 
+def _extends_abstract_model(
+    model: ParsedModel,
+    by_name: dict[str, list[ParsedModel]],
+    resolver: _WorkspaceResolver,
+    known_non_models: dict[str, set[str]] | None = None,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+) -> bool:
+    """Whether a workspace parent is abstract and ends in a base we cannot read.
+
+    openwisp's ``Config`` reaches ``TimeStampedEditableModel`` in
+    site-packages through a chain of ``Meta.abstract`` classes, and nothing in
+    their names says "model". ``abstract = True`` on a class whose bases may be
+    models does. A chain that is known to the end is left to the other checks.
+    """
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    if key in seen:
+        return False
+    for base in model.base_classes:
+        parent = resolver.resolve(path, base)
+        if parent is None:
+            continue
+        if _is_abstract(parent) and _has_model_ancestry(
+            parent, by_name, resolver, known_non_models=known_non_models
+        ):
+            return True
+        if _extends_abstract_model(parent, by_name, resolver, known_non_models, seen | {key}):
+            return True
+    return False
+
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -2206,8 +2237,19 @@ def _resolve_and_filter(
                 and (target_def is None or target_def.name in known_def_names)
             )
 
-    is_model_name = {
-        m.name
+    # A class is identified by its file and name, so ``class Book(TestCase)``
+    # is not a model because some other file has a ``Book`` that is (#379).
+    def identity(model: ParsedModel) -> tuple[Path | str, str]:
+        if resolver is None:
+            return model.file_path, model.name
+        return resolver._resolved(Path(model.file_path)), model.name
+
+    by_name: dict[str, list[ParsedModel]] = {}
+    for m in all_defs:
+        by_name.setdefault(m.name, []).append(m)
+
+    is_model = {
+        identity(m)
         for m in all_defs
         if _looks_like_model(
             m.base_classes,
@@ -2216,22 +2258,32 @@ def _resolve_and_filter(
             if resolver is not None
             else None,
         )
+        or (
+            resolver is not None
+            and _extends_abstract_model(m, by_name, resolver, known_non_models)
+        )
     }
-    resolved_bases = {
-        id(m): [_resolved_base_name(m, b, resolver) for b in m.base_classes]
-        for m in all_defs
-    }
+    parents: dict[int, set[tuple[Path | str, str]]] = {}
+    for m in all_defs:
+        found = parents[id(m)] = set()
+        for base in m.base_classes:
+            parent = resolver.resolve(Path(m.file_path), base) if resolver is not None else None
+            if parent is not None:
+                found.add(identity(parent))
+            else:
+                # The import leads nowhere the scanner can follow, or to more
+                # than one place. A class of that name is the best guess left.
+                found.update(
+                    identity(d) for d in by_name.get(_resolved_base_name(m, base, resolver), ())
+                )
     changed = True
     while changed:
         changed = False
         for m in all_defs:
-            if m.name in is_model_name:
-                continue
-            for target in resolved_bases[id(m)]:
-                if target in is_model_name:
-                    is_model_name.add(m.name)
-                    changed = True
-                    break
+            key = identity(m)
+            if key not in is_model and not is_model.isdisjoint(parents[id(m)]):
+                is_model.add(key)
+                changed = True
 
     result: list[ParsedModel] = []
     for m in all_defs:
@@ -2239,7 +2291,7 @@ def _resolve_and_filter(
         # during collection but never emit them as Django models.
         if not m.base_classes or m.base_classes == ["object"]:
             continue
-        if m.name not in is_model_name:
+        if identity(m) not in is_model:
             continue
         abstract_val = m.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
