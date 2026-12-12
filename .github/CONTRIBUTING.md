@@ -105,6 +105,21 @@ Marked with `good first issue` in the tracker:
 - Zoom + minimap in the ER diagram webview ([#4](https://github.com/FROWNINGdev/orm-lens/issues/4))
 - ORM query autocomplete inside `.filter() / .exclude() / .annotate()` ([#3](https://github.com/FROWNINGdev/orm-lens/issues/3))
 
+## Changing a `migration-risk` rule
+
+`scripts/migration_risk_corpus/` holds the 407 critical findings an old release
+reported on six real projects, each with a verdict and, for the 405 false ones,
+the cause. Run the check before you open the PR:
+
+```bash
+python scripts/check_migration_risk.py                # all six, about 450 MB
+python scripts/check_migration_risk.py netbox plane   # only these
+```
+
+It should print `0 different`. If your rule reports something new there, look at
+the migration: label a real finding, and fix the rule for a false one. In the PR,
+name the cause your change deals with, or add a fixture for a new one.
+
 ## Getting your PR merged
 
 - CI must pass.
@@ -121,6 +136,7 @@ Marketplace can each go out of sync independently). This list exists because
 `server.json` was silently skipped in four consecutive releases and eventually
 tripped a Glama build failure.
 
+- [ ] `python scripts/check_migration_risk.py` prints `0 different` for every project
 - [ ] `cli/pyproject.toml` → `version = "X.Y.Z"` (Python CLI, PyPI)
 - [ ] `package.json` → `"version": "A.B.C"` (VS Code extension, Marketplace)
 - [ ] `cli/server.json` → **both** top-level `"version"` AND `packages[0].version`
