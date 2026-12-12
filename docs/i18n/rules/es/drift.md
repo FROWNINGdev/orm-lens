@@ -44,7 +44,7 @@ summary: 1 model(s) drifted, 1 blocking, 2 migration(s) replayed
 
 Cada entrada lleva una marca, y la leyenda superior explica su significado — `orm-lens drift --help` imprime las mismas dos líneas. La leyenda se omite cuando no hay deriva, ya que nada está marcado.
 
-Las entradas bloqueantes se ordenan primero, de modo que lo que rompe producción es la primera línea de salida. En JSON no hay nada que decodificar: cada entrada trae `"blocking": true | false` directamente.
+Las entradas bloqueantes se ordenan primero, de modo que lo que rompe producción aparece justo después de la leyenda. En JSON no hay nada que decodificar: cada entrada trae `"blocking": true | false` directamente.
 
 ## En CI
 
@@ -77,6 +77,7 @@ Sin base de datos, sin módulo de configuración, sin dependencias instaladas �
 
 ## Límites que conviene conocer
 
+- **Una app sin carpeta `migrations` se omite.** Sus modelos no se comparan ni cambian el código de salida, aunque Django pidiera una primera migración. Basta un paquete `migrations/` vacío para que `drift` los reporte.
 - **Por modelo, por app.** Los destinos de `ForeignKey` entre apps no se resuelven; la deriva se mide contra el conjunto propio de campos de cada modelo.
 - **Una migración que no se puede analizar se omite, no es fatal.** Un archivo mal formado no debe vaciar el estado completo de una app — pero sus operaciones faltarán en la reproducción, lo que puede mostrar deriva que no es real.
 - **Campos añadidos fuera de `models.py`** — `add_to_class`, mixins aplicados en tiempo de ejecución — se leen como «migrados pero no declarados». Precisamente por eso esa dirección no bloquea.

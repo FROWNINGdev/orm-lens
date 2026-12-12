@@ -77,6 +77,7 @@ Lệnh không cần cơ sở dữ liệu, mô-đun settings hay thư viện ph�
 
 ## Những giới hạn cần biết
 
+- **Ứng dụng không có thư mục `migrations` bị bỏ qua.** Các model của nó không được so sánh và không làm đổi mã thoát, kể cả khi Django cần một migration đầu tiên. Chỉ cần một gói `migrations/` rỗng là `drift` sẽ báo chúng.
 - **So sánh theo từng model, trong từng ứng dụng.** Công cụ không phân giải đích `ForeignKey` sang ứng dụng khác. Mỗi model được kiểm tra dựa trên tập hợp trường của chính nó.
 - **Migration không phân tích cú pháp được sẽ bị bỏ qua.** Một tệp lỗi không làm mất toàn bộ trạng thái của ứng dụng. Tuy nhiên, các thao tác trong tệp đó không được tái hiện, nên công cụ có thể báo một sai lệch không có thật.
 - **Trường được thêm ngoài `models.py`** qua `add_to_class` hay mixin lúc chạy có thể bị báo là có trong migration nhưng không còn khai báo. Đây là một lý do hướng đó không làm kiểm tra thất bại.
