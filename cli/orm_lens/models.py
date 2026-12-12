@@ -228,6 +228,9 @@ class ParsedModel:
     Set for multi-table children and proxies. The child's own table has no
     such columns, so :meth:`all_fields` leaves them out, but every instance
     still has the attributes."""
+    custom_fields: list[ParsedField] = field(default_factory=list, repr=False, compare=False)
+    """Internal: calls in the class body that may build a project's own field
+    class. Empty once the scan has resolved them."""
     mptt_field_names: dict[str, str | None] = field(default_factory=dict, repr=False, compare=False)
     """Internal MPTTMeta names, with None for a dynamically set name."""
     meta_bases: list[str] | None = field(default=None, repr=False, compare=False)
