@@ -127,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field is listed with that type; a `ForeignKey` or `ManyToManyField` subclass
   keeps its relation. `drift` no longer lists these columns as "migrated but no
   longer declared". Same in the CLI and the extension. Fixes #254.
+
 - **Django drift replay.** Replay the list assigned to `Migration.operations`,
   including an explicitly assigned alias, without replaying unrelated module
   bindings or earlier assignments to that attribute. Lists joined with `+` or
