@@ -91,6 +91,9 @@ export function resolveRelatedTail(
 const NON_MODEL_TAIL =
   /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
+const MODEL_ROOT_TAIL =
+  /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/;
+
 export function looksLikeModel(baseClasses: string[]): boolean {
   // An excluded name only beats the Mixin / Abstract* guesses; it must not
   // beat a real model base such as models.Model.
@@ -100,7 +103,7 @@ export function looksLikeModel(baseClasses: string[]): boolean {
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
+      MODEL_ROOT_TAIL.test(tail)
     ) {
       return true;
     }
@@ -929,6 +932,29 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
 }
 
 /**
+ * Whether the base chain of an abstract class reaches a model root or a base
+ * outside the workspace. openwisp's `Config` gets to `TimeStampedEditableModel`
+ * in site-packages through `Meta.abstract` classes whose names say nothing;
+ * `abstract = True` does. Mirrors `_has_model_ancestry` in the CLI.
+ */
+function mayBeModel(
+  model: ParsedModel,
+  parentsOf: (m: ParsedModel, base: string) => ParsedModel[],
+  seen: ReadonlySet<ParsedModel> = new Set()
+): boolean {
+  if (seen.has(model)) return false;
+  const next = new Set(seen).add(model);
+  return model.baseClasses.some((base) => {
+    if (base === 'object') return false;
+    const tail = base.split('.').pop() ?? '';
+    if (/models\.Model$/.test(base) || MODEL_ROOT_TAIL.test(tail)) return true;
+    const parents = parentsOf(model, base);
+    if (parents.length) return parents.some((p) => mayBeModel(p, parentsOf, next));
+    return !NON_MODEL_TAIL.test(tail);
+  });
+}
+
+/**
  * Pass 2: transitive model recognition, then the abstract drop.
  *
  * `allDefs` may be one file's definitions (`parseModelsFile`) or the union of
@@ -944,20 +970,38 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
  */
 export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   attachInheritedFields(allDefs);
-  const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses) || polymorphicBases.has(m)).map((m) => m.name)
+  // Classes are told apart by file and name, so `class Book(TestCase)` is not a
+  // model because some other file has a `Book` that is (#379).
+  const identity = (m: ParsedModel) => `${m.filePath}\0${m.name}`;
+  const byName = new Map<string, ParsedModel[]>();
+  for (const m of allDefs) byName.set(m.name, [...(byName.get(m.name) ?? []), m]);
+  // A class in the same file wins. Otherwise every class of that name counts:
+  // there is no import graph here to pick one.
+  const parentsOf = (m: ParsedModel, base: string): ParsedModel[] => {
+    const named = (byName.get(base.split('.').pop() ?? '') ?? []).filter((d) => d !== m);
+    const local = base.includes('.') ? [] : named.filter((d) => d.filePath === m.filePath);
+    return local.length ? local : named;
+  };
+  const isModel = new Set(
+    allDefs
+      .filter(
+        (m) =>
+          looksLikeModel(m.baseClasses) ||
+          polymorphicBases.has(m) ||
+          m.baseClasses.some((b) =>
+            parentsOf(m, b).some((p) => isAbstract(p) && mayBeModel(p, parentsOf))
+          )
+      )
+      .map(identity)
   );
   let changed = true;
   while (changed) {
     changed = false;
     for (const m of allDefs) {
-      if (isModelName.has(m.name)) continue;
-      for (const b of m.baseClasses) {
-        if (isModelName.has(b.split('.').pop() ?? '')) {
-          isModelName.add(m.name);
-          changed = true;
-          break;
-        }
+      if (isModel.has(identity(m))) continue;
+      if (m.baseClasses.some((b) => parentsOf(m, b).some((p) => isModel.has(identity(p))))) {
+        isModel.add(identity(m));
+        changed = true;
       }
     }
   }
@@ -965,7 +1009,7 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     (m) =>
       m.baseClasses.length > 0 &&
       !(m.baseClasses.length === 1 && m.baseClasses[0] === 'object') &&
-      isModelName.has(m.name) &&
+      isModel.has(identity(m)) &&
       !isAbstract(m)
   );
 }
