@@ -107,6 +107,8 @@ class ReplayTest(unittest.TestCase):
         )
         add = 'migrations.AddField("post", "note", None)'
         more = 'migrations.AddField("post", "extra", None)'
+        drop = 'migrations.RemoveField("post", "title")'
+        back = 'migrations.AddField("post", "title", None)'
         migration = self.migrations / "0002_note.py"
         for module, body, expected in [
             # label-studio and wagtail pick the list by database vendor.
@@ -122,6 +124,22 @@ class ReplayTest(unittest.TestCase):
             # The name no longer holds the list when the class reads it.
             (f"OPS = [{add}]\nOPS, = ([],)\n", "    operations = OPS\n", {"title"}),
             (f"OPS = [{add}]\ndef OPS(): pass\n", "    operations = OPS\n", {"title"}),
+            # Concatenation is read in operand order.
+            (f"FIRST = [{add}]\n", f"    operations = FIRST + [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"OPS = [{drop}]\nOPS += [{back}]\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{back}]\n", f"    operations = OPS + [{drop}]\n", set()),
+            # A branch sees what is bound above it, not below.
+            ("", f"    OPS = [{add}]\n    if VENDOR:\n        operations = OPS\n    OPS = []\n",
+             {"title", "note"}),
+            ("", f"    if VENDOR:\n        OPS = [{add}]\n        operations = OPS\n",
+             {"title", "note"}),
+            # A class Migration inherits from counts, an unrelated one does not.
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = Holder.operations\n",
+             {"title", "note"}),
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = []\n", {"title"}),
+            (f"def build():\n    operations = [{add}]\n    return operations\n",
+             "    operations = build()\n", {"title", "note"}),
         ]:
             with self.subTest(module=module, body=body):
                 migration.write_text(
