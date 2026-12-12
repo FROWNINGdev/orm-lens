@@ -44,7 +44,7 @@ summary: 1 model(s) drifted, 1 blocking, 2 migration(s) replayed
 
 Every entry carries a mark, and the legend above them says what it means — `orm-lens drift --help` prints the same two lines. The legend is omitted when there is no drift, since nothing is marked.
 
-Blocking entries sort first, so the thing that breaks production is the first line of output. In JSON there is nothing to decode: each entry carries `"blocking": true | false` outright.
+Blocking entries sort first, so the thing that breaks production comes right after the legend. In JSON there is nothing to decode: each entry carries `"blocking": true | false` outright.
 
 ## In CI
 
@@ -77,6 +77,7 @@ No database, no settings module, no installed dependencies — the same reason t
 
 ## Limits worth knowing
 
+- **An app without a `migrations` folder is skipped.** Its models are not compared and do not change the exit code, even when Django would want a first migration. An empty `migrations/` package is enough for `drift` to report them.
 - **Per model, per app.** Cross-app `ForeignKey` targets are not resolved; drift is measured against each model's own field set.
 - **A migration that will not parse is skipped, not fatal.** One malformed file must not blank out an app's whole state — but its operations are then missing from the replay, which can surface as drift that is not real.
 - **Fields added outside `models.py`** — `add_to_class`, mixins applied at runtime — read as "migrated but not declared". That is precisely why that direction does not block.
