@@ -1,0 +1,59 @@
+file,line,operation,model,field,rule,severity,verdict,cause,now
+authentik/core/migrations/0002_auto_20200523_1133_squashed_0011_provider_name_temp.py,60,AddField,provider,authorization_flow,add_field_not_null_no_default,critical,false,squashed,-
+authentik/core/migrations/0002_auto_20200523_1133_squashed_0011_provider_name_temp.py,118,RemoveField,user,groups,remove_field_still_referenced,critical,false,name-comes-back,-
+authentik/core/migrations/0002_auto_20200523_1133_squashed_0011_provider_name_temp.py,122,AddField,user,groups,add_field_not_null_no_default,critical,false,squashed,-
+authentik/core/migrations/0002_auto_20200523_1133_squashed_0011_provider_name_temp.py,145,AddField,user,pb_groups,add_field_not_null_no_default,critical,false,squashed,-
+authentik/core/migrations/0017_managed.py,12,AddField,propertymapping,managed,add_field_unique_no_row_default,critical,false,nulls-do-not-collide,-
+authentik/core/migrations/0017_managed.py,28,AddField,token,managed,add_field_unique_no_row_default,critical,false,nulls-do-not-collide,-
+authentik/core/migrations/0018_auto_20210330_1345_squashed_0028_alter_token_intent.py,57,AddField,source,managed,add_field_unique_no_row_default,critical,false,squashed,-
+authentik/core/migrations/0032_group_roles.py,38,AddField,group,roles,add_field_not_null_no_default,critical,false,no-column,-
+authentik/core/migrations/0050_user_last_updated_and_more.py,14,AddField,user,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/core/migrations/0055_groupancestor_groupparentagenode_group_parents.py,52,AddField,groupparentagenode,child,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/core/migrations/0055_groupancestor_groupparentagenode_group_parents.py,61,AddField,groupparentagenode,parent,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/core/migrations/0055_groupancestor_groupparentagenode_group_parents.py,144,AddField,group,parents,add_field_not_null_no_default,critical,false,no-column,-
+authentik/core/migrations/0056_user_roles.py,147,AddField,user,roles,add_field_not_null_no_default,critical,false,no-column,-
+authentik/core/migrations/0057_remove_user_groups_remove_user_user_permissions_and_more.py,25,RemoveField,user,groups,remove_field_still_referenced,critical,false,name-comes-back,-
+authentik/crypto/migrations/0003_certificatekeypair_managed.py,12,AddField,certificatekeypair,managed,add_field_unique_no_row_default,critical,false,nulls-do-not-collide,-
+authentik/endpoints/connectors/agent/migrations/0002_deviceauthenticationtoken_alter_devicetoken_options_and_more.py,57,AddField,deviceauthenticationtoken,connector,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/endpoints/connectors/agent/migrations/0002_deviceauthenticationtoken_alter_devicetoken_options_and_more.py,65,AddField,deviceauthenticationtoken,device,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/endpoints/connectors/agent/migrations/0002_deviceauthenticationtoken_alter_devicetoken_options_and_more.py,72,AddField,deviceauthenticationtoken,device_token,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/enterprise/providers/google_workspace/migrations/0002_alter_googleworkspaceprovidergroup_options_and_more.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/enterprise/providers/google_workspace/migrations/0007_googleworkspaceprovider_discovery_enabled.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/events/migrations/0001_squashed_0019_alter_notificationtransport_webhook_url.py,143,RemoveField,event,user,remove_field_still_referenced,critical,false,name-comes-back,-
+authentik/events/migrations/0005_remove_systemtask_finish_timestamp_and_more.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/events/migrations/0020_alter_event_action.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/flows/migrations/0001_squashed_0007_auto_20200703_2059.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/flows/migrations/0012_auto_20200908_1542_squashed_0017_auto_20210329_1334.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/flows/migrations/0031_alter_flow_layout.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/policies/event_matcher/migrations/0001_squashed_0018_alter_eventmatcherpolicy_action.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/policies/event_matcher/migrations/0019_alter_eventmatcherpolicy_app_squashed_0028_alter_eventmatcherpolicy_action.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/policies/event_matcher/migrations/0028_alter_eventmatcherpolicy_action.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/providers/oauth2/migrations/0009_oauth2provider_verification_keys_and_more.py,14,AddField,oauth2provider,verification_keys,add_field_not_null_no_default,critical,false,no-column,-
+authentik/providers/oauth2/migrations/0029_oauth2provider__backchannel_logout_uris.py,14,AddField,oauth2provider,backchannel_logout_uri,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/providers/oauth2/migrations/0031_remove_oauth2provider_backchannel_logout_uri_and_more.py,36,AddField,oauth2provider,logout_uri,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/providers/oauth2/migrations/0036_dynamicclientregistrationpropertymapping_and_more.py,157,AddField,dynamicclientregistrationpropertymapping,dynamic_client_registration,add_field_not_null_no_default,critical,false,created-in-same-migration,-
+authentik/providers/rac/migrations/0003_alter_connectiontoken_options_and_more.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/providers/rac/migrations/0009_rac_devices.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/providers/rac/migrations/0009_rac_devices.py,150,AddField,connectiontoken,protocol,add_field_not_null_no_default,critical,false,data-migration-first,warning
+authentik/providers/rac/migrations/0009_rac_devices.py,157,AddField,connectiontoken,device,add_field_not_null_no_default,critical,false,data-migration-first,warning
+authentik/providers/saml/migrations/0020_samlprovider_logout_method_and_more.py,47,AddField,samlprovider,sls_url,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/providers/scim/migrations/0022_scimprovider_auth_basic_password_and_more.py,13,AddField,scimprovider,auth_basic_password,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/providers/scim/migrations/0022_scimprovider_auth_basic_password_and_more.py,18,AddField,scimprovider,auth_basic_user,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/rbac/migrations/0008_alter_role_group.py,22,AddField,role,managed,add_field_unique_no_row_default,critical,false,nulls-do-not-collide,-
+authentik/sources/scim/migrations/0003_alter_scimsourcegroup_unique_together_and_more.py,88,AddField,scimsourcegroup,last_update,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/sources/scim/migrations/0003_alter_scimsourcegroup_unique_together_and_more.py,93,AddField,scimsourceuser,last_update,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_duo/migrations/0003_duodevice_last_t.py,12,AddField,duodevice,last_t,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_duo/migrations/0006_duodevice_created_duodevice_last_updated_and_more.py,22,AddField,duodevice,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_sms/migrations/0003_smsdevice_last_used_on.py,12,AddField,smsdevice,last_t,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_sms/migrations/0007_smsdevice_created_smsdevice_last_updated_and_more.py,22,AddField,smsdevice,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_static/migrations/0010_staticdevice_created_staticdevice_last_updated_and_more.py,22,AddField,staticdevice,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_totp/migrations/0011_totpdevice_created_totpdevice_last_updated_and_more.py,22,AddField,totpdevice,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_validate/migrations/0013_authenticatorvalidatestage_webauthn_allowed_device_types.py,20,AddField,authenticatorvalidatestage,webauthn_allowed_device_types,add_field_not_null_no_default,critical,false,no-column,-
+authentik/stages/authenticator_webauthn/migrations/0010_webauthndevicetype_authenticatorwebauthnstage_and_more.py,38,AddField,authenticatorwebauthnstage,device_type_restrictions,add_field_not_null_no_default,critical,false,no-column,-
+authentik/stages/authenticator_webauthn/migrations/0011_webauthndevice_aaguid.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/stages/authenticator_webauthn/migrations/0012_webauthndevice_created_webauthndevice_last_updated_and_more.py,22,AddField,webauthndevice,last_updated,add_field_not_null_no_default,critical,false,fills-itself,-
+authentik/stages/authenticator_webauthn/migrations/0012_webauthndevice_created_webauthndevice_last_updated_and_more_squashed_0016_authenticatorwebauthnstage_prevent_duplicate_devices_and_more.py,41,AddField,webauthndevice,last_updated,add_field_not_null_no_default,critical,false,squashed,-
+authentik/stages/authenticator_webauthn/migrations/0016_authenticatorwebauthnstage_prevent_duplicate_devices_and_more.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/stages/authenticator_webauthn/migrations/0018_remove_authenticatorwebauthnstage_prevent_duplicate_devices.py,1,(migration graph),,,conflicting_migration_leaves,critical,false,squash-leaves,-
+authentik/stages/prompt/migrations/0011_prompt_initial_value_prompt_initial_value_expression_and_more.py,31,AddField,prompt,initial_value,add_field_not_null_no_default,critical,false,blank-text,-
+authentik/tasks/migrations/0007_alter_task_aggregated_status_alter_task_state_and_more.py,88,AddField,task,dependencies,add_field_not_null_no_default,critical,false,no-column,-
