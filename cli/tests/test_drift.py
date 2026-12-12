@@ -129,6 +129,13 @@ class ReplayTest(unittest.TestCase):
              {"title", "note", "extra"}),
             (f"OPS = [{drop}]\nOPS += [{back}]\n", "    operations = OPS\n", {"title"}),
             (f"OPS = [{back}]\n", f"    operations = OPS + [{drop}]\n", set()),
+            # ``+=`` extends a list picked in a branch, and the module's list.
+            (f"OPS = [{drop}]\n",
+             f"    if VENDOR:\n        operations = OPS\n    operations += [{add}]\n", {"note"}),
+            (f"operations = [{add}]\n", f"    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            ("", f"    operations = [{add}]\n    if VENDOR:\n        operations = [{more}]\n"
+             "    operations = operations + []\n", {"title", "note", "extra"}),
             # A branch sees what is bound above it, not below.
             ("", f"    OPS = [{add}]\n    if VENDOR:\n        operations = OPS\n    OPS = []\n",
              {"title", "note"}),

@@ -567,6 +567,12 @@ def _binds_operations(node: ast.AST) -> bool:
     return False
 
 
+def _mentions_operations(value: ast.expr | None) -> bool:
+    return value is not None and any(
+        isinstance(node, ast.Name) and node.id == "operations" for node in ast.walk(value)
+    )
+
+
 def _migration_classes(tree: ast.AST) -> list[ast.ClassDef]:
     """``Migration`` and the classes of this file it refers to.
 
@@ -609,15 +615,22 @@ def _class_operations(
         )
         values.append(None if value is None or starred else _list_value(value, lists))
     if all(binding is not None for binding in values):
-        settled = [i for i, node in enumerate(assigned) if any(node is stmt for stmt in cls.body)]
-        if settled:
-            last = assigned[settled[-1]]
-            if isinstance(last, ast.AugAssign):
-                current = scopes[settled[-1]].get("operations")
-                if current is not None:
-                    out.extend(_state_operations(current.value.elts, current.env))
-            values = values[settled[-1] :]
-        for binding in values:
+        start = 0
+        in_branch = False
+        for i, node in enumerate(assigned):
+            if not any(node is stmt for stmt in cls.body):
+                in_branch = True
+            elif not isinstance(node, ast.AugAssign) and not (
+                in_branch and _mentions_operations(getattr(node, "value", None))
+            ):
+                # Unconditional, and not built on a list picked in a branch.
+                start, in_branch = i, False
+        if assigned and isinstance(assigned[0], ast.AugAssign):
+            # ``operations += [...]`` first in the class extends the module's.
+            current = outer.get("operations")
+            if start == 0 and current is not None:
+                out.extend(_state_operations(current.value.elts, current.env))
+        for binding in values[start:]:
             if binding is not None:
                 out.extend(_state_operations(binding.value.elts, binding.env))
         return out
@@ -626,9 +639,7 @@ def _class_operations(
         if binding is None and value is not None:
             if isinstance(value, (ast.List, ast.Tuple)):
                 binding = _ListBinding(value, lists)
-            elif any(
-                isinstance(name, ast.Name) and name.id == "operations" for name in ast.walk(value)
-            ):
+            elif _mentions_operations(value):
                 # ``list(operations)`` in the class still starts from the
                 # module's list when the class has not bound its own.
                 binding = outer.get("operations")
