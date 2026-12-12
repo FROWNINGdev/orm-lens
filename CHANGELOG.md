@@ -121,6 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fields built from a project's own field classes.** `tax_rate =
+  NormalizedDecimalField(...)` was dropped unless the class had a known name.
+  Its bases are now followed through the imports to a Django field, and the
+  field is listed with that type; a `ForeignKey` or `ManyToManyField` subclass
+  keeps its relation. `drift` no longer lists these columns as "migrated but no
+  longer declared". Same in the CLI and the extension. Fixes #254.
+
 - **GORM scalar type chains across packages.** Keep columns whose scalar type
   refers to a same-named type in another package, such as `type Status core.Status`.
   The recursion guard now distinguishes types by package as well as name. Fixes #508.

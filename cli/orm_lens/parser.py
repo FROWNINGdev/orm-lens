@@ -145,6 +145,14 @@ BARE_FIELD_TYPES = "|".join(
     ]
 )
 _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
+#: A base from ``django.db.models`` is a column type under any of these names.
+_DJANGO_FIELD_MODULE = re.compile(r"^django\.(?:db|contrib\.gis\.db)\.models(?:\.|$)")
+_DJANGO_FIELD_TAIL = re.compile(r"(?:Field|ForeignKey)$")
+#: Form and serializer fields share their names with the model ones.
+_NOT_MODEL_FIELD_MODULE = re.compile(
+    r"(?:^|\.)(?:forms|serializers|rest_framework|django_filters|filters|wtforms|marshmallow"
+    r"|graphene|import_export)(?:\.|$)"
+)
 _FIELD_IMPORT_RE = re.compile(
     r"^from\s+(?:django\.db\.models(?:\.[\w.]+)?|django\.contrib\.postgres\.(?:fields(?:\.[\w.]+)?|search))"
     r"\s+import\s+"
@@ -466,6 +474,12 @@ def _build_body_regexes(indent: int):
         ),
         "ALIASED_FIELD_RE": re.compile(
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        ),
+        # A call that may build a project's own field class. Only classes are
+        # of interest, and managers are never columns.
+        "CUSTOM_FIELD_RE": re.compile(
+            rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*"
+            r"((?:[A-Za-z_]\w*\.)*[A-Z]\w*)(?<!Manager)(?<!QuerySet)\s*\("
         ),
         # ``a = None``, chained ``a = b = None`` or ``a = cast(Any, None)``;
         # group 1 holds the targets.
@@ -883,7 +897,7 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
         resolver = _WorkspaceResolver(p.parent, ())
         entry = _ModuleEntry(
             {d.name: d for d in defs},
-            _parse_imports(content),
+            _parse_imports(_without_strings(content)),
             frozenset(non_models),
         )
         resolver.loaded[p] = entry
@@ -892,6 +906,7 @@ def parse_models_file(file_path: str, content: str) -> list[ParsedModel]:
         if not children:
             break
         keep |= children
+    _resolve_custom_fields(defs, resolver)
     return _resolve_and_filter(
         defs, resolver=resolver, known_non_models={file_path: non_models}
     )
@@ -968,6 +983,47 @@ def _field_import_aliases(
             if alias and alias[1] in _BARE_FIELD_NAMES:
                 aliases[alias[2]] = (alias[1], i)
     return aliases
+
+
+def _build_field(name: str, ftype: str, inner: str, line: int, file_path: str) -> ParsedField:
+    """The field ``name = ftype(inner)`` declares, with its relation data."""
+    relation_kind = (
+        "ManyToManyField"
+        if ftype == "TaggableManager"
+        else TREE_FIELD_ALIASES.get(ftype)
+        or (ftype if ftype in RELATION_TYPES else None)
+    )
+    parsed = ParsedField(
+        name=name,
+        type=ftype,
+        args=inner.strip(),
+        is_relation=relation_kind is not None,
+        line_number=line,
+        declaration_file=file_path,
+    )
+    if relation_kind is None:
+        return parsed
+    parsed.relation_kind = relation_kind  # type: ignore[assignment]
+    parsed.related_model = (
+        "taggit.Tag" if ftype == "TaggableManager" else _extract_related(inner)
+    )
+    positional_od = relation_kind != "ManyToManyField"
+    parsed.on_delete = _extract_on_delete(inner, positional=positional_od) or (
+        "CASCADE"
+        if ftype == "ParentalKey" and not _has_on_delete_arg(inner, positional_od)
+        else None
+    )
+    parsed.related_name = _extract_related_name(inner)
+    if relation_kind == "ManyToManyField":
+        explicit_through = _extract_through_model(inner)
+        parsed.through_model = (
+            explicit_through
+            if explicit_through is not None
+            else "taggit.TaggedItem"
+            if ftype == "TaggableManager"
+            else None
+        )
+    return parsed
 
 
 def _pop_cond_chain(cond_stack: list[_CondChain], root_scope: _FieldScope) -> None:
@@ -1270,47 +1326,9 @@ def _collect_defs(
                         if ftype in _NOT_A_FIELD:
                             j = end_idx + 1
                             continue
-                        relation_kind = (
-                            "ManyToManyField"
-                            if ftype == "TaggableManager"
-                            else TREE_FIELD_ALIASES.get(ftype)
-                            or (ftype if ftype in RELATION_TYPES else None)
+                        base_field = _build_field(
+                            chained_targets[0], ftype, args_inner, j, file_path
                         )
-                        is_rel = relation_kind is not None
-                        base_field = ParsedField(
-                            name=chained_targets[0],
-                            type=ftype,
-                            args=args_inner.strip(),
-                            is_relation=is_rel,
-                            line_number=j,
-                            declaration_file=file_path,
-                        )
-                        if is_rel:
-                            base_field.relation_kind = relation_kind  # type: ignore[assignment]
-                            base_field.related_model = (
-                                "taggit.Tag"
-                                if ftype == "TaggableManager"
-                                else _extract_related(args_inner)
-                            )
-                            positional_od = relation_kind != "ManyToManyField"
-                            base_field.on_delete = _extract_on_delete(
-                                args_inner, positional=positional_od
-                            ) or (
-                                "CASCADE"
-                                if ftype == "ParentalKey"
-                                and not _has_on_delete_arg(args_inner, positional_od)
-                                else None
-                            )
-                            base_field.related_name = _extract_related_name(args_inner)
-                            if relation_kind == "ManyToManyField":
-                                explicit_through = _extract_through_model(args_inner)
-                                base_field.through_model = (
-                                    explicit_through
-                                    if explicit_through is not None
-                                    else "taggit.TaggedItem"
-                                    if ftype == "TaggableManager"
-                                    else None
-                                )
                         target_scope = (
                             cond_stack[-1].current_scope() if cond_stack else root_scope
                         )
@@ -1341,54 +1359,29 @@ def _collect_defs(
                 if ftype in _NOT_A_FIELD:
                     j = end_idx + 1
                     continue
-                relation_kind = (
-                    "ManyToManyField"
-                    if ftype == "TaggableManager"
-                    else TREE_FIELD_ALIASES.get(ftype)
-                    or (ftype if ftype in RELATION_TYPES else None)
+                parsed_field = _build_field(
+                    fname, ftype, args_block.removesuffix(")"), j, file_path
                 )
-                is_rel = relation_kind is not None
-                inner = args_block.removesuffix(")")
-                parsed_field = ParsedField(
-                    name=fname,
-                    type=ftype,
-                    args=inner.strip(),
-                    is_relation=is_rel,
-                    line_number=j,
-                    declaration_file=file_path,
-                )
-                if is_rel:
-                    parsed_field.relation_kind = relation_kind  # type: ignore[assignment]
-                    parsed_field.related_model = (
-                        "taggit.Tag"
-                        if ftype == "TaggableManager"
-                        else _extract_related(inner)
-                    )
-                    positional_od = relation_kind != "ManyToManyField"
-                    parsed_field.on_delete = _extract_on_delete(
-                        inner, positional=positional_od
-                    ) or (
-                        "CASCADE"
-                        if ftype == "ParentalKey"
-                        and not _has_on_delete_arg(inner, positional_od)
-                        else None
-                    )
-                    parsed_field.related_name = _extract_related_name(inner)
-                    if relation_kind == "ManyToManyField":
-                        explicit_through = _extract_through_model(inner)
-                        parsed_field.through_model = (
-                            explicit_through
-                            if explicit_through is not None
-                            else "taggit.TaggedItem"
-                            if ftype == "TaggableManager"
-                            else None
-                        )
                 target_scope = (
                     cond_stack[-1].current_scope() if cond_stack else root_scope
                 )
                 _record_field(target_scope, parsed_field, is_conditional=False)
                 j = end_idx + 1
                 continue
+
+            custom = None if cond_stack else rx["CUSTOM_FIELD_RE"].match(inner)
+            if custom:
+                args_block, _ = _read_balanced_args(lines, j)
+                model.custom_fields.append(
+                    ParsedField(
+                        name=custom[1],
+                        type=custom[2],
+                        args=args_block.removesuffix(")").strip(),
+                        is_relation=False,
+                        line_number=j,
+                        declaration_file=file_path,
+                    )
+                )
 
             j += 1
 
@@ -1483,7 +1476,7 @@ def _nested_abstract_defs(
                 nested.name = f"{outer}.{nested.name}"
                 direct.append(nested)
             nested.line_number += k
-            for f in nested.fields:
+            for f in (*nested.fields, *nested.custom_fields):
                 f.line_number += k
             out.append(nested)
         k = stop
@@ -2302,6 +2295,18 @@ def _parse_imports(content: str) -> dict[str, tuple[str, str | None]]:
     return out
 
 
+def _without_strings(content: str) -> str:
+    """``content`` with the lines inside multi-line strings blanked.
+
+    An import shown in a docstring binds nothing.
+    """
+    if '"""' not in content and "'''" not in content:
+        return content
+    lines = content.splitlines()
+    inside = _lines_inside_strings(lines)
+    return "\n".join("" if i in inside else line for i, line in enumerate(lines))
+
+
 def _join_module(module: str, name: str) -> str:
     return module + name if module.endswith(".") else f"{module}.{name}"
 
@@ -2383,6 +2388,7 @@ class _WorkspaceResolver:
             tuple[Path, str], tuple[bool, ParsedModel | None]
         ] = {}
         self._model_roots: dict[tuple[Path, str], tuple[str, str] | None] = {}
+        self._field_types: dict[tuple[Path, str], str | None] = {}
         self.models_by_label: dict[tuple[str, str], ParsedModel] = {}
         self._keep: dict[Path, set[str]] = {}
         self.source_roots: list[Path] = []
@@ -2497,7 +2503,10 @@ class _WorkspaceResolver:
             for m in _GET_MODEL_RE.finditer(content)
         }
         entry = _ModuleEntry(
-            defs, _parse_imports(content), frozenset(non_models), model_refs
+            defs,
+            _parse_imports(_without_strings(content)),
+            frozenset(non_models),
+            model_refs,
         )
         self.loaded[path] = entry
         return entry
@@ -2648,6 +2657,78 @@ class _WorkspaceResolver:
     def is_model_root(self, path: Path, base: str) -> bool:
         """Does ``base`` from ``path`` resolve to a Django model root?"""
         return self.model_root(path, base) is not None
+
+
+    def field_type(self, path: Path, callee: str) -> str | None:
+        """Django field type behind ``callee``, a class called in ``path``.
+
+        Walks the bases of the project's own class up to the first one that is
+        a known field. ``None`` when the chain ends anywhere else.
+        """
+        path = self._resolved(path)
+        key = (path, callee)
+        if key not in self._field_types:
+            # Set first, so a class that inherits from itself ends the walk.
+            self._field_types[key] = None
+            self._field_types[key] = self._field_type(path, callee)
+        return self._field_types[key]
+
+    def _field_type(self, path: Path, callee: str) -> str | None:
+        known, cls = self.lookup(path, callee)
+        if cls is not None:
+            for base in cls.base_classes:
+                found = self.field_type(Path(cls.file_path), base)
+                if found is not None:
+                    return found
+        if known:
+            return None
+        *qual, name = callee.split(".")
+        entry = self.load(path)
+        target = entry.imports.get(qual[0] if qual else name) if entry else None
+        module = ""
+        if target is not None:
+            module = target[0]
+            if qual:
+                for part in ([target[1]] if target[1] else []) + qual[1:]:
+                    module = _join_module(module, part)
+            elif target[1] is not None:
+                name = target[1]
+        if _NOT_MODEL_FIELD_MODULE.search(module):
+            return None
+        if name in _BARE_FIELD_NAMES or (
+            _DJANGO_FIELD_MODULE.match(module) and _DJANGO_FIELD_TAIL.search(name)
+        ):
+            return name
+        return None
+
+
+def _resolve_custom_fields(
+    all_defs: Sequence[ParsedModel], resolver: _WorkspaceResolver
+) -> None:
+    """Turn calls of the project's own field classes into fields (#254).
+
+    ``tax = NormalizedDecimalField(...)`` is recorded as a ``DecimalField``
+    when ``NormalizedDecimalField`` inherits from one. Names that lead nowhere
+    are dropped.
+    """
+    # Inherited fields are read from the resolver's own copy of a base class.
+    parents = (
+        resolver.resolve(Path(m.file_path), base) for m in all_defs for base in m.base_classes
+    )
+    for model in [*all_defs, *(p for p in parents if p is not None)]:
+        if not model.custom_fields:
+            continue
+        declared = {f.name for f in model.fields}
+        path = Path(model.file_path)
+        for call in model.custom_fields:
+            ftype = None if call.name in declared else resolver.field_type(path, call.type)
+            if ftype is not None:
+                declared.add(call.name)
+                model.fields.append(
+                    _build_field(call.name, ftype, call.args, call.line_number, model.file_path)
+                )
+        model.custom_fields.clear()
+        model.fields.sort(key=lambda f: f.line_number)
 
 
 def _is_model_def(
@@ -3049,6 +3130,7 @@ def scan_workspace(
     # A base found through an ordinary import can be a get_model target.
     resolver.index_models(all_defs)
 
+    _resolve_custom_fields(all_defs, resolver)
     found = _resolve_and_filter(all_defs, resolver)
     _attach_implicit_parent_links(found, resolver)
     # Finding SQLAlchemy models means reading every file, which a big Django
