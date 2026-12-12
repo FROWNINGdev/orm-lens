@@ -610,7 +610,7 @@ class _Project:
             return self.packages.get(path), path, short
         return f.package, "", name
 
-    def kind(self, f: _File, raw: str, seen: frozenset[str] = frozenset()) -> _Kind:
+    def kind(self, f: _File, raw: str, seen: frozenset[tuple[Path, str]] = frozenset()) -> _Kind:
         """GORM's view of the Go type ``raw`` written in file ``f``."""
         t = raw.strip().lstrip("*").strip()
         if t in _BUILTINS:
@@ -639,9 +639,10 @@ class _Project:
         valuer = (directory, name, "Value") in self.methods
         if (directory, name) in self.structs:
             return _Kind(shown=name) if valuer else _Kind(struct=self.structs[(directory, name)])
-        if (directory, name) in self.defined and name not in seen:
+        key = (directory, name)
+        if key in self.defined and key not in seen:
             owner, underlying = self.defined[(directory, name)]
-            inner = self.kind(owner, underlying, seen | {name})
+            inner = self.kind(owner, underlying, seen | {key})
             if valuer and not inner.data_type:
                 return _Kind(shown=name)
             return inner

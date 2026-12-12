@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **GORM scalar type chains across packages.** Keep columns whose scalar type
+  refers to a same-named type in another package, such as `type Status core.Status`.
+  The recursion guard now distinguishes types by package as well as name. Fixes #508.
+
 - **Fields declared in another file say which one.** For Prisma, Drizzle,
   Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
   whose `lineNumber` is in another file than the model's `filePath` (a
