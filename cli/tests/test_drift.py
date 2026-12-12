@@ -100,6 +100,37 @@ class ReplayTest(unittest.TestCase):
                 state, _ = replay_app(self.migrations)
                 self.assertEqual(state["post"], expected)
 
+    def test_drift_keeps_operations_lists_it_cannot_fully_evaluate(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        add = 'migrations.AddField("post", "note", None)'
+        more = 'migrations.AddField("post", "extra", None)'
+        migration = self.migrations / "0002_note.py"
+        for module, body, expected in [
+            # label-studio and wagtail pick the list by database vendor.
+            ("", f"    if VENDOR:\n        operations = [{add}]\n    else:\n        operations = []\n",
+             {"title", "note"}),
+            ("", f"    operations = []\n    if VENDOR:\n        operations = [{add}]\n",
+             {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations = list(operations)\n", {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"operations = [{add}]\n", "    operations = operations + []\n", {"title", "note"}),
+            (f"OPS = [{add}]\n", "    operations = OPS\n", {"title", "note"}),
+            # The name no longer holds the list when the class reads it.
+            (f"OPS = [{add}]\nOPS, = ([],)\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\ndef OPS(): pass\n", "    operations = OPS\n", {"title"}),
+        ]:
+            with self.subTest(module=module, body=body):
+                migration.write_text(
+                    HEADER + module + "class Migration(migrations.Migration):\n" + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
+
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
             "0001_initial.py",
