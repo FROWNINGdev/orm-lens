@@ -77,7 +77,7 @@ Sin base de datos, sin módulo de configuración, sin dependencias instaladas �
 
 ## Límites que conviene conocer
 
-- **Una app sin carpeta `migrations` se omite.** Sus modelos no se comparan ni cambian el código de salida, aunque Django pidiera una primera migración. Basta un paquete `migrations/` vacío para que `drift` los reporte.
+- **Una app sin carpeta `migrations` no se comprueba.** No hay nada con qué comparar sus modelos, así que no cambian el código de salida, aunque Django pidiera una primera migración. La excepción es un espacio de trabajo donde otra app con la misma etiqueta sí tiene migraciones: los modelos de ambas se comparan juntos.
 - **Por modelo, por app.** Los destinos de `ForeignKey` entre apps no se resuelven; la deriva se mide contra el conjunto propio de campos de cada modelo.
 - **Una migración que no se puede analizar se omite, no es fatal.** Un archivo mal formado no debe vaciar el estado completo de una app — pero sus operaciones faltarán en la reproducción, lo que puede mostrar deriva que no es real.
 - **Campos añadidos fuera de `models.py`** — `add_to_class`, mixins aplicados en tiempo de ejecución — se leen como «migrados pero no declarados». Precisamente por eso esa dirección no bloquea.

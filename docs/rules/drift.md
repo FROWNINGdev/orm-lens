@@ -77,7 +77,7 @@ No database, no settings module, no installed dependencies — the same reason t
 
 ## Limits worth knowing
 
-- **An app without a `migrations` folder is skipped.** Its models are not compared and do not change the exit code, even when Django would want a first migration. An empty `migrations/` package is enough for `drift` to report them.
+- **An app without a `migrations` folder is not checked.** There is nothing to compare its models with, so they do not change the exit code, even when Django would want a first migration. The exception is a workspace where another app with the same label has migrations: the models of both are compared together.
 - **Per model, per app.** Cross-app `ForeignKey` targets are not resolved; drift is measured against each model's own field set.
 - **A migration that will not parse is skipped, not fatal.** One malformed file must not blank out an app's whole state — but its operations are then missing from the replay, which can surface as drift that is not real.
 - **Fields added outside `models.py`** — `add_to_class`, mixins applied at runtime — read as "migrated but not declared". That is precisely why that direction does not block.
