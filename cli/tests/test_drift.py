@@ -1203,6 +1203,19 @@ class ReplayTest(unittest.TestCase):
                 replayed,
             ),
             (
+                "state override in a branch that may run",
+                {
+                    "ops.py": HEADER
+                    + "class Op(migrations.AddField):\n"
+                    + "    if FLAG:\n"
+                    + "        def state_forwards(self, app_label, state):\n"
+                    + "            pass\n",
+                },
+                "from helpers.ops import Op\n",
+                migration + f"    operations = [Op{add}]\n",
+                skipped,
+            ),
+            (
                 "long constant",
                 {},
                 f"TOTAL = {long_sum}\n",

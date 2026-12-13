@@ -47,7 +47,7 @@ from .migrations_parser import (
     _read_migration_tree,
     _replay_order,
 )
-from .parser import _join_module, _module_files
+from .parser import _dotted_name, _join_module, _module_files
 
 # Operations that change which fields a model has. AlterField is absent on
 # purpose: it changes a column's type or options, never the field's existence,
@@ -152,10 +152,11 @@ def _overrides_operation_state(node: ast.ClassDef) -> bool:
 
     Class-body ``if`` branches use the same constant rules as the module
     walk. A method that sits in a branch that does not run is not the
-    method the class has, so the operation can still be replayed.
+    method the class has, so the operation can still be replayed. A branch
+    that may run counts: the class is not known to keep Django's behaviour.
     """
     names = {"__init__", "state_forwards"}
-    for stmt in _executed_statements(node.body):
+    for stmt in _executed_statements(node.body, uncertain=True):
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in names:
             return True
         if isinstance(stmt, ast.Assign):
@@ -294,9 +295,8 @@ def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> _OpBinding:
     ):
         return _module_attribute(ops, value.value.id, value.attr)
     if (
-        isinstance(value, ast.Attribute)
-        and isinstance(ops.get("django"), _Imported)
-        and ast.unparse(value) == "django.db.migrations"
+        ops.get("django") == _Imported("django", None)
+        and _dotted_name(value) == "django.db.migrations"
     ):
         # ``import django.db.migrations`` and then a shorter name for it.
         return _Imported("django.db.migrations", None)
@@ -487,14 +487,14 @@ def _constant_truth(node: ast.expr) -> bool | None:
     return bool(node.value) != negated if isinstance(node, ast.Constant) else None
 
 
-def _executed_statements(body: list[ast.stmt]) -> list[ast.stmt]:
+def _executed_statements(body: list[ast.stmt], uncertain: bool = False) -> list[ast.stmt]:
     """Statements that run when the module is imported.
 
     ``if True`` runs its body and ``if False`` runs its else, including an
     elif nested there, so an import in that branch binds the name. A
     condition that is not a constant is skipped: the import or assignment
     inside it might not run, and treating it as the binding would hide the
-    one that does.
+    one that does. ``uncertain`` includes both of its branches instead.
     """
     out: list[ast.stmt] = []
     for node in body:
@@ -502,7 +502,9 @@ def _executed_statements(body: list[ast.stmt]) -> list[ast.stmt]:
             truth = _constant_truth(node.test)
             if truth is not None:
                 branch = node.body if truth else node.orelse
-                out.extend(_executed_statements(branch))
+                out.extend(_executed_statements(branch, uncertain))
+            elif uncertain:
+                out.extend(_executed_statements([*node.body, *node.orelse], uncertain))
             continue
         out.append(node)
     return out
