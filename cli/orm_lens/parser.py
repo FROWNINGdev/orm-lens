@@ -2308,10 +2308,12 @@ def _resolve_and_filter(
     for m in all_defs:
         found = parents[id(m)] = set()
         for base in m.base_classes:
-            parent = resolver.resolve(Path(m.file_path), base) if resolver is not None else None
+            known, parent = (
+                resolver.lookup(Path(m.file_path), base) if resolver is not None else (False, None)
+            )
             if parent is not None:
                 found.add(identity(parent))
-            else:
+            elif not known:
                 # The import leads nowhere the scanner can follow, or to more
                 # than one place. A class of that name is the best guess left.
                 found.update(
