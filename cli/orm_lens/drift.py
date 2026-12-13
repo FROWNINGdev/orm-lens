@@ -831,19 +831,17 @@ class _HelperModules:
         """
         if key in self._unwinding:
             return (None, True)
-        established: Any = _UNBOUND
-        origin: Path | None = None
-        for candidate in _module_files(module, str(from_file), self.root):
-            real = candidate.resolve()
-            if real not in self._initializing:
-                continue
-            ops = self._module_ops(candidate)
-            if ops is None or name not in ops:
-                continue
-            established = self._binding_at_suspension(real, name)
-            origin = real
-            break
-        if established is _UNBOUND or origin is None:
+        defining = {
+            candidate.resolve()
+            for candidate in _module_files(module, str(from_file), self.root)
+            if name in (self._module_ops(candidate) or {})
+        }
+        # Two files that define the name are as ambiguous here as in _lookup.
+        origin = defining.pop() if len(defining) == 1 else None
+        if origin is None or origin not in self._initializing:
+            return (None, True)
+        established = self._binding_at_suspension(origin, name)
+        if established is _UNBOUND:
             return (None, True)
         self._unwinding.add(key)
         try:

@@ -973,9 +973,6 @@ class ReplayTest(unittest.TestCase):
             + "    STATE = [\n"
             + '        migrations.AddField(model_name="post", name="note", field=None),\n'
             + "    ]\n"
-            + "    operations = [\n"
-            + "        migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
-            + "    ]\n"
             + "    if True:\n"
             + "        operations = [\n"
             + "            migrations.SeparateDatabaseAndState(state_operations=STATE),\n"
@@ -1140,6 +1137,21 @@ class ReplayTest(unittest.TestCase):
                 replayed,
             ),
             (
+                "two files define the captured class",
+                {
+                    "a.py": HEADER
+                    + "class Op(migrations.AddField):\n    pass\n"
+                    + "from .b import Other\n",
+                    "b.py": "from helpers.a import Op as Other\n",
+                    "c.py": "from helpers.a import Op\n",
+                    "helpers/__init__.py": "",
+                    "helpers/a.py": HEADER + "class Op(migrations.AddField):\n    pass\n",
+                },
+                "from helpers.c import Op\nfrom helpers.b import Other\n",
+                migration + f"    operations = [Other{add}]\n",
+                skipped,
+            ),
+            (
                 "qualified alias of a project class",
                 {
                     "custom_ops.py": HEADER
@@ -1209,6 +1221,7 @@ class ReplayTest(unittest.TestCase):
                 helpers.mkdir()
                 (helpers / "__init__.py").touch()
                 for name, text in files.items():
+                    (helpers / name).parent.mkdir(exist_ok=True)
                     (helpers / name).write_text(text, encoding="utf-8")
                 (self.migrations / "0002_note.py").write_text(
                     HEADER + imports + body, encoding="utf-8"
@@ -1533,7 +1546,7 @@ class ReplayTest(unittest.TestCase):
         self._write(
             "0001_initial.py",
             '        migrations.CreateModel(\n'
-            '            name="Post", fields=[("title", None), ("note", None)],\n'
+            '            name="Post", fields=[("title", None), ("note", None), ("old", None)],\n'
             "        ),\n",
         )
         (self.migrations / "0002_note.py").write_text(
@@ -1545,6 +1558,7 @@ class ReplayTest(unittest.TestCase):
             + "    if True:\n"
             + "        operations = [\n"
             + '            RemoveNote(model_name="post", name="note"),\n'
+            + '            RemoveNote(model_name="post", name="old"),\n'
             + "        ]\n"
             + "        FIRST = operations\n"
             + "    operations = [\n"
