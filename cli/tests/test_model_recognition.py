@@ -39,6 +39,13 @@ class Tree(MPTTModel):
     class MPTTMeta:
         level_attr = "depth"
 
+# file: core/base.py
+from polymorphic.models import PolymorphicModel as Poly
+
+# file: core/tags.py
+class WithoutSlug:
+    slug = None
+
 # file: api/mixins.py
 from rest_framework import serializers
 
@@ -138,12 +145,14 @@ class CheapLine(Line):
 
 # file: shop/models.py
 from core.mixins import AbstractHelper, UrlMixin
+from core.base import Poly
 from core.nodes import Tree
+from core.tags import WithoutSlug
 from django_softdelete.models import SoftDeleteModel
 from shop.abstract_models import *
 from shop.proxies import *
 from somewhere.installed import AuditMixin
-from taggit.models import TaggedItemBase
+from taggit.models import TagBase, TaggedItemBase
 from treebeard.mp_tree import MP_Node
 
 
@@ -177,6 +186,18 @@ class Page(MP_Node):
 
 class Category(Tree):
     pass
+
+
+class Item(Poly):
+    pass
+
+
+class Keyword(WithoutSlug, TagBase):
+    pass
+
+
+class ReverseKeyword(TagBase, WithoutSlug):
+    pass
 '''
 
 EXPECTED = '''
@@ -192,7 +213,10 @@ EXPECTED = '''
   "shop/models.py Trash": ["deleted_at", "restored_at", "transaction_id"],
   "shop/models.py Tagged": [],
   "shop/models.py Page": ["path", "depth", "numchild"],
-  "shop/models.py Category": ["lft", "rght", "tree_id", "depth"]
+  "shop/models.py Category": ["lft", "rght", "tree_id", "depth"],
+  "shop/models.py Item": ["polymorphic_ctype"],
+  "shop/models.py Keyword": ["name"],
+  "shop/models.py ReverseKeyword": ["name", "slug"]
 }
 '''
 

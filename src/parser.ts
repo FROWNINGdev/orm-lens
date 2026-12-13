@@ -1057,6 +1057,20 @@ function pickBase(candidates: ParsedModel[], model: ParsedModel): ParsedModel | 
   return candidates[0];
 }
 
+/** A class whose whole base chain is the project's own and reaches no model. */
+function isPlainClass(
+  model: ParsedModel,
+  finder: ModuleFinder | undefined,
+  seen: ReadonlySet<ParsedModel> = new Set()
+): boolean {
+  if (seen.has(model)) return true;
+  return model.baseClasses.every((base) => {
+    if (base === 'object') return true;
+    const parent = finder?.resolve(model.filePath, base);
+    return Boolean(parent && isPlainClass(parent, finder, new Set([...seen, model])));
+  });
+}
+
 /**
  * Fields `model` inherits from its **abstract** bases, parent-first.
  *
@@ -1084,6 +1098,7 @@ function abstractBasesFields(
   // django-mptt fills in options from bases after reading the child's own.
   const names = new Map([...(mpttNames.get(model) ?? []), ...treeNames]);
   const taken = new Set<string>();
+  const hiddenByMixins = new Set<string>();
   for (const base of model.baseClasses) {
     const tail = base.split('.').pop() ?? '';
     // Follow the import first: two apps can each have an abstract `Base`.
@@ -1094,15 +1109,24 @@ function abstractBasesFields(
     const parent = found ?? (modelRoot ? undefined : pickBase(byName.get(tail) ?? [], model));
     if (parent && stack.includes(identity(parent))) continue;
     let contributed: ParsedField[];
-    if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
+    if (
+      modelRoot === 'polymorphic.models.PolymorphicModel' ||
+      (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath)
+    ) {
       contributed = [{ ...POLYMORPHIC_CTYPE }];
     } else if (external) {
-      contributed = external.map((f) => ({ ...f }));
+      contributed = external
+        .filter((f) => f.inheritedFrom !== 'TagBase' || !hiddenByMixins.has(f.name))
+        .map((f) => ({ ...f }));
     } else if (!parent) {
       // `TimeStampedModel as Stamp`: the fields go by its real name.
       const name = modelRoot?.split('.').pop() ?? tail;
       contributed = (DJANGO_ABSTRACT_BASES.get(name) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
+      // A plain base listed first can hide a TagBase field (`slug = None`).
+      if (parent !== model && parent.removedFields && isPlainClass(parent, finder)) {
+        for (const name of parent.removedFields) hiddenByMixins.add(name);
+      }
       continue;
     } else {
       const hidden = new Set([...parent.fields.map((f) => f.name), ...(parent.removedFields ?? [])]);
