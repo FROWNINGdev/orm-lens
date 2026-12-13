@@ -1971,7 +1971,10 @@ def _abstract_bases_fields(
             root = resolver.model_root(model_path, base) if resolver is not None else None
             is_mptt_base = root == ("mptt.models", "MPTTModel")
             third_party = _THIRD_PARTY_BASE_FIELDS.get(root) if root else None
-            if not is_mptt_base and third_party is None:
+            if root is not None:
+                # ``TimeStampedModel as Stamp``: the fields go by its real name.
+                target = root[1]
+            else:
                 parent = _pick_base(by_name.get(target, []), model)
         elif parent is model or (
             parent.name == model.name and parent.file_path == model.file_path
@@ -2308,10 +2311,12 @@ def _resolve_and_filter(
     for m in all_defs:
         found = parents[id(m)] = set()
         for base in m.base_classes:
-            parent = resolver.resolve(Path(m.file_path), base) if resolver is not None else None
+            known, parent = (
+                resolver.lookup(Path(m.file_path), base) if resolver is not None else (False, None)
+            )
             if parent is not None:
                 found.add(identity(parent))
-            else:
+            elif not known:
                 # The import leads nowhere the scanner can follow, or to more
                 # than one place. A class of that name is the best guess left.
                 found.update(

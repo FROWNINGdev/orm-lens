@@ -94,7 +94,11 @@ const NON_MODEL_TAIL =
 const MODEL_ROOT_TAIL =
   /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/;
 
-export function looksLikeModel(baseClasses: string[]): boolean {
+export function looksLikeModel(
+  baseClasses: string[],
+  isWorkspaceDefined: (base: string) => boolean = () => false,
+  isModelRoot: (base: string) => boolean = () => false
+): boolean {
   // An excluded name only beats the Mixin / Abstract* guesses; it must not
   // beat a real model base such as models.Model.
   const excluded = baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''));
@@ -103,17 +107,21 @@ export function looksLikeModel(baseClasses: string[]): boolean {
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      MODEL_ROOT_TAIL.test(tail)
+      MODEL_ROOT_TAIL.test(tail) ||
+      isModelRoot(b)
     ) {
       return true;
     }
-    if (!excluded && (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail))) return true;
+    // The name is only a guess for a base the scan cannot read. One defined in
+    // the workspace is judged by its own bases.
+    const guess = /^Abstract[A-Z]/.test(tail) || tail.endsWith('Mixin');
+    if (guess && !excluded && !isWorkspaceDefined(b)) return true;
   }
   return false;
 }
 
 const CLASS_RE =
-  /^class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])?\s*\(([^)]*)\)\s*:/;
+  /^class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])?\s*(?:\(([^)]*)\))?\s*:/;
 const CLASS_START_RE =
   /^class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])?\s*\(/;
 
@@ -349,7 +357,8 @@ function buildBodyRegexes(indent: number) {
     REMOVED_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*(?:None|(?:typing\\.)?cast\\([^()]*,\\s*None\\))\\s*(?:#.*)?$`
     ),
-    META_START_RE: new RegExp(`^${w}class\\s+Meta\\s*(?:\\([^)]*\\))?\\s*:`),
+    META_START_RE: new RegExp(`^${w}class\\s+(MPTT)?Meta\\s*(?:\\([^)]*\\))?\\s*:`),
+    METHOD_RE: new RegExp(`^${w}(?:async\\s+)?def\\s+(\\w+)`),
     // For the body of `class Meta`, at its own indent.
     META_ITEM_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(.+?)\\s*(#.*)?$`
@@ -594,6 +603,28 @@ const customFields = new WeakMap<ParsedModel, ParsedField[]>();
 
 const polymorphicBases = new WeakMap<ParsedModel, ReadonlySet<string>>();
 
+/** Column names set in `class MPTTMeta`; null when the value is not a name. */
+const mpttNames = new WeakMap<ParsedModel, ReadonlyMap<string, string | null>>();
+
+const MPTT_FIELD_DEFAULTS = new Map([
+  ['left_attr', 'lft'],
+  ['right_attr', 'rght'],
+  ['tree_id_attr', 'tree_id'],
+  ['level_attr', 'level'],
+]);
+
+/** Tree columns django-mptt adds. Mirrors `_django_mptt_fields` in the CLI. */
+function mpttFields(names: ReadonlyMap<string, string | null>): ParsedField[] {
+  const out: ParsedField[] = [];
+  for (const [option, fallback] of MPTT_FIELD_DEFAULTS) {
+    const name = names.has(option) ? names.get(option) : fallback;
+    if (!name) continue;
+    const args = option === 'tree_id_attr' ? 'editable=False, db_index=True' : 'editable=False';
+    out.push(djangoField(name, 'PositiveIntegerField', args, 'MPTTModel'));
+  }
+  return out;
+}
+
 function isPolymorphicImport(base: string, imports: Map<string, ImportTarget>): boolean {
   const [head, ...tail] = base.split('.');
   const target = imports.get(head);
@@ -660,7 +691,9 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       continue;
     }
     const modelName = classMatch[1];
-    const baseClasses = classMatch[2]
+    // A class without bases is never a model, but it is the project's own:
+    // subclasses of `class UrlMixin:` must not be taken for models.
+    const baseClasses = (classMatch[2] ?? '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -690,6 +723,7 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       CUSTOM_FIELD_RE,
       WRAPPED_FIELD_RE,
       META_START_RE,
+      METHOD_RE,
     } = buildBodyRegexes(indent);
 
     let j = classHeaderEnd + 1;
@@ -734,14 +768,21 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
           const metaLine = lines[k];
           if (metaLine.length && !META_BODY_RE.test(metaLine) && metaLine.trim().length > 0) break;
           const m = metaLine.match(META_ITEM_RE);
-          if (m) {
+          if (m && !metaStart[1]) {
             model.meta[m[1]] = m[2].trim();
+          } else if (m && MPTT_FIELD_DEFAULTS.has(m[1])) {
+            const name = m[2].trim().match(/^(["'])(\w+)\1$/)?.[2] ?? null;
+            mpttNames.set(model, new Map([...(mpttNames.get(model) ?? []), [m[1], name]]));
           }
           k++;
         }
         j = k;
         continue;
       }
+
+      // A method or property of that name hides an inherited field too.
+      const method = innerLine.match(METHOD_RE);
+      if (method) (model.removedFields ??= []).push(method[1]);
 
       const removed = innerLine.match(REMOVED_RE);
       if (removed) {
@@ -927,6 +968,109 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
   ],
 ]);
 
+const TREE_NODE_PARENT: ParsedField = {
+  name: 'parent',
+  type: 'ForeignKey',
+  args: '"self", blank=True, null=True, on_delete=models.CASCADE, related_name="children"',
+  isRelation: true,
+  lineNumber: 0,
+  relatedModel: 'self',
+  relationKind: 'ForeignKey',
+  relatedName: 'children',
+  onDelete: 'CASCADE',
+  inheritedFrom: 'TreeNode',
+};
+
+/**
+ * Model bases from packages the scan never reads, with the columns they add.
+ * Mirrors `_THIRD_PARTY_MODEL_ROOTS` and `_THIRD_PARTY_BASE_FIELDS` in
+ * cli/orm_lens/parser.py.
+ */
+const THIRD_PARTY_BASES = new Map<string, readonly ParsedField[]>([
+  ['solo.models.SingletonModel', []],
+  ['taggit.models.ItemBase', []],
+  ['taggit.models.TaggedItemBase', []],
+  ['taggit.models.GenericTaggedItemBase', []],
+  [
+    'taggit.models.TagBase',
+    [
+      djangoField('name', 'CharField', 'max_length=100, unique=True', 'TagBase'),
+      djangoField('slug', 'SlugField', 'max_length=100, unique=True, allow_unicode=True', 'TagBase'),
+    ],
+  ],
+  ['tree_queries.models.TreeNode', [TREE_NODE_PARENT]],
+  ['treebeard.al_tree.AL_Node', []],
+  [
+    'treebeard.mp_tree.MP_Node',
+    [
+      djangoField('path', 'CharField', 'max_length=255, unique=True', 'MP_Node'),
+      djangoField('depth', 'PositiveIntegerField', '', 'MP_Node'),
+      djangoField('numchild', 'PositiveIntegerField', 'default=0', 'MP_Node'),
+    ],
+  ],
+  [
+    'treebeard.ns_tree.NS_Node',
+    ['lft', 'rgt', 'tree_id', 'depth'].map((name) =>
+      djangoField(name, 'PositiveIntegerField', 'db_index=True', 'NS_Node')
+    ),
+  ],
+  [
+    'django_softdelete.models.SoftDeleteModel',
+    [
+      djangoField('deleted_at', 'DateTimeField', 'blank=True, null=True', 'SoftDeleteModel'),
+      djangoField('restored_at', 'DateTimeField', 'blank=True, null=True', 'SoftDeleteModel'),
+      djangoField('transaction_id', 'UUIDField', 'blank=True, null=True', 'SoftDeleteModel'),
+    ],
+  ],
+  [
+    'rest_framework_api_key.models.AbstractAPIKey',
+    [
+      djangoField('id', 'CharField', 'max_length=150, unique=True, primary_key=True, editable=False', 'AbstractAPIKey'),
+      djangoField('prefix', 'CharField', 'max_length=8, unique=True, editable=False', 'AbstractAPIKey'),
+      djangoField('hashed_key', 'CharField', 'max_length=150, editable=False', 'AbstractAPIKey'),
+      djangoField('created', 'DateTimeField', 'auto_now_add=True, db_index=True', 'AbstractAPIKey'),
+      djangoField('name', 'CharField', 'max_length=50, blank=False, default=None', 'AbstractAPIKey'),
+      djangoField('revoked', 'BooleanField', 'blank=True, default=False', 'AbstractAPIKey'),
+      djangoField('expiry_date', 'DateTimeField', 'blank=True, null=True', 'AbstractAPIKey'),
+    ],
+  ],
+]);
+
+const identity = (m: ParsedModel) => `${m.filePath}\0${m.name}`;
+
+/**
+ * Which of several same-named classes a base means: the one in the model's own
+ * directory, then in its package, then in its app, then the first. Mirrors
+ * `_pick_base` in cli/orm_lens/parser.py.
+ */
+function pickBase(candidates: ParsedModel[], model: ParsedModel): ParsedModel | undefined {
+  if (candidates.length < 2) return candidates[0];
+  const packageDir = (file: string) => {
+    const dir = path.dirname(file);
+    return path.basename(dir) === 'models' ? path.dirname(dir) : dir;
+  };
+  for (const dirOf of [path.dirname, packageDir, (file: string) => appDirFor(file).dir]) {
+    const here = dirOf(model.filePath);
+    const near = candidates.find((c) => dirOf(c.filePath) === here);
+    if (near) return near;
+  }
+  return candidates[0];
+}
+
+/** A class whose whole base chain is the project's own and reaches no model. */
+function isPlainClass(
+  model: ParsedModel,
+  finder: ModuleFinder | undefined,
+  seen: ReadonlySet<ParsedModel> = new Set()
+): boolean {
+  if (seen.has(model)) return true;
+  return model.baseClasses.every((base) => {
+    if (base === 'object') return true;
+    const parent = finder?.resolve(model.filePath, base);
+    return Boolean(parent && isPlainClass(parent, finder, new Set([...seen, model])));
+  });
+}
+
 /**
  * Fields `model` inherits from its **abstract** bases, parent-first.
  *
@@ -945,26 +1089,51 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
  */
 function abstractBasesFields(
   model: ParsedModel,
-  byName: Map<string, ParsedModel>,
-  stack: readonly string[] = []
+  byName: Map<string, ParsedModel[]>,
+  finder?: ModuleFinder,
+  stack: readonly string[] = [],
+  treeNames: ReadonlyMap<string, string | null> = new Map()
 ): ParsedField[] {
   const out: ParsedField[] = [];
+  // django-mptt fills in options from bases after reading the child's own.
+  const names = new Map([...(mpttNames.get(model) ?? []), ...treeNames]);
   const taken = new Set<string>();
+  const hiddenByMixins = new Set<string>();
   for (const base of model.baseClasses) {
     const tail = base.split('.').pop() ?? '';
-    if (stack.includes(tail)) continue;
-    const parent = byName.get(tail);
+    // Follow the import first: two apps can each have an abstract `Base`.
+    const found = finder?.resolve(model.filePath, base);
+    const modelRoot = found ? null : finder?.modelRoot(model.filePath, base);
+    const external =
+      modelRoot === 'mptt.models.MPTTModel' ? mpttFields(names) : THIRD_PARTY_BASES.get(modelRoot ?? '');
+    const parent = found ?? (modelRoot ? undefined : pickBase(byName.get(tail) ?? [], model));
+    if (parent && stack.includes(identity(parent))) continue;
     let contributed: ParsedField[];
-    if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
+    if (
+      modelRoot === 'polymorphic.models.PolymorphicModel' ||
+      (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath)
+    ) {
       contributed = [{ ...POLYMORPHIC_CTYPE }];
+    } else if (external) {
+      contributed = external
+        .filter((f) => f.inheritedFrom !== 'TagBase' || !hiddenByMixins.has(f.name))
+        .map((f) => ({ ...f }));
     } else if (!parent) {
-      contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
+      // `TimeStampedModel as Stamp`: the fields go by its real name.
+      const name = modelRoot?.split('.').pop() ?? tail;
+      contributed = (DJANGO_ABSTRACT_BASES.get(name) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
+      // A plain base listed first can hide a TagBase field (`slug = None`).
+      if (parent !== model && parent.removedFields && isPlainClass(parent, finder)) {
+        for (const name of parent.removedFields) hiddenByMixins.add(name);
+      }
       continue;
     } else {
       const hidden = new Set([...parent.fields.map((f) => f.name), ...(parent.removedFields ?? [])]);
       contributed = [
-        ...abstractBasesFields(parent, byName, [...stack, tail]).filter((f) => !hidden.has(f.name)),
+        ...abstractBasesFields(parent, byName, finder, [...stack, identity(model)], names).filter(
+          (f) => !hidden.has(f.name)
+        ),
         ...parent.fields.map((f) => ({
           ...f,
           inheritedFrom: f.inheritedFrom ?? parent.name,
@@ -988,16 +1157,17 @@ function abstractBasesFields(
  * field the class declares itself shadows the inherited one of the same name,
  * exactly as an override does in Django.
  */
-function attachInheritedFields(allDefs: ParsedModel[]): void {
-  const byName = new Map<string, ParsedModel>();
+function attachInheritedFields(allDefs: ParsedModel[], finder?: ModuleFinder): void {
+  // Only for bases whose import leads nowhere.
+  const byName = new Map<string, ParsedModel[]>();
   for (const m of allDefs) {
-    // First definition wins when two files declare the same class name; the
-    // parser has no import graph to disambiguate with.
-    if (!byName.has(m.name)) byName.set(m.name, m);
+    const named = byName.get(m.name);
+    if (named) named.push(m);
+    else byName.set(m.name, [m]);
   }
   for (const m of allDefs) {
     const own = new Set([...m.fields.map((f) => f.name), ...(m.removedFields ?? [])]);
-    m.inheritedFields = abstractBasesFields(m, byName).filter((f) => !own.has(f.name));
+    m.inheritedFields = abstractBasesFields(m, byName, finder).filter((f) => !own.has(f.name));
   }
 }
 
@@ -1038,16 +1208,17 @@ function mayBeModel(
  * locally. Mirrors `_resolve_and_filter` in cli/orm_lens/parser.py; the
  * two must stay in step or the sidebar and the CLI disagree about a schema.
  */
-export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
-  attachInheritedFields(allDefs);
+export function resolveAndFilter(allDefs: ParsedModel[], finder?: ModuleFinder): ParsedModel[] {
+  attachInheritedFields(allDefs, finder);
   // Classes are told apart by file and name, so `class Book(TestCase)` is not a
   // model because some other file has a `Book` that is (#379).
-  const identity = (m: ParsedModel) => `${m.filePath}\0${m.name}`;
   const byName = new Map<string, ParsedModel[]>();
   for (const m of allDefs) byName.set(m.name, [...(byName.get(m.name) ?? []), m]);
-  // A class in the same file wins. Otherwise every class of that name counts:
-  // there is no import graph here to pick one.
+  // The import decides which class a base is. When it leads nowhere, a class
+  // in the same file wins, then every class of that name counts.
   const parentsOf = (m: ParsedModel, base: string): ParsedModel[] => {
+    const found = finder?.resolve(m.filePath, base);
+    if (found) return [found];
     const named = (byName.get(base.split('.').pop() ?? '') ?? []).filter((d) => d !== m);
     const local = base.includes('.') ? [] : named.filter((d) => d.filePath === m.filePath);
     return local.length ? local : named;
@@ -1056,7 +1227,14 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
     allDefs
       .filter(
         (m) =>
-          looksLikeModel(m.baseClasses) ||
+          looksLikeModel(
+            m.baseClasses,
+            (b) =>
+              finder
+                ? finder.resolve(m.filePath, b) !== null
+                : parentsOf(m, b).some((p) => p.filePath === m.filePath),
+            (b) => Boolean(finder?.modelRoot(m.filePath, b))
+          ) ||
           polymorphicBases.has(m) ||
           m.baseClasses.some((b) =>
             parentsOf(m, b).some((p) => isAbstract(p) && mayBeModel(p, parentsOf))
@@ -1098,7 +1276,7 @@ export function parseModelsFile(filePath: string, content: string): ParsedModel[
   const finder = moduleFinder([path.dirname(only)], (_, file) => file !== only);
   finder.add(only, defs, content);
   resolveCustomFields(defs, finder);
-  return resolveAndFilter(defs);
+  return resolveAndFilter(defs, finder);
 }
 
 function isAppDir(dir: string): boolean {
@@ -1332,6 +1510,14 @@ function withoutStrings(content: string): string {
   return lines.map((line, i) => (inside.has(i) ? '' : line)).join('\n');
 }
 
+/** `Benefit = get_model("offer", "Benefit")` at module level. Mirrors `_GET_MODEL_RE`. */
+const GET_MODEL_RE =
+  /^(\w+)[ \t]*=[ \t]*(?:[\w.]+\.)?get_model\(\s*(["'])(\w+)\2\s*,\s*(["'])(\w+)\4\s*,?\s*\)/gm;
+const APP_LABEL_RE = /^[ \t]+label[ \t]*(?::[^=\n]+)?=[ \t]*(["'])(\w+)\1/gm;
+const STAR_IMPORT_RE = /^[ \t]*from[ \t]+(\.+[\w.]*|[\w.]+)[ \t]+import[ \t]+\*/gm;
+const MODEL_ROOT =
+  /^(?:django\.db\.models(?:\.base)?|(?:model_utils|polymorphic|mptt)\.models)\.(?:Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/;
+
 type ModuleFinder = ReturnType<typeof moduleFinder>;
 
 /** Finds class definitions by following a file's imports. Each module is read once. */
@@ -1344,13 +1530,40 @@ function moduleFinder(
     resolvedRoots
       .filter((r) => isInside(path.dirname(file), r))
       .sort((a, b) => b.length - a.length)[0];
-  type Entry = { defs: Map<string, ParsedModel>; imports: Map<string, ImportTarget> };
+  type Entry = {
+    defs: Map<string, ParsedModel>;
+    imports: Map<string, ImportTarget>;
+    modelRefs: Map<string, string>;
+  };
   const loaded = new Map<string, Entry | null>();
+  const byLabel = new Map<string, ParsedModel>();
+  const appLabels = new Map<string, string>();
+
+  /** The app's label: the one `apps.py` sets, or the directory name. */
+  const appLabel = (file: string): string => {
+    const { dir, name } = appDirFor(file);
+    let label = appLabels.get(dir);
+    if (label === undefined) {
+      let config = '';
+      try {
+        config = fs.readFileSync(path.join(dir, 'apps.py'), 'utf-8');
+      } catch {
+        // No apps.py.
+      }
+      // With two different labels it is not clear which config is in use.
+      const set = new Set(Array.from(config.matchAll(APP_LABEL_RE), (m) => m[2]));
+      label = set.size === 1 ? [...set][0] : name;
+      appLabels.set(dir, label);
+    }
+    return label;
+  };
 
   const add = (file: string, found: ParsedModel[], content: string): Entry => {
     const defs = new Map<string, ParsedModel>();
     for (const d of found) if (!defs.has(d.name)) defs.set(d.name, d);
-    const entry = { defs, imports: parseImports(withoutStrings(content)) };
+    const modelRefs = new Map<string, string>();
+    for (const m of content.matchAll(GET_MODEL_RE)) modelRefs.set(m[1], `${m[3]}.${m[5].toLowerCase()}`);
+    const entry = { defs, imports: parseImports(withoutStrings(content)), modelRefs };
     loaded.set(file, entry);
     return entry;
   };
@@ -1374,34 +1587,88 @@ function moduleFinder(
     }
   };
 
+  /** The module and name `base` is imported from, or null for a local name. */
+  const imported = (entry: Entry, base: string): { module: string; name: string } | null => {
+    const qual = base.split('.');
+    const name = qual.pop()!;
+    const head = entry.imports.get(qual[0] ?? name);
+    if (!qual.length) return head?.name ? { module: head.module, name: head.name } : null;
+    let module = qual[0];
+    if (head) module = head.name === null ? head.module : joinModule(head.module, head.name);
+    for (const part of qual.slice(1)) module = joinModule(module, part);
+    return { module, name };
+  };
+
   const find = (file: string, base: string, root: string, hops: number): ParsedModel | null => {
     const entry = load(file, root);
     if (!entry || hops > MAX_IMPORT_HOPS) return null;
-    const qual = base.split('.');
-    let name = qual.pop()!;
-    let module: string;
-    if (!qual.length) {
-      const own = entry.defs.get(name);
-      if (own) return own;
-      const target = entry.imports.get(name);
-      if (!target || target.name === null) return null;
-      module = target.module;
-      name = target.name;
-    } else {
-      const head = entry.imports.get(qual[0]);
-      if (!head) module = qual[0];
-      else if (head.name === null) module = head.module;
-      else module = joinModule(head.module, head.name);
-      for (const part of qual.slice(1)) module = joinModule(module, part);
-    }
-    for (const candidate of moduleFiles(module, file, root)) {
-      const found = find(candidate, name, root, hops + 1);
+    const own = entry.defs.get(base);
+    if (own) return own;
+    const ref = entry.modelRefs.get(base);
+    if (ref) return byLabel.get(ref) ?? null;
+    const target = imported(entry, base);
+    if (!target) return null;
+    for (const candidate of moduleFiles(target.module, file, root)) {
+      const found = find(candidate, target.name, root, hops + 1);
       if (found) return found;
     }
     return null;
   };
 
-  return { rootOf, add, load, find };
+  const rootName = (file: string, base: string, root: string, hops: number): string | null => {
+    const entry = load(file, root);
+    if (!entry || hops > MAX_IMPORT_HOPS || entry.defs.has(base)) return null;
+    const target = imported(entry, base);
+    if (!target) return null;
+    const qualified = `${target.module}.${target.name}`;
+    if (THIRD_PARTY_BASES.has(qualified) || MODEL_ROOT.test(qualified)) return qualified;
+    for (const candidate of moduleFiles(target.module, file, root)) {
+      const found = rootName(candidate, target.name, root, hops + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  // Every base is asked about several times during one scan.
+  const cached = <T>(search: (file: string, base: string, root: string, hops: number) => T | null) => {
+    const answers = new Map<string, T | null>();
+    const ask = (filePath: string, base: string): T | null => {
+      const file = path.resolve(filePath);
+      const key = `${file}\0${base}`;
+      let answer = answers.get(key);
+      if (answer === undefined) {
+        const root = rootOf(file);
+        answer = root ? search(file, base, root, 0) : null;
+        answers.set(key, answer);
+      }
+      return answer;
+    };
+    return { ask, clear: () => answers.clear() };
+  };
+  const classes = cached(find);
+
+  /** Lets `Benefit = get_model("offer", "Benefit")` resolve to one of `models`. */
+  const indexModels = (models: ParsedModel[]): void => {
+    for (const m of models) {
+      if (isAbstract(m)) continue;
+      const own = m.meta.app_label?.match(/^(["'])(\w+)\1$/)?.[2];
+      const label = `${own ?? appLabel(m.filePath)}.${m.name.toLowerCase()}`;
+      if (!byLabel.has(label)) byLabel.set(label, m);
+    }
+    classes.clear();
+  };
+
+  return {
+    rootOf,
+    add,
+    load,
+    find,
+    indexModels,
+    /** The workspace class `base` means in `filePath`. */
+    resolve: classes.ask,
+    /** `module.Name` of the Django or third-party model `base` means. */
+    modelRoot: cached(rootName).ask,
+  };
 }
 
 /**
@@ -1489,25 +1756,52 @@ export function pullImportedBases(
   isExcluded: (relPosix: string) => boolean = () => false,
   finder = moduleFinder(roots, isExcluded)
 ): ParsedModel[] {
-  const { rootOf, find } = finder;
-  const known = new Set(allDefs.map((m) => m.name));
-  const queue: Array<[string, string]> = [];
-  for (const m of allDefs) for (const b of m.baseClasses) queue.push([m.filePath, b]);
-  const asked = new Set<string>();
+  // The same class name can live in several apps, so a class is known by its
+  // file too.
+  const known = new Set(allDefs.map((m) => `${path.resolve(m.filePath)}\0${m.name}`));
+  const queue = [...allDefs];
   const pulled: ParsedModel[] = [];
   while (queue.length) {
-    const [filePath, base] = queue.pop()!;
-    const key = `${filePath}\0${base}`;
-    if (known.has(base.split('.').pop() ?? '') || asked.has(key)) continue;
-    asked.add(key);
+    const model = queue.pop()!;
+    for (const base of model.baseClasses) {
+      const found = finder.resolve(model.filePath, base);
+      if (!found || known.has(identity(found))) continue;
+      known.add(identity(found));
+      pulled.push(found);
+      queue.push(found);
+    }
+  }
+  return pulled;
+}
+
+/**
+ * Classes of the modules a models file star-imports. `offer/models.py` runs
+ * `from .benefits import *`, so Django registers the models `benefits.py`
+ * defines too. Mirrors `_pull_star_imported_defs` in cli/orm_lens/parser.py.
+ */
+function pullStarImports(
+  sources: ReadonlyMap<string, string>,
+  allDefs: ParsedModel[],
+  finder: ModuleFinder
+): ParsedModel[] {
+  const known = new Set(allDefs.map((m) => `${path.resolve(m.filePath)}\0${m.name}`));
+  const pulled: ParsedModel[] = [];
+  for (const [filePath, content] of sources) {
     const file = path.resolve(filePath);
-    const root = rootOf(file);
+    const root = finder.rootOf(file);
     if (!root) continue;
-    const found = find(file, base, root, 0);
-    if (!found || known.has(found.name)) continue;
-    known.add(found.name);
-    pulled.push(found);
-    for (const b of found.baseClasses) queue.push([found.filePath, b]);
+    for (const star of withoutStrings(content).matchAll(STAR_IMPORT_RE)) {
+      for (const candidate of moduleFiles(star[1], file, root)) {
+        const entry = finder.load(candidate, root);
+        if (!entry) continue;
+        for (const found of entry.defs.values()) {
+          if (known.has(identity(found))) continue;
+          known.add(identity(found));
+          pulled.push(found);
+        }
+        break;
+      }
+    }
   }
   return pulled;
 }
@@ -1577,6 +1871,10 @@ export async function scanWorkspace(
   // its abstract bases in `core/models.py` — the usual place to put them —
   // lost every model that inherits from one. Collect every definition first,
   // resolve the union once, then group what survives by app.
+  const roots = folders.filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
+  const isExcluded = excludeMatcher(excludeGlobs);
+  const finder = moduleFinder(roots, isExcluded);
+  const sources = new Map<string, string>();
   const allDefs: ParsedModel[] = [];
   for (const uri of uris) {
     let content: string;
@@ -1587,18 +1885,22 @@ export async function scanWorkspace(
       continue;
     }
     try {
-      allDefs.push(...collectDefs(uri.fsPath, content));
+      const defs = collectDefs(uri.fsPath, content);
+      allDefs.push(...defs);
+      finder.add(path.resolve(uri.fsPath), defs, content);
+      sources.set(uri.fsPath, content);
     } catch (err) {
       console.error(`orm-lens: parser error in ${uri.fsPath}`, err);
     }
   }
-  const roots = folders.filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
-  const isExcluded = excludeMatcher(excludeGlobs);
-  const finder = moduleFinder(roots, isExcluded);
+  allDefs.push(...pullStarImports(sources, allDefs, finder));
+  finder.indexModels(allDefs);
   allDefs.push(...pullImportedBases(allDefs, roots, isExcluded, finder));
+  // A base found through an ordinary import can be a `get_model` target.
+  finder.indexModels(allDefs);
   resolveCustomFields(allDefs, finder);
 
-  for (const model of resolveAndFilter(allDefs)) {
+  for (const model of resolveAndFilter(allDefs, finder)) {
     const { dir: appDir, name: appName } = appDirFor(model.filePath);
     let app = appMap.get(appDir);
     if (!app) {

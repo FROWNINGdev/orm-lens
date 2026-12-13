@@ -121,6 +121,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The extension and the CLI list the same models.** The extension took a
+  class for a model because a base was called `*Mixin` or `Abstract*`, even
+  when that base was a plain class in the project: QuerySets, views, test cases
+  and helpers showed up in the sidebar. It also missed models built on
+  django-taggit, treebeard, tree-queries, django-softdelete and similar
+  packages, proxies of a `get_model()` result, and columns that django-mptt
+  adds. On 21 open-source projects both now find the same models. A property
+  or method that replaces an inherited field hides it in the extension too.
+
+- **A serializer is not listed as a model because of a namesake.** When an
+  import led to a class that is not a model, the CLI still looked for a model
+  of the same name elsewhere in the project (netbox: three serializers).
+
 - **Fields passed through a function.** `name =
   deprecate_field(models.CharField(...))` and PostHog's
   `field_access_control(models.BooleanField(...), "project", "admin")` were
