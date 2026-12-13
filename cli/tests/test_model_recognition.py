@@ -90,10 +90,46 @@ class AbstractLine(models.Model):
     class Meta:
         abstract = True
 
+# file: billing/apps.py
+from django.apps import AppConfig
+
+
+class BillingConfig(AppConfig):
+    name = "billing"
+    label = "invoices"
+
+# file: billing/records.py
+from django.db import models
+from model_utils.models import TimeStampedModel as Stamp
+
+
+class Invoice(Stamp):
+    pass
+
+
+class Receipt(models.Model):
+    class Meta:
+        app_label = "archive"
+
+# file: billing/models.py
+from billing.records import *
+
 # file: shop/proxies.py
 from django.apps import apps
 
 Line = apps.get_model("shop", "Line")
+Invoice = apps.get_model("invoices", "Invoice")
+Receipt = apps.get_model("archive", "Receipt")
+
+
+class PaidInvoice(Invoice):
+    class Meta:
+        proxy = True
+
+
+class OldReceipt(Receipt):
+    class Meta:
+        proxy = True
 
 
 class CheapLine(Line):
@@ -146,6 +182,10 @@ class Category(Tree):
 EXPECTED = '''
 {
   "users/models.py User": ["groups", "user_permissions"],
+  "billing/records.py Invoice": ["created", "modified"],
+  "billing/records.py Receipt": [],
+  "shop/proxies.py PaidInvoice": [],
+  "shop/proxies.py OldReceipt": [],
   "shop/proxies.py CheapLine": [],
   "shop/models.py Line": ["price"],
   "shop/models.py Audited": [],

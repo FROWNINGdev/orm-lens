@@ -1091,7 +1091,7 @@ function abstractBasesFields(
     const modelRoot = found ? null : finder?.modelRoot(model.filePath, base);
     const external =
       modelRoot === 'mptt.models.MPTTModel' ? mpttFields(names) : THIRD_PARTY_BASES.get(modelRoot ?? '');
-    const parent = found ?? pickBase(byName.get(tail) ?? [], model);
+    const parent = found ?? (modelRoot ? undefined : pickBase(byName.get(tail) ?? [], model));
     if (parent && stack.includes(identity(parent))) continue;
     let contributed: ParsedField[];
     if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
@@ -1099,7 +1099,9 @@ function abstractBasesFields(
     } else if (external) {
       contributed = external.map((f) => ({ ...f }));
     } else if (!parent) {
-      contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
+      // `TimeStampedModel as Stamp`: the fields go by its real name.
+      const name = modelRoot?.split('.').pop() ?? tail;
+      contributed = (DJANGO_ABSTRACT_BASES.get(name) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
       continue;
     } else {
@@ -1487,6 +1489,7 @@ function withoutStrings(content: string): string {
 /** `Benefit = get_model("offer", "Benefit")` at module level. Mirrors `_GET_MODEL_RE`. */
 const GET_MODEL_RE =
   /^(\w+)[ \t]*=[ \t]*(?:[\w.]+\.)?get_model\(\s*(["'])(\w+)\2\s*,\s*(["'])(\w+)\4\s*,?\s*\)/gm;
+const APP_LABEL_RE = /^[ \t]+label[ \t]*(?::[^=\n]+)?=[ \t]*(["'])(\w+)\1/gm;
 const STAR_IMPORT_RE = /^[ \t]*from[ \t]+(\.+[\w.]*|[\w.]+)[ \t]+import[ \t]+\*/gm;
 const MODEL_ROOT =
   /^(?:django\.db\.models(?:\.base)?|(?:model_utils|polymorphic|mptt)\.models)\.(?:Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/;
@@ -1510,6 +1513,26 @@ function moduleFinder(
   };
   const loaded = new Map<string, Entry | null>();
   const byLabel = new Map<string, ParsedModel>();
+  const appLabels = new Map<string, string>();
+
+  /** The app's label: the one `apps.py` sets, or the directory name. */
+  const appLabel = (file: string): string => {
+    const { dir, name } = appDirFor(file);
+    let label = appLabels.get(dir);
+    if (label === undefined) {
+      let config = '';
+      try {
+        config = fs.readFileSync(path.join(dir, 'apps.py'), 'utf-8');
+      } catch {
+        // No apps.py.
+      }
+      // With two different labels it is not clear which config is in use.
+      const set = new Set(Array.from(config.matchAll(APP_LABEL_RE), (m) => m[2]));
+      label = set.size === 1 ? [...set][0] : name;
+      appLabels.set(dir, label);
+    }
+    return label;
+  };
 
   const add = (file: string, found: ParsedModel[], content: string): Entry => {
     const defs = new Map<string, ParsedModel>();
@@ -1603,8 +1626,10 @@ function moduleFinder(
   /** Lets `Benefit = get_model("offer", "Benefit")` resolve to one of `models`. */
   const indexModels = (models: ParsedModel[]): void => {
     for (const m of models) {
-      const label = `${appDirFor(m.filePath).name}.${m.name.toLowerCase()}`;
-      if (!isAbstract(m) && !byLabel.has(label)) byLabel.set(label, m);
+      if (isAbstract(m)) continue;
+      const own = m.meta.app_label?.match(/^(["'])(\w+)\1$/)?.[2];
+      const label = `${own ?? appLabel(m.filePath)}.${m.name.toLowerCase()}`;
+      if (!byLabel.has(label)) byLabel.set(label, m);
     }
     classes.clear();
   };
@@ -1844,9 +1869,11 @@ export async function scanWorkspace(
       console.error(`orm-lens: parser error in ${uri.fsPath}`, err);
     }
   }
-  finder.indexModels(allDefs);
   allDefs.push(...pullStarImports(sources, allDefs, finder));
+  finder.indexModels(allDefs);
   allDefs.push(...pullImportedBases(allDefs, roots, isExcluded, finder));
+  // A base found through an ordinary import can be a `get_model` target.
+  finder.indexModels(allDefs);
   resolveCustomFields(allDefs, finder);
 
   for (const model of resolveAndFilter(allDefs, finder)) {

@@ -1971,7 +1971,10 @@ def _abstract_bases_fields(
             root = resolver.model_root(model_path, base) if resolver is not None else None
             is_mptt_base = root == ("mptt.models", "MPTTModel")
             third_party = _THIRD_PARTY_BASE_FIELDS.get(root) if root else None
-            if not is_mptt_base and third_party is None:
+            if root is not None:
+                # ``TimeStampedModel as Stamp``: the fields go by its real name.
+                target = root[1]
+            else:
                 parent = _pick_base(by_name.get(target, []), model)
         elif parent is model or (
             parent.name == model.name and parent.file_path == model.file_path
