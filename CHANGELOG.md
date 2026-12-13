@@ -131,6 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   showed 13 of django-oscar's models; it now shows 87. In the CLI their
   `class Meta` was ignored, so an abstract base inside `if` was listed as a
   table and `ordering`, `indexes` or `unique_together` were lost.
+
 - **`drift` resolves an operation name the way Python does.** A call is read
   with the names bound where it is written: a helper class later replaced by a
   function, an import that replaces a local class, an import inside `if True:`,
