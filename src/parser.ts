@@ -313,7 +313,6 @@ function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<st
 
 function buildBodyRegexes(indent: number) {
   const w = `\\s{${indent}}`;
-  const w2 = `\\s{${indent * 2}}`;
   // `(?:\\s*:[^=]+)?` — optional PEP-526 type annotation between the field
   // name and `=`, e.g. `jti: CharField[str] = models.CharField(...)`.
   // `[^=]+` is safe because `=` never appears inside a type expression
@@ -340,16 +339,22 @@ function buildBodyRegexes(indent: number) {
     CUSTOM_FIELD_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*((?:[A-Za-z_]\\w*\\.)*[A-Z]\\w*)(?<!Manager)(?<!QuerySet)\\s*\\(`
     ),
+    // `name = deprecate_field(models.CharField(...))`: a function that takes
+    // the field and gives it back.
+    WRAPPED_FIELD_RE: new RegExp(
+      `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(?:[A-Za-z_]\\w*\\.)*[a-z_]\\w*\\s*\\(`
+    ),
     // `a = None`, chained `a = b = None` or `a = cast(Any, None)`;
     // group 1 holds the targets.
     REMOVED_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*(?:None|(?:typing\\.)?cast\\([^()]*,\\s*None\\))\\s*(?:#.*)?$`
     ),
     META_START_RE: new RegExp(`^${w}class\\s+Meta\\s*(?:\\([^)]*\\))?\\s*:`),
+    // For the body of `class Meta`, at its own indent.
     META_ITEM_RE: new RegExp(
-      `^${w2}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(.+?)\\s*(#.*)?$`
+      `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(.+?)\\s*(#.*)?$`
     ),
-    META_BODY_RE: new RegExp(`^\\s{${indent * 2},}`),
+    META_BODY_RE: new RegExp(`^\\s{${indent},}`),
   };
 }
 
@@ -510,6 +515,48 @@ function readBalancedArgs(lines: string[], startIdx: number): {
   return { argsBlock: parts.join(''), endIdx: lines.length - 1 };
 }
 
+/** A first argument that is a field constructor: `models.CharField(`, `ArrayField(`. */
+const WRAPPED_ARG_RE = /^(?:[A-Za-z_]\w*\.)*(?=[A-Z])\w*(?:Field|ForeignKey)\s*\(/;
+
+/**
+ * `name = func(models.CharField(...), ...)` as `name = models.CharField(...)`,
+ * with the index of the last source line. Only the first argument is read, and
+ * the caller still has to recognise it as a field.
+ * Mirrors `_unwrap_field_call` in cli/orm_lens/parser.py.
+ */
+function unwrapFieldCall(
+  lines: string[],
+  idx: number,
+  wrapper: RegExp,
+  indent: number
+): { source: string[]; endIdx: number } | undefined {
+  const match = lines[idx].match(wrapper);
+  if (!match) return undefined;
+  const { argsBlock, endIdx } = readBalancedArgs(lines, idx);
+  const inner = argsBlock.replace(/^(?:\s*#[^\n]*\n)*\s*/, '');
+  if (!WRAPPED_ARG_RE.test(inner)) return undefined;
+  return { source: `${' '.repeat(indent)}${match[1]} = ${inner}`.split('\n'), endIdx };
+}
+
+/**
+ * Is the indented statement at `lines[idx]` still at module level? Every
+ * enclosing header must be a block (`if`, `try`, `with`), as in django-oscar's
+ * `if not is_model_registered(...):`. Inside a `def` or `class` it is a local.
+ * Mirrors `_encloses_only_blocks` in cli/orm_lens/parser.py.
+ */
+function enclosesOnlyBlocks(lines: string[], idx: number, indent: number): boolean {
+  let want = indent;
+  for (let k = idx - 1; k >= 0 && want > 0; k--) {
+    const text = lines[k].trimStart();
+    const cur = lines[k].length - text.length;
+    // `):` closes a header that starts further up.
+    if (!text || '#)]}'.includes(text[0]) || cur >= want) continue;
+    if (/^(?:def|async def|class) /.test(text)) return false;
+    want = cur;
+  }
+  return true;
+}
+
 /** The field `name = type(inner)` declares, with its relation data. */
 function buildField(name: string, type: string, inner: string, lineNumber: number): ParsedField {
   const relationKind =
@@ -594,7 +641,12 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       continue;
     }
     const line = lines[i];
-    let classMatch = line.match(CLASS_RE);
+    const classIndent = line.length - line.trimStart().length;
+    let classMatch = line.trimStart().match(CLASS_RE);
+    if (classMatch && classIndent && !enclosesOnlyBlocks(lines, i, classIndent)) {
+      i++;
+      continue;
+    }
     let classHeaderEnd = i;
     if (!classMatch && CLASS_START_RE.test(line)) {
       const joined = readMultilineClass(lines, i);
@@ -636,9 +688,8 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       ALIASED_FIELD_RE,
       REMOVED_RE,
       CUSTOM_FIELD_RE,
+      WRAPPED_FIELD_RE,
       META_START_RE,
-      META_ITEM_RE,
-      META_BODY_RE,
     } = buildBodyRegexes(indent);
 
     let j = classHeaderEnd + 1;
@@ -647,7 +698,13 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
         j++;
         continue;
       }
-      const innerLine = lines[j];
+      let innerLine = lines[j];
+      // An indented class ends where the source dedents back out of it.
+      // A comment or the end of a multi-line value is not a dedent.
+      const text = innerLine.trimStart();
+      if (classIndent && text && !'#)]}'.includes(text[0]) && innerLine.length - text.length <= classIndent) {
+        break;
+      }
       if (/^class\s+/.test(innerLine) && !/^\s+class/.test(innerLine)) {
         break;
       }
@@ -663,6 +720,11 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
 
       const metaStart = innerLine.match(META_START_RE);
       if (metaStart) {
+        // Deeper than `class Meta`, even if the next line is not: an inline or
+        // empty Meta has no body of its own.
+        const { META_ITEM_RE, META_BODY_RE } = buildBodyRegexes(
+          Math.max(detectClassIndent(lines, j), indent + 1)
+        );
         let k = j + 1;
         while (k < lines.length) {
           if (insideStrings.has(k)) {
@@ -725,13 +787,18 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
 
       const aliasMatch = fieldAliases.size ? innerLine.match(ALIASED_FIELD_RE) : null;
       const aliasedType = aliasMatch && fieldAliases.get(aliasMatch[2])?.type;
+      const unwrapped = aliasedType ? undefined : unwrapFieldCall(lines, j, WRAPPED_FIELD_RE, indent);
+      const [source, at] = unwrapped ? [unwrapped.source, 0] : [lines, j];
+      if (unwrapped) innerLine = source[0];
       const fieldMatch = aliasedType
         ? aliasMatch
         : innerLine.match(FIELD_RE) ?? innerLine.match(BARE_FIELD_RE);
       if (fieldMatch) {
         const fieldName = fieldMatch[1];
         const fieldType = aliasedType || fieldMatch[2];
-        const { argsBlock, endIdx } = readBalancedArgs(lines, j);
+        const args = readBalancedArgs(source, at);
+        const argsBlock = args.argsBlock;
+        const endIdx = unwrapped?.endIdx ?? args.endIdx;
         if (NOT_A_FIELD_TYPES.has(fieldType)) {
           j = endIdx + 1;
           continue;
@@ -746,7 +813,7 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
         const call: ParsedField = {
           name: custom[1],
           type: custom[2],
-          args: readBalancedArgs(lines, j).argsBlock.slice(0, -1).trim(),
+          args: readBalancedArgs(source, at).argsBlock.slice(0, -1).trim(),
           isRelation: false,
           lineNumber: j,
         };
