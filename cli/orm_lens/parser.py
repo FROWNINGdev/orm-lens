@@ -148,6 +148,9 @@ _BARE_FIELD_NAMES = frozenset(BARE_FIELD_TYPES.split("|"))
 #: A base from ``django.db.models`` is a column type under any of these names.
 _DJANGO_FIELD_MODULE = re.compile(r"^django\.(?:db|contrib\.gis\.db)\.models(?:\.|$)")
 _DJANGO_FIELD_TAIL = re.compile(r"(?:Field|ForeignKey)$")
+#: A first argument that is a field constructor: ``models.CharField(``,
+#: ``ArrayField(``, ``fields.EncryptedField(``.
+_WRAPPED_ARG_RE = re.compile(r"(?:[A-Za-z_]\w*\.)*(?=[A-Z])\w*(?:Field|ForeignKey)\s*\(")
 #: Form and serializer fields share their names with the model ones.
 _NOT_MODEL_FIELD_MODULE = re.compile(
     r"(?:^|\.)(?:forms|serializers|rest_framework|django_filters|filters|wtforms|marshmallow"
@@ -446,12 +449,15 @@ def _detect_class_indent(lines: Sequence[str], class_line_idx: int) -> int:
 _BODY_REGEX_CACHE: dict = {}
 
 
-def _build_body_regexes(indent: int):
-    cached = _BODY_REGEX_CACHE.get(indent)
+def _build_body_regexes(indent: int, class_indent: int = 0):
+    """Patterns for a class body at ``indent``; ``class`` is at ``class_indent``."""
+    cached = _BODY_REGEX_CACHE.get((indent, class_indent))
     if cached is not None:
         return cached
     w = r"\s{" + str(indent) + r"}"
-    w2 = r"\s{" + str(indent * 2) + r"}"
+    # ``class Meta`` is indented once more than the body around it.
+    meta_indent = indent * 2 - class_indent
+    w2 = r"\s{" + str(meta_indent) + r"}"
     # ``(?:\s*:[^=]+)?`` — optional PEP-526 type annotation between the field
     # name and ``=``, e.g. ``jti: CharField[str] = models.CharField(...)``.
     # ``[^=]+`` is safe because ``=`` never appears inside a type expression
@@ -481,6 +487,11 @@ def _build_body_regexes(indent: int):
             rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*"
             r"((?:[A-Za-z_]\w*\.)*[A-Z]\w*)(?<!Manager)(?<!QuerySet)\s*\("
         ),
+        # ``name = deprecate_field(models.CharField(...))``: a function that
+        # takes the field and gives it back.
+        "WRAPPED_FIELD_RE": re.compile(
+            rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*(?:[A-Za-z_]\w*\.)*[a-z_]\w*\s*\("
+        ),
         # ``a = None``, chained ``a = b = None`` or ``a = cast(Any, None)``;
         # group 1 holds the targets.
         "REMOVED_RE": re.compile(
@@ -491,9 +502,9 @@ def _build_body_regexes(indent: int):
         "META_ITEM_RE": re.compile(
             rf"^{w2}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*(.+?)\s*(#.*)?$"
         ),
-        "META_BODY_RE": re.compile(r"^\s{" + str(indent * 2) + r",}"),
+        "META_BODY_RE": re.compile(r"^\s{" + str(meta_indent) + r",}"),
     }
-    _BODY_REGEX_CACHE[indent] = result
+    _BODY_REGEX_CACHE[indent, class_indent] = result
     return result
 
 
@@ -985,6 +996,25 @@ def _field_import_aliases(
     return aliases
 
 
+def _unwrap_field_call(
+    lines: Sequence[str], idx: int, wrapper: re.Pattern[str], indent: int
+) -> tuple[list[str], int] | None:
+    """``name = func(models.CharField(...), ...)`` as ``name = models.CharField(...)``.
+
+    Returns the rewritten lines and the index of the last source line. Only
+    the first argument is read, and the caller still has to recognise it as a
+    field: what ``func`` does with it is not known here.
+    """
+    match = wrapper.match(lines[idx])
+    if match is None:
+        return None
+    block, end = _read_balanced_args(lines, idx)
+    inner = block.lstrip()
+    if not _WRAPPED_ARG_RE.match(inner):
+        return None
+    return f"{' ' * indent}{match[1]} = {inner}".split("\n"), end
+
+
 def _build_field(name: str, ftype: str, inner: str, line: int, file_path: str) -> ParsedField:
     """The field ``name = ftype(inner)`` declares, with its relation data."""
     relation_kind = (
@@ -1139,7 +1169,7 @@ def _collect_defs(
         )
 
         indent = _detect_class_indent(lines, class_header_end)
-        rx = _build_body_regexes(indent)
+        rx = _build_body_regexes(indent, class_indent)
         cond_stack: list[_CondChain] = []
         skip_indent: int | None = None
         root_scope = _FieldScope(items=model.fields)
@@ -1156,6 +1186,7 @@ def _collect_defs(
             if (
                 class_indent
                 and inner.strip()
+                and not inner.lstrip().startswith("#")
                 and len(inner) - len(inner.lstrip()) <= class_indent
             ):
                 break
@@ -1351,6 +1382,14 @@ def _collect_defs(
             )
             alias_info = field_aliases.get(alias_match[2]) if alias_match else None
             aliased_type = alias_info[0] if alias_info else None
+            source, at = lines, j
+            unwrapped = (
+                None
+                if aliased_type
+                else _unwrap_field_call(lines, j, active_rx["WRAPPED_FIELD_RE"], active_indent)
+            )
+            if unwrapped:
+                source, at, inner = unwrapped[0], 0, unwrapped[0][0]
             fm = (
                 alias_match
                 if aliased_type
@@ -1359,7 +1398,9 @@ def _collect_defs(
             )
             if fm:
                 fname, ftype = fm[1], aliased_type or fm[2]
-                args_block, end_idx = _read_balanced_args(lines, j)
+                args_block, end_idx = _read_balanced_args(source, at)
+                if unwrapped:
+                    end_idx = unwrapped[1]
                 if ftype in _NOT_A_FIELD:
                     j = end_idx + 1
                     continue
@@ -1375,7 +1416,7 @@ def _collect_defs(
 
             custom = None if cond_stack else rx["CUSTOM_FIELD_RE"].match(inner)
             if custom:
-                args_block, _ = _read_balanced_args(lines, j)
+                args_block, _ = _read_balanced_args(source, at)
                 model.custom_fields.append(
                     ParsedField(
                         name=custom[1],

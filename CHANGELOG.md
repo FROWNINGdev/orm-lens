@@ -121,6 +121,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fields passed through a function.** `name =
+  deprecate_field(models.CharField(...))` and PostHog's
+  `field_access_control(models.BooleanField(...), "project", "admin")` were
+  dropped. The call in the first argument is now read as the field, in the CLI
+  and in the extension: 115 more fields on PostHog.
+
+- **Models declared inside an `if` block.** The extension skipped them and
+  showed 13 of django-oscar's models; it now shows 87. In the CLI their
+  `class Meta` was ignored, so an abstract base inside `if` was listed as a
+  table and `ordering`, `indexes` or `unique_together` were lost.
+
 - **Fields built from a project's own field classes.** `tax_rate =
   NormalizedDecimalField(...)` was dropped unless the class had a known name.
   Its bases are now followed through the imports to a Django field, and the
