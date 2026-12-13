@@ -121,6 +121,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`drift` resolves an operation name the way Python does.** A call is read
+  with the names bound where it is written: a helper class later replaced by a
+  function, an import that replaces a local class, an import inside `if True:`,
+  `AddField = dm.AddField`, and a helper class named `AddField` that does not
+  change state are all told apart. Helpers that import each other keep the
+  class captured at import time, a nested class no longer sees names of the
+  class around it, and an absolute import that two files could satisfy stays
+  unresolved (#491, #501).
+
+- **migration-risk: `NullCharField` is nullable by definition.** django-oscar's
+  field sets `null=True` itself, so adding one is no longer reported as a NOT
+  NULL or UNIQUE column without a default: 20 fewer critical findings on
+  django-oscar (#513).
+
 - **Fields built from a project's own field classes.** `tax_rate =
   NormalizedDecimalField(...)` was dropped unless the class had a known name.
   Its bases are now followed through the imports to a Django field, and the
