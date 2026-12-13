@@ -151,6 +151,7 @@ _DJANGO_FIELD_TAIL = re.compile(r"(?:Field|ForeignKey)$")
 #: A first argument that is a field constructor: ``models.CharField(``,
 #: ``ArrayField(``, ``fields.EncryptedField(``.
 _WRAPPED_ARG_RE = re.compile(r"(?:[A-Za-z_]\w*\.)*(?=[A-Z])\w*(?:Field|ForeignKey)\s*\(")
+_LEADING_COMMENTS_RE = re.compile(r"^(?:\s*#[^\n]*\n)*\s*")
 #: Form and serializer fields share their names with the model ones.
 _NOT_MODEL_FIELD_MODULE = re.compile(
     r"(?:^|\.)(?:forms|serializers|rest_framework|django_filters|filters|wtforms|marshmallow"
@@ -449,15 +450,11 @@ def _detect_class_indent(lines: Sequence[str], class_line_idx: int) -> int:
 _BODY_REGEX_CACHE: dict = {}
 
 
-def _build_body_regexes(indent: int, class_indent: int = 0):
-    """Patterns for a class body at ``indent``; ``class`` is at ``class_indent``."""
-    cached = _BODY_REGEX_CACHE.get((indent, class_indent))
+def _build_body_regexes(indent: int):
+    cached = _BODY_REGEX_CACHE.get(indent)
     if cached is not None:
         return cached
     w = r"\s{" + str(indent) + r"}"
-    # ``class Meta`` is indented once more than the body around it.
-    meta_indent = indent * 2 - class_indent
-    w2 = r"\s{" + str(meta_indent) + r"}"
     # ``(?:\s*:[^=]+)?`` — optional PEP-526 type annotation between the field
     # name and ``=``, e.g. ``jti: CharField[str] = models.CharField(...)``.
     # ``[^=]+`` is safe because ``=`` never appears inside a type expression
@@ -499,12 +496,13 @@ def _build_body_regexes(indent: int, class_indent: int = 0):
             r"\s*=\s*(?:None|(?:typing\.)?cast\([^()]*,\s*None\))\s*(?:#.*)?$"
         ),
         "META_START_RE": re.compile(rf"^{w}class\s+Meta\s*(?:\([^)]*\))?\s*:"),
+        # For the body of ``class Meta``, at its own indent.
         "META_ITEM_RE": re.compile(
-            rf"^{w2}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*(.+?)\s*(#.*)?$"
+            rf"^{w}([a-zA-Z_][a-zA-Z0-9_]*){ann}\s*=\s*(.+?)\s*(#.*)?$"
         ),
-        "META_BODY_RE": re.compile(r"^\s{" + str(meta_indent) + r",}"),
+        "META_BODY_RE": re.compile(r"^\s{" + str(indent) + r",}"),
     }
-    _BODY_REGEX_CACHE[indent, class_indent] = result
+    _BODY_REGEX_CACHE[indent] = result
     return result
 
 
@@ -823,7 +821,8 @@ def _encloses_only_blocks(lines: Sequence[str], idx: int, indent: int) -> bool:
     want = indent
     for k in range(idx - 1, -1, -1):
         line = lines[k]
-        if not line.strip():
+        # ``):`` closes a header that starts further up.
+        if not line.strip() or line.lstrip()[0] in "#)]}":
             continue
         cur = len(line) - len(line.lstrip())
         if cur >= want:
@@ -1009,7 +1008,7 @@ def _unwrap_field_call(
     if match is None:
         return None
     block, end = _read_balanced_args(lines, idx)
-    inner = block.lstrip()
+    inner = _LEADING_COMMENTS_RE.sub("", block)
     if not _WRAPPED_ARG_RE.match(inner):
         return None
     return f"{' ' * indent}{match[1]} = {inner}".split("\n"), end
@@ -1169,7 +1168,7 @@ def _collect_defs(
         )
 
         indent = _detect_class_indent(lines, class_header_end)
-        rx = _build_body_regexes(indent, class_indent)
+        rx = _build_body_regexes(indent)
         cond_stack: list[_CondChain] = []
         skip_indent: int | None = None
         root_scope = _FieldScope(items=model.fields)
@@ -1186,7 +1185,8 @@ def _collect_defs(
             if (
                 class_indent
                 and inner.strip()
-                and not inner.lstrip().startswith("#")
+                # A comment or the end of a multi-line value is not a dedent.
+                and inner.lstrip()[0] not in "#)]}"
                 and len(inner) - len(inner.lstrip()) <= class_indent
             ):
                 break
@@ -1274,15 +1274,18 @@ def _collect_defs(
                         # the bases stay unresolved, as set above.
                         pass
                 meta_items = _inline_meta_items(stripped)
+                # Deeper than ``class Meta``, even if the next line is not:
+                # an inline or empty Meta has no body of its own.
+                meta_rx = _build_body_regexes(max(_detect_class_indent(lines, j), indent + 1))
                 k = j + 1
                 while k < len(lines):
                     if k in in_string:
                         k += 1
                         continue
                     ml = lines[k]
-                    if ml and not rx["META_BODY_RE"].match(ml) and ml.strip():
+                    if ml and not meta_rx["META_BODY_RE"].match(ml) and ml.strip():
                         break
-                    m2 = rx["META_ITEM_RE"].match(ml)
+                    m2 = meta_rx["META_ITEM_RE"].match(ml)
                     if m2:
                         value, k = _read_meta_value(lines, k, m2.group(2))
                         meta_items.append((m2.group(1), value))

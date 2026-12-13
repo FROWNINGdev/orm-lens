@@ -311,12 +311,8 @@ function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<st
   return aliases;
 }
 
-/** Patterns for a class body at `indent`; `class` itself is at `classIndent`. */
-function buildBodyRegexes(indent: number, classIndent = 0) {
+function buildBodyRegexes(indent: number) {
   const w = `\\s{${indent}}`;
-  // `class Meta` is indented once more than the body around it.
-  const metaIndent = indent * 2 - classIndent;
-  const w2 = `\\s{${metaIndent}}`;
   // `(?:\\s*:[^=]+)?` — optional PEP-526 type annotation between the field
   // name and `=`, e.g. `jti: CharField[str] = models.CharField(...)`.
   // `[^=]+` is safe because `=` never appears inside a type expression
@@ -354,10 +350,11 @@ function buildBodyRegexes(indent: number, classIndent = 0) {
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*(?:None|(?:typing\\.)?cast\\([^()]*,\\s*None\\))\\s*(?:#.*)?$`
     ),
     META_START_RE: new RegExp(`^${w}class\\s+Meta\\s*(?:\\([^)]*\\))?\\s*:`),
+    // For the body of `class Meta`, at its own indent.
     META_ITEM_RE: new RegExp(
-      `^${w2}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(.+?)\\s*(#.*)?$`
+      `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*(.+?)\\s*(#.*)?$`
     ),
-    META_BODY_RE: new RegExp(`^\\s{${metaIndent},}`),
+    META_BODY_RE: new RegExp(`^\\s{${indent},}`),
   };
 }
 
@@ -536,7 +533,7 @@ function unwrapFieldCall(
   const match = lines[idx].match(wrapper);
   if (!match) return undefined;
   const { argsBlock, endIdx } = readBalancedArgs(lines, idx);
-  const inner = argsBlock.trimStart();
+  const inner = argsBlock.replace(/^(?:\s*#[^\n]*\n)*\s*/, '');
   if (!WRAPPED_ARG_RE.test(inner)) return undefined;
   return { source: `${' '.repeat(indent)}${match[1]} = ${inner}`.split('\n'), endIdx };
 }
@@ -552,7 +549,8 @@ function enclosesOnlyBlocks(lines: string[], idx: number, indent: number): boole
   for (let k = idx - 1; k >= 0 && want > 0; k--) {
     const text = lines[k].trimStart();
     const cur = lines[k].length - text.length;
-    if (!text || cur >= want) continue;
+    // `):` closes a header that starts further up.
+    if (!text || '#)]}'.includes(text[0]) || cur >= want) continue;
     if (/^(?:def|async def|class) /.test(text)) return false;
     want = cur;
   }
@@ -692,9 +690,7 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       CUSTOM_FIELD_RE,
       WRAPPED_FIELD_RE,
       META_START_RE,
-      META_ITEM_RE,
-      META_BODY_RE,
-    } = buildBodyRegexes(indent, classIndent);
+    } = buildBodyRegexes(indent);
 
     let j = classHeaderEnd + 1;
     while (j < lines.length) {
@@ -704,8 +700,9 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       }
       let innerLine = lines[j];
       // An indented class ends where the source dedents back out of it.
+      // A comment or the end of a multi-line value is not a dedent.
       const text = innerLine.trimStart();
-      if (classIndent && text && text[0] !== '#' && innerLine.length - text.length <= classIndent) {
+      if (classIndent && text && !'#)]}'.includes(text[0]) && innerLine.length - text.length <= classIndent) {
         break;
       }
       if (/^class\s+/.test(innerLine) && !/^\s+class/.test(innerLine)) {
@@ -723,6 +720,11 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
 
       const metaStart = innerLine.match(META_START_RE);
       if (metaStart) {
+        // Deeper than `class Meta`, even if the next line is not: an inline or
+        // empty Meta has no body of its own.
+        const { META_ITEM_RE, META_BODY_RE } = buildBodyRegexes(
+          Math.max(detectClassIndent(lines, j), indent + 1)
+        );
         let k = j + 1;
         while (k < lines.length) {
           if (insideStrings.has(k)) {

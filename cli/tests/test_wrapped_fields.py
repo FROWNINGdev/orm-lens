@@ -26,8 +26,12 @@ if not is_model_registered("shop", "Order"):
 # a comment at column 0 does not end the class
         total = models.IntegerField()
 
+        states = (
+    )
+        paid = models.BooleanField()
+
         class Meta:
-            ordering = ["number"]
+                ordering = ["number"]
 
         def lines(self):
             class Local(models.Model):
@@ -41,7 +45,18 @@ def build():
         a = models.TextField()
 
 
+def build_with(
+    config,
+):
+    # not a module-level class
+    class AlsoHidden(models.Model):
+        a = models.TextField()
+
+
 class Invoice(models.Model):
+    memo = deprecate_field(  # kept for old rows
+        models.CharField(max_length=3)
+    )
     note = deprecate_field(models.CharField(max_length=3))
     order = rbac.field_access_control(
         models.ForeignKey(
@@ -68,13 +83,14 @@ class WrappedFieldsTest(unittest.TestCase):
     def test_class_inside_if_keeps_its_meta(self) -> None:
         order = self.models["Order"]
         self.assertEqual(order.meta, {"ordering": '["number"]'})
-        self.assertEqual([f.name for f in order.fields], ["number", "total"])
+        self.assertEqual([f.name for f in order.fields], ["number", "total", "paid"])
 
     def test_field_in_the_first_argument_is_read(self) -> None:
         fields = [(f.name, f.type, f.related_model) for f in self.models["Invoice"].fields]
         self.assertEqual(
             fields,
             [
+                ("memo", "CharField", None),
                 ("note", "CharField", None),
                 ("order", "ForeignKey", "Order"),
                 ("tags", "ArrayField", None),

@@ -37,12 +37,13 @@ test('models inside `if` and wrapped fields match the CLI', () => {
   assert.deepEqual(rest, []);
   assert.equal(order.name, 'Order');
   assert.deepEqual(order.meta, { ordering: '["number"]' });
-  assert.deepEqual(order.fields.map((f) => f.name), ['number', 'total']);
+  assert.deepEqual(order.fields.map((f) => f.name), ['number', 'total', 'paid']);
   assert.deepEqual(order.inheritedFields.map((f) => f.name), ['created']);
   assert.equal(invoice.name, 'Invoice');
   assert.deepEqual(
     invoice.fields.map((f) => [f.name, f.type, f.relatedModel]),
     [
+      ['memo', 'CharField', undefined],
       ['note', 'CharField', undefined],
       ['order', 'ForeignKey', 'Order'],
       ['tags', 'ArrayField', undefined],
