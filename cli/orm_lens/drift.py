@@ -293,6 +293,13 @@ def _django_operation_alias(node: ast.stmt, ops: _OpMap) -> _OpBinding:
         and value.attr in _STRUCTURAL_OPS
     ):
         return _module_attribute(ops, value.value.id, value.attr)
+    if (
+        isinstance(value, ast.Attribute)
+        and isinstance(ops.get("django"), _Imported)
+        and ast.unparse(value) == "django.db.migrations"
+    ):
+        # ``import django.db.migrations`` and then a shorter name for it.
+        return _Imported("django.db.migrations", None)
     if isinstance(value, ast.Name):
         bound = ops.get(value.id)
         if isinstance(bound, str) and bound in _STRUCTURAL_OPS:
@@ -474,13 +481,10 @@ def _rebound_names(node: ast.stmt) -> list[str]:
 
 def _constant_truth(node: ast.expr) -> bool | None:
     """The bool a constant condition folds to, ``not`` of one included."""
-    if isinstance(node, ast.Constant):
-        return bool(node.value)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        inner = _constant_truth(node.operand)
-        if inner is not None:
-            return not inner
-    return None
+    negated = False
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        node, negated = node.operand, not negated
+    return bool(node.value) != negated if isinstance(node, ast.Constant) else None
 
 
 def _executed_statements(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -1338,6 +1342,8 @@ def _call_operation(
         else:
             return binding
     target = _imported_class(func, imports)
+    if target is not None and _django_migration_module(target[0]):
+        return target[1] if target[1] in _STRUCTURAL_OPS else None
     if target is not None and (op not in _STRUCTURAL_OPS or helpers.binds(*target, path)):
         return helpers.operation(*target, path)
     return op

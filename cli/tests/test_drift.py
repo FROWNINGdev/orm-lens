@@ -1180,6 +1180,17 @@ class ReplayTest(unittest.TestCase):
                 skipped,
             ),
             (
+                "module alias through the package",
+                {
+                    "ops.py": "import django.db.migrations\n"
+                    + "migrations = django.db.migrations\n"
+                    + "class Op(migrations.AddField):\n    pass\n",
+                },
+                "from helpers.ops import Op\n",
+                migration + f"    operations = [Op{add}]\n",
+                replayed,
+            ),
+            (
                 "long constant",
                 {},
                 f"TOTAL = {long_sum}\n",
