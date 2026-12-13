@@ -1,0 +1,26 @@
+{
+  "netbox": {
+    "repo": "netbox-community/netbox",
+    "commit": "90e1ac68124cf0f487b3da712cd721f53d776656"
+  },
+  "posthog": {
+    "repo": "PostHog/posthog",
+    "commit": "9eed41d9da252cad411bc03b0d54728c735d3abf"
+  },
+  "authentik": {
+    "repo": "goauthentik/authentik",
+    "commit": "77fe944589c484f9c21b367e494952619349d596"
+  },
+  "healthchecks": {
+    "repo": "healthchecks/healthchecks",
+    "commit": "f6c46b594dec66c92bca7dd56db58fbd1e4ce9fe"
+  },
+  "plane": {
+    "repo": "makeplane/plane",
+    "commit": "b98e1defb0e089d4505712d89ee9e137fd0935cd"
+  },
+  "paperless-ngx": {
+    "repo": "paperless-ngx/paperless-ngx",
+    "commit": "a5d3247ca7aeae92d982313458c76416ba089733"
+  }
+}

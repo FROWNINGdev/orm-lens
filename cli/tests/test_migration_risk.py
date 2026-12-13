@@ -179,6 +179,24 @@ class AddFieldNotNullTest(unittest.TestCase):
         rules = self._add_field_findings("models.BooleanField()")
         self.assertIn("add_field_not_null_no_default", rules)
 
+    def test_negative_project_null_field_is_nullable_by_definition(self) -> None:
+        """django-oscar's NullCharField forces null=True in its own __init__."""
+        rules = self._add_field_findings(
+            "oscar.models.fields.NullCharField(max_length=255, unique=True)"
+        )
+        self.assertNotIn("add_field_not_null_no_default", rules)
+        self.assertNotIn("add_field_unique_no_row_default", rules)
+
+    def test_positive_null_prefixed_field_without_keyword_still_flagged(self) -> None:
+        """A Null prefix alone does not promise NULL, so the finding stays."""
+        rules = self._add_field_findings("utilities.fields.NullSlugField(max_length=50)")
+        self.assertIn("add_field_not_null_no_default", rules)
+
+    def test_positive_non_null_project_field_still_flagged(self) -> None:
+        """A project field class that does not promise NULL keeps the finding."""
+        rules = self._add_field_findings("utilities.fields.ColorField(max_length=7)")
+        self.assertIn("add_field_not_null_no_default", rules)
+
     def test_negative_unique_null_boolean_field_fills_rows_with_null(self) -> None:
         """NULLs never collide in a unique constraint, same as unique=True, null=True."""
         rules = self._add_field_findings("models.NullBooleanField(unique=True)")

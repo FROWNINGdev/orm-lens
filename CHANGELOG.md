@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Vietnamese rule and schema-drift translations.** Restore the Vietnamese
+  references for `DOL008`, `DOL022`, `DOL031`, `DOL032` and `drift` under
+  `docs/i18n/rules/vi/` and link to them from the Vietnamese rule index.
+  Refs #499.
+
 - **Spanish translations for the queryset rules.** The documentation for
   `DOL001` through `DOL008` is now available in Spanish under
   `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
@@ -83,6 +88,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4197 columns and 384 of 579 foreign keys (the others are on columns the
   entities map as plain ids). Kotlin entities are not read yet. See
   [JPA entities](docs/rules/jpa.md).
+- **Laravel Eloquent (preview).** The same commands and MCP tools read
+  Laravel projects with no PHP, Composer or database: the migrations in
+  `database/migrations` are replayed in the order `php artisan migrate` runs
+  them (after a `schema:dump` when there is one), with the `Blueprint`
+  columns, modifiers, `->change()`, indexes, foreign keys and their delete
+  policy, renames and drops, and the SQL of `DB::statement`. A small
+  interpreter follows the PHP around those calls (variables, loops over
+  arrays, helper methods, static properties, `config()`, `Schema::hasColumn`
+  and `getIndexes`). The Laravel version in `composer.lock` decides what
+  `->change()` keeps and where `constrained()` points. Each table is listed
+  under the Eloquent model that maps it (`$table`, else
+  `Str::snake(Str::pluralStudly())`), with the model's relationships and
+  their pivot tables. Checked against the databases `php artisan migrate`
+  builds for Koel, Monica, Firefly III, Snipe-IT and Akaunting: all 357
+  tables their own migrations create, 3961 of 3979 columns and 442 of 443
+  foreign keys (the rest are on tables of packages' migrations in `vendor/`,
+  or on a column renamed from data). See
+  [Laravel Eloquent](docs/rules/eloquent.md).
 - **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
   Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
   dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
@@ -98,28 +121,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **drift: helper-module operation lookups follow the binding Python runs.**
-  A helper class later replaced by a function is no longer treated as
-  structural. Lookups are cached by the migration's resolved directory,
-  imports inside constant module-level blocks are collected, an imported
-  `AddField` is resolved before the name shortcut, a later import replaces an
-  earlier local class, and an absolute import with more than one defining
-  module stays unresolved. A helper that rebinds a name with an import keeps
-  that import's operation. A migration call keeps the binding in force when
-  its operations list was built, so a later function of the same name does
-  not drop an instance already constructed. An imported base is not treated
-  as structural from its name alone, and one helper file reached through two
-  paths counts once. A ``state_forwards`` or ``__init__`` written in a
-  class-body branch counts only when that branch runs. A helper that first
-  binds a Django operation name to a function or other non-operation is not
-  replayed as that operation, a circular re-export keeps the operation
-  already defined, and a named list passed to ``SeparateDatabaseAndState``
-  keeps the bindings it was built with. A subclass whose base is an operation
-  on a module imported under another name stays structural when that operation
-  does not override state, and ``AddField = dm.AddField`` does too when ``dm``
-  is ``django.db.migrations``. Circular helpers are resolved in import order.
-  A dead operations list does not replay a helper imported inside ``if True``,
-  and the lists that do run are replayed in source order. (#491).
+- **`drift` resolves an operation name the way Python does.** A call is read
+  with the names bound where it is written: a helper class later replaced by a
+  function, an import that replaces a local class, an import inside `if True:`,
+  `AddField = dm.AddField`, and a helper class named `AddField` that does not
+  change state are all told apart. Helpers that import each other keep the
+  class captured at import time, a nested class no longer sees names of the
+  class around it, and an absolute import that two files could satisfy stays
+  unresolved (#491, #501).
+
+- **migration-risk: `NullCharField` is nullable by definition.** django-oscar's
+  field sets `null=True` itself, so adding one is no longer reported as a NOT
+  NULL or UNIQUE column without a default: 20 fewer critical findings on
+  django-oscar (#513).
+
+- **Fields built from a project's own field classes.** `tax_rate =
+  NormalizedDecimalField(...)` was dropped unless the class had a known name.
+  Its bases are now followed through the imports to a Django field, and the
+  field is listed with that type; a `ForeignKey` or `ManyToManyField` subclass
+  keeps its relation. `drift` no longer lists these columns as "migrated but no
+  longer declared". Same in the CLI and the extension. Fixes #254.
+
+- **Models are recognised one class at a time.** A class used to count as a
+  model when any class of that name in the project was one, so `class
+  Book(TestCase)` showed up as a second `Book`. Now each class is judged by its
+  own bases. A chain of `Meta.abstract` classes that ends in a package the
+  scanner cannot read, such as openwisp's `TimeStampedEditableModel`, is
+  recognised too. Same in the CLI and the extension. Fixes #379.
+
+- **Django drift replay.** Replay the list assigned to `Migration.operations`,
+  including an explicitly assigned alias, without replaying unrelated module
+  bindings or earlier assignments to that attribute. Lists joined with `+` or
+  `+=`, and lists picked in an `if` block, are read too. Refs #501.
+
+- **GORM scalar type chains across packages.** Keep columns whose scalar type
+  refers to a same-named type in another package, such as `type Status core.Status`.
+  The recursion guard now distinguishes types by package as well as name. Fixes #508.
+
+- **Fields declared in another file say which one.** For Prisma, Drizzle,
+  Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
+  whose `lineNumber` is in another file than the model's `filePath` (a
+  mapped superclass, an embedded struct, a later migration) now carries
+  `declarationFile` in the JSON. Django and SQLAlchemy output is unchanged.
+- **`describe app.Model` finds apps with a dot in their name.** An app named
+  after its directory (`api.v2`) is matched on each dot in turn, so the name
+  `list` prints (`api.v2.User`) resolves.
+- **DBML export quotes app and model names that are not plain identifiers.**
+  An app named after its directory, such as `laravel.io` or `api.v2`, produced
+  `Table laravel.io.User`, and a Sequelize `define('Audit.Log', ...)` model
+  `Table sequelize.Audit.Log`, both of which DBML rejects or misreads. Each
+  part is now quoted on its own (`"laravel.io".User`,
+  `sequelize."Audit.Log"`) in tables and refs. Output for names that are
+  plain identifiers, which covers Django app labels, is unchanged.
 
 - **Sequelize virtual attributes are no longer exported as database columns.**
   `VIRTUAL` fields stay available for inheritance resolution but are omitted
@@ -187,6 +240,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and parsed without running it, with the same rules as a subclass defined in
   the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
   full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
+
+### Fixed
+
+- **parser: find a base class in a neighbouring source folder.** In a monorepo
+  with several source folders on the Python path, an absolute import that finds
+  nothing above the importing file is now tried in the other source folders,
+  but only when exactly one of them has the module. Files that `exclude_globs`
+  skips don't count as a match, and `from core import models` tries `core.models`
+  before the other source folders. Fixes #462.
 
 ## [py-1.18.8] - 2026-12-01
 

@@ -1,0 +1,7 @@
+file,line,operation,model,field,rule,severity,verdict,cause,now
+src/documents/migrations/0002_squashed.py,45,AddField,workflow,triggers,add_field_not_null_no_default,critical,false,squashed,-
+src/documents/migrations/0004_workflowtrigger_filter_has_any_correspondents_and_more.py,13,AddField,workflowtrigger,filter_has_any_correspondents,add_field_not_null_no_default,critical,false,no-column,-
+src/documents/migrations/0004_workflowtrigger_filter_has_any_correspondents_and_more.py,23,AddField,workflowtrigger,filter_has_any_document_types,add_field_not_null_no_default,critical,false,no-column,-
+src/documents/migrations/0004_workflowtrigger_filter_has_any_correspondents_and_more.py,33,AddField,workflowtrigger,filter_has_any_storage_paths,add_field_not_null_no_default,critical,false,no-column,-
+src/documents/migrations/0006_document_content_length.py,14,AddField,document,content_length,add_field_not_null_no_default,critical,false,fills-itself,-
+src/documents/migrations/0019_task_system_redesign.py,22,DeleteModel,PaperlessTask,,delete_model_still_referenced,critical,false,name-comes-back,-

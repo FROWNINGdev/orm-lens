@@ -1608,7 +1608,6 @@ class NPlusOneScanner(ast.NodeVisitor):
                     parts = parts[:-1]
                     if not parts:
                         continue
-                    access = "__".join(parts)
                     hops = hops[:len(parts)]
                 kind_hint = "chain" if len(parts) > 1 else None
                 manager_ops = ()

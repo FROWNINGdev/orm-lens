@@ -726,6 +726,31 @@ def _keys(model: ParsedModel) -> list[tuple[Any, ...]]:
     return [(f.name, f.related_model, f.key_columns, f.references) for f in model.fields if f.is_relation]
 
 
+def test_scalar_type_chain_can_repeat_a_name_in_another_package(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "go.mod": GO_MOD,
+        "core/status.go": "package core\n\ntype Status string\n",
+        "model/user.go": """package model
+
+import "example.com/shop/core"
+
+type Status core.Status
+type Stage core.Status
+
+type User struct {
+    ID uint `gorm:"primaryKey"`
+    Status Status `gorm:"size:24"`
+    Direct core.Status
+    Stage Stage
+}
+""",
+    }))
+    user = models["User"]
+    assert set(_fields(user)) == {"id", "status", "direct", "stage"}
+    assert _row(user, "status")[0] == "string(24)"
+    assert _row(user, "direct")[0] == _row(user, "stage")[0] == "string"
+
+
 def test_package_clause_types_and_keys_as_gorm(tmp_path: Path) -> None:
     models = _models(_write(tmp_path, ROUND5))
     # An import without an alias is bound to the package clause, not the path.

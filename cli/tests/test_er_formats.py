@@ -463,5 +463,44 @@ class CliWiringTest(unittest.TestCase):
             self.assertIn("Table orders.Order {", target.read_text(encoding="utf-8"))
 
 
+class DottedAppNameTest(unittest.TestCase):
+    """An app named after its directory may hold a dot (``laravel.io``)."""
+
+    def test_dbml_quotes_an_app_name_that_is_not_an_identifier(self) -> None:
+        with TemporaryDirectory() as td:
+            app = Path(td) / "api.v2"
+            (app / "prisma").mkdir(parents=True)
+            (app / "package.json").write_text('{"dependencies": {"@prisma/client": "5"}}', encoding="utf-8")
+            (app / "prisma" / "schema.prisma").write_text(
+                "model User {\n  id Int @id\n  posts Post[]\n}\n"
+                "model Post {\n  id Int @id\n  userId Int\n"
+                "  user User @relation(fields: [userId], references: [id], onDelete: Cascade)\n}\n",
+                encoding="utf-8",
+            )
+            dbml = build_dbml(scan_workspace(td, DEFAULT_EXCLUDES, include_other_orms=True))
+        self.assertIn('Table "api.v2".User {', dbml)
+        self.assertIn('Ref: "api.v2".Post.userId > "api.v2".User.id [delete: cascade]', dbml)
+        self.assertNotIn("Table api.v2.", dbml)
+
+    def test_dbml_keeps_a_dotted_model_name_in_its_own_schema(self) -> None:
+        with TemporaryDirectory() as td:
+            app = Path(td) / "svc"
+            (app / "models").mkdir(parents=True)
+            (app / "package.json").write_text('{"dependencies": {"sequelize": "6"}}', encoding="utf-8")
+            (app / "models" / "audit.js").write_text(
+                "const { DataTypes } = require('sequelize');\n"
+                "module.exports = (sequelize) => {\n"
+                "  const User = sequelize.define('User', { name: DataTypes.STRING });\n"
+                "  const Log = sequelize.define('Audit.Log', { msg: DataTypes.STRING });\n"
+                "  Log.belongsTo(User);\n"
+                "  return Log;\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            dbml = build_dbml(scan_workspace(td, DEFAULT_EXCLUDES, include_other_orms=True))
+        self.assertIn('Table sequelize."Audit.Log" {', dbml)
+        self.assertIn('Ref: sequelize."Audit.Log".UserId > sequelize.User.id', dbml)
+
+
 if __name__ == "__main__":
     unittest.main()

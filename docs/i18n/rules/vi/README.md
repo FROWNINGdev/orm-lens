@@ -16,6 +16,12 @@ Các quy tắc chưa được dịch có trong [tài liệu tham khảo đầy �
 | [DOL006](DOL006.md) | Bỏ `list()` bọc ngoài QuerySet trong vòng lặp for | queryset | info | suggestion |
 | [DOL007](DOL007.md) | Có thể xảy ra N+1: truy cập thuộc tính bên trong vòng lặp for | queryset | warning | unsafe |
 
+## Quy tắc tính đúng đắn
+
+| Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
+|---|---|---|---|---|
+| [DOL008](DOL008.md) | Tên trường trong biểu thức tra cứu có vẻ bị viết sai | correctness | warning | suggestion |
+
 ## Quy tắc định nghĩa model
 
 | Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
@@ -31,6 +37,14 @@ Các quy tắc chưa được dịch có trong [tài liệu tham khảo đầy �
 | Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
 |---|---|---|---|---|
 | [DOL021](DOL021.md) | `datetime.now()` nên được thay bằng `timezone.now()` | datetime | warning | suggestion |
+| [DOL022](DOL022.md) | `datetime.utcnow()` đã bị đánh dấu không nên dùng | datetime | warning | suggestion |
+
+## Quy tắc form và template
+
+| Mã | Tiêu đề | Danh mục | Mức độ mặc định | Khả năng áp dụng |
+|---|---|---|---|---|
+| [DOL031](DOL031.md) | Dùng `locals()` làm context cho `render()` | forms | warning | suggestion |
+| [DOL032](DOL032.md) | `fields = '__all__'` trong `Meta` | forms | warning | unsafe |
 
 ## Công cụ phân tích CLI
 
@@ -39,4 +53,4 @@ Các quy tắc chưa được dịch có trong [tài liệu tham khảo đầy �
 | [nplusone](nplusone.md) | Phát hiện các pattern N+1 trên toàn dự án |
 | [migration-risk](migrations.md) | Đánh giá file migration theo 16 quy tắc an toàn |
 | [blast-radius](blast-radius.md) | Kết hợp migration risk với phân tích tham chiếu toàn codebase |
-| [drift](../../../rules/drift.md) (tiếng Anh) | Kiểm tra xem migration còn mô tả đúng các model hay không, như `makemigrations --check` nhưng không cần khởi động Django |
+| [drift](drift.md) | Kiểm tra xem migration còn mô tả đúng các model hay không, như `makemigrations --check` nhưng không cần khởi động Django |

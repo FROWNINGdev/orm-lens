@@ -11,6 +11,7 @@ Run: python -m unittest discover cli/tests -v
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,6 +89,89 @@ class ReplayTest(unittest.TestCase):
         migration.write_text(source + "    operations: list\n", encoding="utf-8")
         report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
         self.assertEqual(report.drifted, [])
+
+    def test_drift_only_replays_operations_bound_by_migration_class(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = self.migrations / "0002_note.py"
+        for body, expected in [
+            ("    operations = []\n", {"title"}),
+            ("    pass\n", {"title"}),
+            ("    operations = operations\n", {"title", "note"}),
+            ("    operations = operations\n    operations = []\n", {"title"}),
+        ]:
+            with self.subTest(body=body):
+                migration.write_text(
+                    HEADER
+                    + 'operations = [migrations.AddField("post", "note", None)]\n'
+                    + "class Migration(migrations.Migration):\n"
+                    + '    dependencies = [("blog", "0001_initial")]\n'
+                    + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
+
+    def test_drift_keeps_operations_lists_it_cannot_fully_evaluate(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        add = 'migrations.AddField("post", "note", None)'
+        more = 'migrations.AddField("post", "extra", None)'
+        drop = 'migrations.RemoveField("post", "title")'
+        back = 'migrations.AddField("post", "title", None)'
+        migration = self.migrations / "0002_note.py"
+        for module, body, expected in [
+            # label-studio and wagtail pick the list by database vendor.
+            ("", f"    if VENDOR:\n        operations = [{add}]\n    else:\n        operations = []\n",
+             {"title", "note"}),
+            ("", f"    operations = []\n    if VENDOR:\n        operations = [{add}]\n",
+             {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations = list(operations)\n", {"title", "note"}),
+            ("", f"    operations = [{add}]\n    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"operations = [{add}]\n", "    operations = operations + []\n", {"title", "note"}),
+            (f"OPS = [{add}]\n", "    operations = OPS\n", {"title", "note"}),
+            # The name no longer holds the list when the class reads it.
+            (f"OPS = [{add}]\nOPS, = ([],)\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\ndef OPS(): pass\n", "    operations = OPS\n", {"title"}),
+            # Concatenation is read in operand order.
+            (f"FIRST = [{add}]\n", f"    operations = FIRST + [{more}]\n",
+             {"title", "note", "extra"}),
+            (f"OPS = [{drop}]\nOPS += [{back}]\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{back}]\n", f"    operations = OPS + [{drop}]\n", set()),
+            # ``+=`` extends a list picked in a branch, and the module's list.
+            (f"OPS = [{drop}]\n",
+             f"    if VENDOR:\n        operations = OPS\n    operations += [{add}]\n", {"note"}),
+            (f"operations = [{add}]\n", f"    operations += [{more}]\n",
+             {"title", "note", "extra"}),
+            ("", f"    operations = [{add}]\n    if VENDOR:\n        operations = [{more}]\n"
+             "    operations = operations + []\n", {"title", "note", "extra"}),
+            # Anything else that rebinds the name ends the list.
+            (f"OPS = [{add}]\nfrom .constants import OPS\n", "    operations = OPS\n", {"title"}),
+            (f"OPS = [{add}]\nOPS *= 0\n", "    operations = OPS\n", {"title"}),
+            # A branch sees what is bound above it, not below.
+            ("", f"    OPS = [{add}]\n    if VENDOR:\n        operations = OPS\n    OPS = []\n",
+             {"title", "note"}),
+            ("", f"    if VENDOR:\n        OPS = [{add}]\n        operations = OPS\n",
+             {"title", "note"}),
+            # A class Migration inherits from counts, an unrelated one does not.
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = Holder.operations\n",
+             {"title", "note"}),
+            (f"class Holder:\n    operations = [{add}]\n", "    operations = []\n", {"title"}),
+            (f"def build():\n    operations = [{add}]\n    return operations\n",
+             "    operations = build()\n", {"title", "note"}),
+        ]:
+            with self.subTest(module=module, body=body):
+                migration.write_text(
+                    HEADER + module + "class Migration(migrations.Migration):\n" + body,
+                    encoding="utf-8",
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state["post"], expected)
 
     def _write_migrations_with_unparenthesized_except(self) -> None:
         self._write(
@@ -904,10 +988,9 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(state, {"post": {"note"}})
 
     def test_in_place_and_aliased_operations_keep_the_earlier_list(self) -> None:
-        # ``operations += ...`` does not replace the literal already
-        # assigned, and ``operations = operations`` / ``SAVED = operations``
-        # then ``operations = SAVED`` are not themselves literals. A later
-        # literal is read as well as the first, so both models are created.
+        # ``operations += ...`` extends the list already assigned, and
+        # ``operations = operations`` / ``SAVED = operations`` then
+        # ``operations = SAVED`` keep it. A later literal replaces it.
         create = '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n'
         other = '        migrations.CreateModel(name="Other", fields=[("title", None)]),\n'
         augmented = (
@@ -948,10 +1031,10 @@ class ReplayTest(unittest.TestCase):
             "    ]\n"
         )
         cases = (
-            ("augmented", augmented, {"post": {"title"}}),
+            ("augmented", augmented, {"post": {"title", "note"}}),
             ("same", same, {"post": {"title"}}),
             ("saved", saved, {"post": {"title"}}),
-            ("replaced", replaced, {"post": {"title"}, "other": {"title"}}),
+            ("replaced", replaced, {"other": {"title"}}),
         )
         for label, body, expected in cases:
             with self.subTest(label=label):
@@ -1009,6 +1092,118 @@ class ReplayTest(unittest.TestCase):
                 report = self._drift_with_helper(None, "from helpers.c import Op", "Op")
                 self.assertEqual(report.migrations_replayed, 2)
                 self.assertEqual([d.missing_in_migrations for d in report.drifted], missing)
+
+    def test_operation_names_follow_python_scoping(self) -> None:
+        """Circular helpers, qualified aliases, nested classes (#491, #501)."""
+        add = '(model_name="post", name="note", field=None)'
+        migration = "class Migration(migrations.Migration):\n    dependencies = [('blog', '0001_initial')]\n"
+        replayed = {"post": {"title", "note"}}
+        skipped = {"post": {"title"}}
+        captured = {
+            "a.py": HEADER
+            + "class Op(migrations.AddField):\n    pass\n"
+            + "from .b import Other\n"
+            + "from django.db.migrations import RemoveField as Op\n",
+            "b.py": "from .a import Op as Other\n",
+            "d.py": "from .b import Other\n",
+        }
+        rebound = {
+            "a.py": HEADER
+            + "class Op(migrations.AddField):\n    pass\n"
+            + "from .b import Other as Op\n",
+            "b.py": "from .a import Op as Other\n",
+            "c.py": "from .a import Op\n",
+        }
+        alias = "from . import custom_ops as migrations\nAddField = migrations.AddField\n"
+        shadow = "    class Op:\n        def __init__(self, **kwargs):\n            pass\n"
+        long_sum = " + ".join(["1"] * 1500)
+        cases = (
+            (
+                "class captured by a circular import",
+                captured,
+                "from helpers.a import Other as First\nfrom helpers.d import Other\n",
+                migration + f"    operations = [Other{add}]\n",
+                replayed,
+            ),
+            (
+                "imported from the capturing module",
+                captured,
+                "from helpers.a import Other as First\nfrom helpers.b import Other\n",
+                migration + f"    operations = [Other{add}]\n",
+                replayed,
+            ),
+            (
+                "circular import back under the same name",
+                rebound,
+                "from helpers.c import Op\n",
+                migration + f"    operations = [Op{add}]\n",
+                replayed,
+            ),
+            (
+                "qualified alias of a project class",
+                {
+                    "custom_ops.py": HEADER
+                    + "class AddField(migrations.AddField):\n    pass\n",
+                    "ops.py": alias,
+                },
+                "from helpers.ops import AddField\n",
+                migration + f"    operations = [AddField{add}]\n",
+                replayed,
+            ),
+            (
+                "qualified alias of a class that skips state",
+                {
+                    "custom_ops.py": HEADER
+                    + "class AddField(migrations.AddField):\n"
+                    + "    def state_forwards(self, app_label, state):\n        pass\n",
+                    "ops.py": alias,
+                },
+                "from helpers.ops import AddField\n",
+                migration + f"    operations = [AddField{add}]\n",
+                skipped,
+            ),
+            (
+                "nested class reads the module name",
+                {},
+                "Op = migrations.AddField\n",
+                migration
+                + shadow
+                + f"    class Holder:\n        operations = [Op{add}]\n"
+                + "    operations = Holder.operations\n",
+                replayed,
+            ),
+            (
+                "class body reads its own name",
+                {},
+                "Op = migrations.AddField\n",
+                migration + shadow + f"    operations = [Op{add}]\n",
+                skipped,
+            ),
+            (
+                "long constant",
+                {},
+                f"TOTAL = {long_sum}\n",
+                migration + f"    operations = [migrations.AddField{add}]\n",
+                replayed,
+            ),
+        )
+        helpers = self.root / "helpers"
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        for label, files, imports, body, expected in cases:
+            with self.subTest(label=label):
+                shutil.rmtree(helpers, ignore_errors=True)
+                helpers.mkdir()
+                (helpers / "__init__.py").touch()
+                for name, text in files.items():
+                    (helpers / name).write_text(text, encoding="utf-8")
+                (self.migrations / "0002_note.py").write_text(
+                    HEADER + imports + body, encoding="utf-8"
+                )
+                state, _ = replay_app(self.migrations)
+                self.assertEqual(state, expected)
 
     def test_partial_circular_export_is_not_the_finished_export(self) -> None:
         # a binds Op, imports b while that class is what Op is, then rebinds
@@ -1277,9 +1472,8 @@ class ReplayTest(unittest.TestCase):
                 self.assertEqual(state, {"post": {"title", "extra", "note"}})
 
     def test_dead_list_does_not_replay_a_helper_imported_under_if_true(self) -> None:
-        # The import runs. The list in ``if False`` does not. That list is
-        # still read, so Django's AddField there counts, but Op was imported
-        # in ``if True`` and the dead call through it does not add note.
+        # The import runs. The list in ``if False`` does not, and the empty
+        # list below replaces it anyway, so neither call adds its field.
         helpers = self.root / "helpers"
         helpers.mkdir()
         (helpers / "__init__.py").touch()
@@ -1309,7 +1503,9 @@ class ReplayTest(unittest.TestCase):
             self.root, declared={"blog": {"post": {"title", "note", "slug"}}}
         )
         self.assertEqual(report.migrations_replayed, 2)
-        self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+        self.assertEqual(
+            [d.missing_in_migrations for d in report.drifted], [["note", "slug"]]
+        )
 
     def test_first_concatenation_replays_lists_in_source_order(self) -> None:
         # note exists on 0001. The class removes it, then adds it back, and
