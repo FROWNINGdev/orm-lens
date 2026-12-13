@@ -114,7 +114,8 @@ export function looksLikeModel(
     }
     // The name is only a guess for a base the scan cannot read. One defined in
     // the workspace is judged by its own bases.
-    if (!excluded && /^Abstract[A-Z]|Mixin$/.test(tail) && !isWorkspaceDefined(b)) return true;
+    const guess = /^Abstract[A-Z]/.test(tail) || tail.endsWith('Mixin');
+    if (guess && !excluded && !isWorkspaceDefined(b)) return true;
   }
   return false;
 }
