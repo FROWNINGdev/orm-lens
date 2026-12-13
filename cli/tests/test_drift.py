@@ -1141,7 +1141,7 @@ class ReplayTest(unittest.TestCase):
                 {
                     "a.py": HEADER
                     + "class Op(migrations.AddField):\n    pass\n"
-                    + "from .b import Other\n",
+                    + "from .b import Other as Op\n",
                     "b.py": "from helpers.a import Op as Other\n",
                     "c.py": "from helpers.a import Op\n",
                     "helpers/__init__.py": "",
