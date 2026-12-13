@@ -685,15 +685,25 @@ def _has_effective_default(field_call: ast.Call, field_type: str) -> bool:
 
 # Fields that are nullable by definition. ``NullBooleanField.__init__`` sets
 # ``null=True`` itself, so migrations never write the keyword for it. Django
-# 4.0 removed the field from models but keeps it for old migrations.
-_NULLABLE_BY_DEFINITION = frozenset({"NullBooleanField"})
+# 4.0 removed the field from models but keeps it for old migrations. The same
+# holds for project and third-party fields that exist to store empty values as
+# NULL, such as django-oscar's ``NullCharField``, which forces ``null=True`` in
+# its own ``__init__``. A migration shows only the class name, so each such
+# class is listed here by name: a ``Null`` prefix on its own does not promise
+# NULL, and reading one as nullable would hide a real finding.
+_NULLABLE_BY_DEFINITION = frozenset({"NullBooleanField", "NullCharField"})
+
+
+def _is_nullable_by_definition(field_type: str) -> bool:
+    """True for a field class that sets ``null=True`` itself."""
+    return field_type in _NULLABLE_BY_DEFINITION
 
 
 def _is_nullable(field_call: ast.Call, field_type: str) -> bool:
     """True when the column accepts NULL: ``null=True`` or a nullable-by-definition field."""
     return (
         _kwarg_literal(field_call, "null") is True
-        or field_type in _NULLABLE_BY_DEFINITION
+        or _is_nullable_by_definition(field_type)
     )
 
 
@@ -703,7 +713,7 @@ def _is_not_null(field_call: ast.Call, field_type: str) -> bool:
     A ``null=`` that is not a literal (a variable, a call) is neither: its
     value is unknown here, so no NOT NULL finding is claimed for it.
     """
-    if field_type in _NULLABLE_BY_DEFINITION:
+    if _is_nullable_by_definition(field_type):
         return False
     if not _has_kwarg(field_call, "null"):
         return True
