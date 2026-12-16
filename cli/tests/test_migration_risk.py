@@ -88,6 +88,104 @@ class AddFieldNotNullTest(unittest.TestCase):
             self.assertEqual(f.field, "status")
             self.assertEqual(f.migration, "0002_add_status")
 
+    def test_default_none_is_flagged(self) -> None:
+        """``default=None`` fills nothing: the ADD COLUMN still fails on a
+        populated table, exactly like no default at all."""
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app,
+                "0001_initial",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = []\n"
+                    "    operations = [migrations.CreateModel(name='Order', fields=[])]\n"
+                ),
+            )
+            _write(
+                app,
+                "0002_add_total",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = [('orders', '0001_initial')]\n"
+                    "    operations = [\n"
+                    "        migrations.AddField(model_name='order', name='total',\n"
+                    "            field=models.IntegerField(default=None))\n"
+                    "    ]\n"
+                ),
+            )
+            findings = analyze_migration_risks(tmp, current_schema=_empty_schema())
+            rules = _by_rule(findings)
+            self.assertIn("add_field_not_null_no_default", rules)
+            f = rules["add_field_not_null_no_default"][0]
+            self.assertEqual(f.severity, "critical")
+            self.assertEqual(f.confidence, "high")
+            self.assertEqual(f.field, "total")
+            self.assertIn("default=None", f.description)
+
+    def test_db_default_none_is_flagged(self) -> None:
+        """``db_default=None`` writes a NULL default, so existing rows fail."""
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app,
+                "0001_initial",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = []\n"
+                    "    operations = [migrations.CreateModel(name='Order', fields=[])]\n"
+                ),
+            )
+            _write(
+                app,
+                "0002_add_total",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = [('orders', '0001_initial')]\n"
+                    "    operations = [\n"
+                    "        migrations.AddField(model_name='order', name='total',\n"
+                    "            field=models.IntegerField(db_default=None))\n"
+                    "    ]\n"
+                ),
+            )
+            findings = analyze_migration_risks(tmp, current_schema=_empty_schema())
+            rules = _by_rule(findings)
+            self.assertIn("add_field_not_null_no_default", rules)
+            self.assertIn("db_default=None", rules["add_field_not_null_no_default"][0].description)
+
+    def test_negative_default_none_with_null_true_is_safe(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app,
+                "0001_initial",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = []\n"
+                    "    operations = [migrations.CreateModel(name='Order', fields=[])]\n"
+                ),
+            )
+            _write(
+                app,
+                "0002_add_total",
+                (
+                    "from django.db import migrations, models\n\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = [('orders', '0001_initial')]\n"
+                    "    operations = [\n"
+                    "        migrations.AddField(model_name='order', name='total',\n"
+                    "            field=models.IntegerField(default=None, null=True))\n"
+                    "    ]\n"
+                ),
+            )
+            findings = analyze_migration_risks(tmp, current_schema=_empty_schema())
+            self.assertNotIn("add_field_not_null_no_default", _by_rule(findings))
+
     def test_negative_with_default_is_safe(self) -> None:
         with TemporaryDirectory() as tmp:
             app = Path(tmp) / "orders"

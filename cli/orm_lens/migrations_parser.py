@@ -668,12 +668,18 @@ def _has_effective_default(field_call: ast.Call, field_type: str) -> bool:
     Mirrors ``BaseDatabaseSchemaEditor._effective_default`` and the other
     ways a column gets a value on ADD COLUMN:
 
-    * ``db_default=`` (Django 5.0+) is a database-side default;
+    * ``db_default=`` (Django 5.0+) is a database-side default, unless it is
+      ``None``, which writes a NULL default and fills nothing;
     * ``blank=True`` on a field that allows empty strings gets ``""``;
     * ``auto_now`` / ``auto_now_add`` date fields get the current time;
     * ``GeneratedField`` is computed by the database.
     """
-    if _has_kwarg(field_call, "db_default") or field_type == "GeneratedField":
+    db_default = _get_kwarg(field_call, "db_default")
+    if db_default is not None and not (
+        isinstance(db_default, ast.Constant) and db_default.value is None
+    ):
+        return True
+    if field_type == "GeneratedField":
         return True
     if _kwarg_literal(field_call, "blank") is True and _is_string_field(field_call, field_type):
         return True
@@ -1478,7 +1484,20 @@ class MigrationRiskAnalyzer:
         if field_call is None:
             return
 
-        has_default = _has_kwarg(field_call, "default")
+        # A ``default`` or ``db_default`` that is literally ``None`` fills
+        # nothing: the schema editor hands None to ``_effective_default`` and
+        # the ADD COLUMN then fails on a populated table exactly as it does
+        # with no default written at all.
+        default_node = _get_kwarg(field_call, "default")
+        default_is_none = (
+            isinstance(default_node, ast.Constant) and default_node.value is None
+        )
+        db_default_node = _get_kwarg(field_call, "db_default")
+        has_db_default = db_default_node is not None
+        db_default_is_none = (
+            isinstance(db_default_node, ast.Constant) and db_default_node.value is None
+        )
+        has_default = default_node is not None and not default_is_none
         unique_val = _kwarg_literal(field_call, "unique")
         field_type = _field_type(field_call) or "Field"
         if field_type in _NO_COLUMN_FIELDS:
@@ -1500,10 +1519,17 @@ class MigrationRiskAnalyzer:
             and populated
             and field_type not in ("AutoField", "BigAutoField", "SmallAutoField")
         ):
-            description = (
-                f"Adds NOT NULL column '{name}' to '{model}' without a "
-                f"default; existing rows will raise IntegrityError."
-            )
+            if default_is_none or db_default_is_none:
+                written = "default" if default_is_none else "db_default"
+                description = (
+                    f"Adds NOT NULL column '{name}' to '{model}' with "
+                    f"{written}=None; existing rows will raise IntegrityError."
+                )
+            else:
+                description = (
+                    f"Adds NOT NULL column '{name}' to '{model}' without a "
+                    f"default; existing rows will raise IntegrityError."
+                )
             nn_confidence, nn_severity = "high", "critical"
             if any(kw.arg is None for kw in field_call.keywords):
                 # ``**options`` can hide null=True or a default. An explicit
@@ -1561,19 +1587,10 @@ class MigrationRiskAnalyzer:
         # A nullable column with no default (or default=None) fills existing
         # rows with NULL, and NULLs never collide in a unique constraint, so
         # that form is safe.
-        default_node = _get_kwarg(field_call, "default")
-        default_is_none = (
-            isinstance(default_node, ast.Constant) and default_node.value is None
-        )
         # When ``db_default=`` is present, Django's schema editor fills
         # existing rows from it and ignores any Python ``default=``. Rows get
         # NULL only with ``db_default=None``; any other value replaces the
         # NULL fill.
-        db_default_node = _get_kwarg(field_call, "db_default")
-        has_db_default = db_default_node is not None
-        db_default_is_none = (
-            isinstance(db_default_node, ast.Constant) and db_default_node.value is None
-        )
         if has_db_default:
             nulls_fill_rows = _is_nullable(field_call, field_type) and db_default_is_none
         else:

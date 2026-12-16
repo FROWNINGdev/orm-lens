@@ -121,6 +121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`default=None` on a NOT NULL column is a migration risk.** `migration-risk`
+  treated `AddField` with `default=None` — and `db_default=None` — as safe
+  because a default was written. Django passes that `None` to the schema
+  editor's `_effective_default`, so the `ADD COLUMN` fails on a populated table
+  with `IntegrityError: NOT NULL constraint failed`, exactly as a missing
+  default does. `add_field_not_null_no_default` now reports both, and names the
+  keyword it found. Verified against Django 5.2.20 on SQLite: `default=None` and
+  `db_default=None` raise, `default=None, null=True` and `db_default=0` apply.
+
 - **The extension and the CLI list the same models.** The extension took a
   class for a model because a base was called `*Mixin` or `Abstract*`, even
   when that base was a plain class in the project: QuerySets, views, test cases
