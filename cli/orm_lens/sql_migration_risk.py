@@ -640,8 +640,10 @@ _TRUNCATE_RE = re.compile(rf"^TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?({_NAME}(?:\s*
 _DO_RE = re.compile(r"^DO\b", re.I)
 
 _CONSTRAINT_WORDS = r"(?:CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|INDEX|KEY|EXCLUDE|FULLTEXT|SPATIAL)\b"
+# Only shorthand actions are ambiguous. After COLUMN even KEY is an identifier.
 _ADD_COLUMN_RE = re.compile(
-    rf"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!{_CONSTRAINT_WORDS})({_NAME})\s*(.*)$", re.I | re.S
+    rf"^ADD\s+(?:COLUMN\s+|(?!{_CONSTRAINT_WORDS}))(?:IF\s+NOT\s+EXISTS\s+)?({_NAME})\s*(.*)$",
+    re.I | re.S,
 )
 _ADD_CONSTRAINT_RE = re.compile(
     rf"^ADD\s+(?:CONSTRAINT\s+(?:IF\s+NOT\s+EXISTS\s+)?{_NAME}\s+)?"
@@ -655,7 +657,8 @@ _RENAME_TO_RE = re.compile(rf"^RENAME\s+TO\s+({_NAME})", re.I)
 _RENAME_OTHER_RE = re.compile(r"^RENAME\s+(?:CONSTRAINT|INDEX|KEY)\b", re.I)
 _RENAME_COLUMN_RE = re.compile(rf"^RENAME\s+(?:COLUMN\s+)?({_NAME})\s+TO\s+({_NAME})", re.I)
 _DROP_COLUMN_RE = re.compile(
-    rf"^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT)\b)({_NAME})",
+    rf"^DROP\s+(?:COLUMN\s+|(?!(?:CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT)\b))"
+    rf"(?:IF\s+EXISTS\s+)?({_NAME})",
     re.I,
 )
 
