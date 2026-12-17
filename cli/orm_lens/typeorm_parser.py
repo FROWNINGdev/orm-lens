@@ -57,7 +57,7 @@ _COLUMN_DECORATORS = frozenset(
 _RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany"})
 _ENTITY_DECORATORS = frozenset({"Entity", "ChildEntity", "ViewEntity"})
 _TYPEORM_NAMES = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
-    "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance",
+    "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance", "Tree",
 }
 _ON_DELETE = {
     "CASCADE": "CASCADE",
@@ -1272,6 +1272,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 break
         if not child:
             _discriminator(project, f, cls, table)
+            _tree_columns(project, f, cls, table)
 
     for t in tables.values():
         if len(t.primary_columns()) > 1:
@@ -1392,6 +1393,31 @@ def _discriminator(project: _Project, f: _File, cls: _Class, table: _Table) -> N
             row = ParsedField(name, kind or "varchar", "NOT NULL", False, cls.line, nullable=False)
             table.fields[name] = row
             table.model.fields.append(row)
+
+
+
+def _tree_columns(project: _Project, f: _File, cls: _Class, table: _Table) -> None:
+    """Add TypeORM's default columns for tree strategies on the entity's own table."""
+    for decorator in cls.decorators:
+        if project.decorator(f, decorator) != "Tree" or not decorator.args:
+            continue
+        strategy = _string(f.source.raw(decorator.args[0]))
+        if strategy == "materialized-path":
+            columns = (("mpath", "varchar", "DEFAULT ''", True),)
+        elif strategy == "nested-set":
+            columns = (
+                ("nsleft", "integer", "NOT NULL DEFAULT 1", False),
+                ("nsright", "integer", "NOT NULL DEFAULT 2", False),
+            )
+        else:
+            # Closure-table uses a separate table, not columns on this entity.
+            return
+        for name, kind, args, nullable in columns:
+            if name not in table.fields:
+                row = ParsedField(name, kind, args, False, cls.line, nullable=nullable)
+                table.fields[name] = row
+                table.model.fields.append(row)
+        return
 
 
 def _join_specs(src: _Source, joins: list[_Decorator]) -> list[dict[str, str]]:
