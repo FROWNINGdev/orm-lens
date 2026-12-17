@@ -346,6 +346,60 @@ export class ExplicitPath {
     assert _row(explicit, "mpath") == ("varchar(64)", "NOT NULL", False, False)
 
 
+def test_tree_preserves_explicit_child_column(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { ChildEntity, Column, Entity, PrimaryGeneratedColumn, TableInheritance, Tree } from 'typeorm';
+
+@Entity()
+@TableInheritance({ column: { name: 'kind', type: 'varchar' } })
+@Tree('materialized-path')
+export class Parent {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@ChildEntity()
+export class Child extends Parent {
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Parent"], "mpath") == ("varchar(64)", "", True, False)
+
+
+def test_project_decorators_named_tree_remain_discoverable(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/entity.ts": """
+import { PrimaryGeneratedColumn } from 'typeorm';
+import { Tree } from './wrapper';
+import { Tree as Label } from './columns';
+
+@Tree('wrapped_table')
+export class Wrapped {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Label()
+  label: string;
+}
+""",
+        "src/wrapper.ts": """
+import { Entity } from 'typeorm';
+export function Tree(name: string) { return Entity(name); }
+""",
+        "src/columns.ts": """
+import { Column } from 'typeorm';
+export function Tree() { return Column({ type: 'varchar' }); }
+""",
+    }))
+    assert models["Wrapped"].table_name == "wrapped_table"
+    assert _row(models["Wrapped"], "label") == ("varchar", "NOT NULL", False, False)
+
+
 WRAPPERS = {
     "package.json": PACKAGE,
     "src/flags.ts": """import { Entity, EntityOptions } from 'typeorm';
