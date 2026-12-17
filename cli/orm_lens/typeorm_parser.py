@@ -56,9 +56,10 @@ _COLUMN_DECORATORS = frozenset(
 )
 _RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany"})
 _ENTITY_DECORATORS = frozenset({"Entity", "ChildEntity", "ViewEntity"})
-_TYPEORM_NAMES = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
-    "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance", "Tree",
+_WRAPPER_EXCLUSIONS = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
+    "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance",
 }
+_TYPEORM_NAMES = _WRAPPER_EXCLUSIONS | {"Tree"}
 _ON_DELETE = {
     "CASCADE": "CASCADE",
     "SET NULL": "SET_NULL",
@@ -754,7 +755,7 @@ class _Project:
         (``FeatureFlagEntity(flag, name)``)."""
         for f in self.files:
             for name, (start, stop) in f.functions.items():
-                if name in _TYPEORM_NAMES:
+                if name in _WRAPPER_EXCLUSIONS or f.typeorm.get(name) == "Tree":
                     continue
                 # ``Entity(...)`` or ``orm.Entity(...)`` after ``import * as orm``.
                 for m in _CALL_RE.finditer(f.source.code[start:stop]):
@@ -776,7 +777,9 @@ class _Project:
             changed = False
             for f in self.files:
                 for name, (start, stop) in f.functions.items():
-                    if (f.source.path, name) in self.kinds or name in _TYPEORM_NAMES:
+                    if (f.source.path, name) in self.kinds or name in _WRAPPER_EXCLUSIONS:
+                        continue
+                    if f.typeorm.get(name) == "Tree":
                         continue
                     for m in _CALL_RE.finditer(f.source.code[start:stop]):
                         called = re.sub(r"\s+", "", m.group(1))
@@ -1272,6 +1275,10 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 break
         if not child:
             _discriminator(project, f, cls, table)
+
+    # Explicit columns from single-table children take priority over defaults.
+    for f, cls in entities:
+        if (table := tables.get(id(cls))) is not None:
             _tree_columns(project, f, cls, table)
 
     for t in tables.values():
