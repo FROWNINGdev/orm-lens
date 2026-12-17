@@ -36,7 +36,7 @@ What Sequelize adds is added too: an `id` (`INTEGER`) when no attribute is the p
 
 A key points at the primary key, or at the attribute `targetKey` (`belongsTo`) or `sourceKey` (`hasMany`, `hasOne`, `belongsToMany`) names. When the model doesn't declare the key, it is added with the type of that attribute. A key on the primary key or a unique column, and a `hasOne`'s, is shown as a `OneToOneField`; the others as `ForeignKey`.
 
-**Delete policy** is the one Sequelize gives the constraint: an attribute's own `onDelete` wins, then the association's. Without one, a nullable key is `SET NULL`; otherwise `belongsTo` gives `NO ACTION` and `hasMany` / `hasOne` give `CASCADE`. As in Sequelize, a key the model declares counts as nullable here only with `allowNull: true`. `belongsToMany` keys delete on cascade. `constraints: false` makes no constraint, so the key has no delete policy, the join table's keys included; the column and the association are still shown, since queries join on them.
+**Delete policy** is the one Sequelize gives the constraint: an attribute's own `onDelete` wins, then the association's. Without one, a nullable key is `SET NULL`; otherwise `belongsTo` gives `NO ACTION` and `hasMany` / `hasOne` give `CASCADE`. As in Sequelize, a key the model declares counts as nullable here only with `allowNull: true`. `belongsToMany` keys delete on cascade. In Sequelize v5/v6, `constraints: false` suppresses the default delete policy. An explicit `onDelete` still applies to `belongsTo`, `hasOne` and `hasMany`, but not to `belongsToMany` join keys. The column and association are still shown even without a delete policy, since queries join on them.
 
 ## Limits
 
