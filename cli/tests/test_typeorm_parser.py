@@ -299,6 +299,53 @@ def test_single_table_inheritance(tmp_path: Path) -> None:
     assert _row(content, "body") == ("varchar", "", True, False)
 
 
+def test_typeorm_tree_strategy_columns(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { Column, Entity, PrimaryGeneratedColumn, Tree as EntityTree } from 'typeorm';
+
+@Entity()
+@EntityTree('materialized-path')
+export class Dept {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('nested-set')
+export class Menu {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('closure-table')
+export class Category {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('materialized-path')
+export class ExplicitPath {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Dept"], "mpath") == ("varchar", "DEFAULT ''", True, False)
+    assert _row(models["Menu"], "nsleft") == ("integer", "NOT NULL DEFAULT 1", False, False)
+    assert _row(models["Menu"], "nsright") == ("integer", "NOT NULL DEFAULT 2", False, False)
+    assert set(_fields(models["Category"])) == {"id"}
+    explicit = models["ExplicitPath"]
+    assert [field.name for field in explicit.fields].count("mpath") == 1
+    assert _row(explicit, "mpath") == ("varchar(64)", "NOT NULL", False, False)
+
+
 WRAPPERS = {
     "package.json": PACKAGE,
     "src/flags.ts": """import { Entity, EntityOptions } from 'typeorm';
