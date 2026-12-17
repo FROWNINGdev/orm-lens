@@ -834,7 +834,7 @@ class _Key:
     line: int
     allow_null: bool | None = None
     rules: list[tuple[str, str | None, bool]] = field(default_factory=list)
-    """(association kind, its onDelete, whether it makes a constraint)."""
+    """(association kind, its onDelete, whether it adds default constraints)."""
     own: str | None = None
     """The attribute's own ``references`` delete policy, which wins."""
     field: str | None = None
@@ -850,11 +850,14 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
     """What the database does on delete, as Sequelize creates the key."""
     if key.own is not None:
         return key.own
+    # For direct associations, Sequelize v5/v6 skips the defaults when
+    # constraints is false, but still passes an explicit onDelete to its
+    # foreign-key helper. Join-table associations skip both.
+    for kind, on_delete, constraints in key.rules:
+        if on_delete and (constraints or kind != "belongsToMany"):
+            return on_delete
     if key.rules and not any(constraints for _, _, constraints in key.rules):
         return None
-    for _, on_delete, _ in key.rules:
-        if on_delete:
-            return on_delete
     # A declared attribute is nullable only with ``allowNull: true``; one the
     # association adds is nullable unless its ``foreignKey`` says otherwise.
     nullable = key.declared_null is True if attr.declared else attr.allow_null is not False

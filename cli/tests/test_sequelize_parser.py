@@ -860,3 +860,48 @@ const Post = sequelize.define("Post", {
     dbml = build_dbml(index)
     assert "authorRef" not in dbml
     assert dbml.count("Ref:") == 1
+
+
+@pytest.mark.parametrize(
+    ("association", "options", "holder", "expected"),
+    [
+        ("belongsTo", 'onDelete: "CASCADE"', "Child", "CASCADE"),
+        ("hasOne", 'onDelete: "RESTRICT"', "Child", "RESTRICT"),
+        ("hasMany", 'onDelete: "SET NULL"', "Child", "SET_NULL"),
+        ("belongsTo", 'onUpdate: "CASCADE"', "Child", None),
+        ("belongsTo", "foreignKeyConstraint: true", "Child", None),
+        ("belongsTo", "", "Child", None),
+    ],
+    ids=["belongs-to", "has-one", "has-many", "update-only", "constraint-only", "no-action"],
+)
+def test_constraints_false_keeps_only_an_explicit_delete_action(
+    tmp_path: Path, association: str, options: str, holder: str, expected: str | None,
+) -> None:
+    source, target = ("Child", "Parent") if association == "belongsTo" else ("Parent", "Child")
+    models = _models(_write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+        "models.js": f"""
+const Parent = sequelize.define("Parent", {{}}, {{ timestamps: false }});
+const Child = sequelize.define("Child", {{}}, {{ timestamps: false }});
+{source}.{association}({target}, {{ foreignKey: "linkId", constraints: false, {options} }});
+""",
+    }))
+    key = _fields(models[holder])["linkId"]
+    assert key.on_delete == expected
+
+
+def test_constraints_false_keeps_synthetic_join_keys_without_a_delete_policy(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.7"}}',
+        "models.js": """
+const User = sequelize.define("User", {}, { timestamps: false });
+const Role = sequelize.define("Role", {}, { timestamps: false });
+User.belongsToMany(Role, {
+  through: "grants", foreignKey: "userId", otherKey: "roleId",
+  constraints: false, onDelete: "CASCADE",
+});
+""",
+    }))
+    fields = _fields(models["grants"])
+    assert fields["userId"].on_delete is None
+    assert fields["roleId"].on_delete is None
