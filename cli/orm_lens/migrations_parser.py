@@ -662,22 +662,32 @@ def _is_string_field(field_call: ast.Call, field_type: str) -> bool:
     )
 
 
+def _is_none_literal(node: ast.AST | None) -> bool:
+    """True when the node is the literal ``None``."""
+    return isinstance(node, ast.Constant) and node.value is None
+
+
 def _has_effective_default(field_call: ast.Call, field_type: str) -> bool:
     """True when Django fills existing rows without an explicit ``default=``.
 
     Mirrors ``BaseDatabaseSchemaEditor._effective_default`` and the other
     ways a column gets a value on ADD COLUMN:
 
-    * ``db_default=`` (Django 5.0+) is a database-side default, unless it is
-      ``None``, which writes a NULL default and fills nothing;
+    * ``db_default=`` (Django 5.0+) is a database-side default;
     * ``blank=True`` on a field that allows empty strings gets ``""``;
     * ``auto_now`` / ``auto_now_add`` date fields get the current time;
     * ``GeneratedField`` is computed by the database.
+
+    A literal ``None`` in ``default`` or ``db_default`` settles the question
+    before any of the fills below: ``_effective_default`` reads ``default``
+    first, and ``db_default`` replaces it, so a ``None`` there is what the
+    column gets and the blank-string and ``auto_now`` fills never run.
     """
+    default = _get_kwarg(field_call, "default")
     db_default = _get_kwarg(field_call, "db_default")
-    if db_default is not None and not (
-        isinstance(db_default, ast.Constant) and db_default.value is None
-    ):
+    if _is_none_literal(default) or _is_none_literal(db_default):
+        return False
+    if db_default is not None:
         return True
     if field_type == "GeneratedField":
         return True
@@ -1489,15 +1499,15 @@ class MigrationRiskAnalyzer:
         # the ADD COLUMN then fails on a populated table exactly as it does
         # with no default written at all.
         default_node = _get_kwarg(field_call, "default")
-        default_is_none = (
-            isinstance(default_node, ast.Constant) and default_node.value is None
-        )
+        default_is_none = _is_none_literal(default_node)
         db_default_node = _get_kwarg(field_call, "db_default")
         has_db_default = db_default_node is not None
-        db_default_is_none = (
-            isinstance(db_default_node, ast.Constant) and db_default_node.value is None
+        db_default_is_none = _is_none_literal(db_default_node)
+        # ``db_default`` replaces ``default`` entirely, and a literal None in
+        # either is what the column gets, so neither one fills existing rows.
+        has_default = (
+            default_node is not None and not default_is_none and not db_default_is_none
         )
-        has_default = default_node is not None and not default_is_none
         unique_val = _kwarg_literal(field_call, "unique")
         field_type = _field_type(field_call) or "Field"
         if field_type in _NO_COLUMN_FIELDS:

@@ -126,9 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because a default was written. Django passes that `None` to the schema
   editor's `_effective_default`, so the `ADD COLUMN` fails on a populated table
   with `IntegrityError: NOT NULL constraint failed`, exactly as a missing
-  default does. `add_field_not_null_no_default` now reports both, and names the
-  keyword it found. Verified against Django 5.2.20 on SQLite: `default=None` and
-  `db_default=None` raise, `default=None, null=True` and `db_default=0` apply.
+  default does. A literal `None` settles the question before the `blank=True` and
+  `auto_now` fills Django would otherwise use, and `db_default=None` does so even
+  when a Python `default` is set, since `db_default` replaces it.
+  `add_field_not_null_no_default` reports all of them and names the keyword it
+  found. Verified against Django 5.2.20 on SQLite: `default=None`,
+  `db_default=None`, `blank=True, default=None`, `auto_now_add=True, default=None`
+  and `default=5, db_default=None` raise; `default=None, null=True`, `default=5`,
+  `db_default=0` and `blank=True` apply.
 
 - **The extension and the CLI list the same models.** The extension took a
   class for a model because a base was called `*Mixin` or `Abstract*`, even
