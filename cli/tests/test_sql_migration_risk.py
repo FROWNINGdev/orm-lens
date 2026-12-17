@@ -241,6 +241,28 @@ def test_flyway_orders_by_version(tmp_path: Path) -> None:
     assert (f.app, f.migration, f.model) == ("flyway", "V10__add_email", "users")
 
 
+def test_explicit_column_names_can_be_constraint_words(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    folder.mkdir()
+    (folder / "000001_init.up.sql").write_text(
+        "CREATE TABLE settings (id bigserial PRIMARY KEY, index integer);", encoding="utf-8"
+    )
+    (folder / "000002_add.up.sql").write_text(
+        "ALTER TABLE settings ADD COLUMN key text NOT NULL;\n"
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS unique integer NOT NULL;\n"
+        "ALTER TABLE settings DROP COLUMN IF EXISTS index;",
+        encoding="utf-8",
+    )
+    (folder / "000003_drop.up.sql").write_text(
+        "ALTER TABLE settings DROP COLUMN key;\n"
+        "ALTER TABLE settings DROP CONSTRAINT settings_pkey;",
+        encoding="utf-8",
+    )
+    rules = _rules(tmp_path)
+    assert sorted(f.field for f in rules[NN]) == ["key", "unique"]
+    assert sorted(f.field for f in rules["sql_drop_column_breaks_running_code"]) == ["index", "key"]
+
+
 def test_golang_migrate_reads_only_up_files(tmp_path: Path) -> None:
     folder = tmp_path / "db" / "migrations" / "postgres"
     folder.mkdir(parents=True)
