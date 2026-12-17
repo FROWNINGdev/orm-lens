@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orm-lens"
 version = "1.19.0"
-description = "Static analysis + MCP server for Django and SQLAlchemy models. ER diagrams, N+1, migration risk for Django migrations and Alembic, blast radius and schema drift for CI, terminals and AI agents. No DB, no app boot. Free and MIT."
+description = "Static analysis + MCP server for ORM schemas: Django and SQLAlchemy, plus Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Laravel Eloquent (preview). ER diagrams, N+1, migration risk for Django, Alembic and SQL migrations, blast radius and schema drift. No DB, no app boot. Free and MIT."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -29,6 +29,16 @@ keywords = [
     "aider",
     "code-analysis",
     "static-analysis",
+    "prisma",
+    "drizzle",
+    "rails",
+    "efcore",
+    "typeorm",
+    "sequelize",
+    "gorm",
+    "jpa",
+    "laravel",
+    "sql-migrations",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
