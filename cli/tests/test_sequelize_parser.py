@@ -860,3 +860,33 @@ const Post = sequelize.define("Post", {
     dbml = build_dbml(index)
     assert "authorRef" not in dbml
     assert dbml.count("Ref:") == 1
+
+
+def test_attribute_references_without_on_delete_falls_back_to_association_policy(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": '{"dependencies": {"sequelize": "^6.37.0"}}',
+        "models/room.js": """
+module.exports = (sequelize, DataTypes) => sequelize.define("Room", { name: DataTypes.STRING });
+""",
+        "models/device.js": """
+module.exports = (sequelize, DataTypes) => {
+  const Device = sequelize.define("Device", {
+    roomId: { type: DataTypes.INTEGER, references: { model: "Rooms", key: "id" } },
+    nullableRoomId: { type: DataTypes.INTEGER, allowNull: true, references: { model: "Rooms", key: "id" } },
+    standaloneRoomId: { type: DataTypes.INTEGER, references: { model: "Rooms", key: "id" } },
+    explicitRoomId: { type: DataTypes.INTEGER, references: { model: "Rooms", key: "id" }, onDelete: "RESTRICT" },
+  });
+  Device.associate = (models) => {
+    Device.belongsTo(models.Room, { foreignKey: "roomId", onDelete: "CASCADE" });
+    Device.belongsTo(models.Room, { foreignKey: "nullableRoomId" });
+    Device.belongsTo(models.Room, { foreignKey: "explicitRoomId", onDelete: "CASCADE" });
+  };
+  return Device;
+};
+""",
+    }))
+    fields = _fields(models["Device"])
+    assert fields["roomId"].on_delete == "CASCADE"
+    assert fields["nullableRoomId"].on_delete == "SET_NULL"
+    assert fields["standaloneRoomId"].on_delete == "NO_ACTION"
+    assert fields["explicitRoomId"].on_delete == "RESTRICT"
