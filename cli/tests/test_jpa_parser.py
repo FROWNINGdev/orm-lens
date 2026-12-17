@@ -1533,3 +1533,69 @@ def test_association_override_without_a_constraint(tmp_path: Path, member: str, 
         SRC + "Member.java": _java("com.shop", member),
     })
     assert _fk(_models(tmp_path)[model], column)[:3] == ("Role", "ForeignKey", None)
+
+
+def test_bidirectional_owning_join_table_merges_without_phantom_join(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "ROLE_ID"),
+        inverseJoinColumns = @JoinColumn(name = "PERM_ID"))
+    private java.util.Set<Permission> permissions;
+}
+"""),
+        SRC + "Permission.java": _java("com.shop", """@Entity @Table(name = "PERMS")
+public class Permission {
+    @Id @Column(name = "PERM_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "PERM_ID"),
+        inverseJoinColumns = @JoinColumn(name = "ROLE_ID"))
+    private java.util.Set<Role> roles;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    assert sorted(models) == ["Permission", "ROLE_PERM", "Role"]
+    assert "ROLE_PERM_join" not in models
+    assert sorted(_fields(models["ROLE_PERM"])) == ["PERM_ID", "ROLE_ID"]
+    assert _fk(models["ROLE_PERM"], "ROLE_ID")[:2] == ("Role", "ForeignKey")
+    assert _fk(models["ROLE_PERM"], "PERM_ID")[:2] == ("Permission", "ForeignKey")
+
+
+def test_bidirectional_owning_join_table_merges_case_insensitively_and_adds_missing_columns(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "role_perm",
+        joinColumns = @JoinColumn(name = "ROLE_ID"),
+        inverseJoinColumns = @JoinColumn(name = "PERM_ID"))
+    private java.util.Set<Permission> permissions;
+}
+"""),
+        SRC + "Permission.java": _java("com.shop", """@Entity @Table(name = "PERMS")
+public class Permission {
+    @Id @Column(name = "PERM_ID") private Long id;
+
+    @ManyToMany
+    @OrderColumn(name = "SORT_ORDER")
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "PERM_ID"),
+        inverseJoinColumns = @JoinColumn(name = "ROLE_ID"))
+    private java.util.List<Role> roles;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    assert sorted(models) == ["Permission", "ROLE_PERM", "Role"]
+    assert sorted(_fields(models["ROLE_PERM"])) == ["PERM_ID", "ROLE_ID", "SORT_ORDER"]
