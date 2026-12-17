@@ -779,3 +779,26 @@ def test_a_long_re_export_chain_is_followed(tmp_path: Path) -> None:
         )
     models = _models(_write(tmp_path, files))
     assert _fields(models["Deep1"])["data"].type == "json"
+
+
+def test_tree_parent_adds_self_referential_foreign_key(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+        "src/category.entity.ts": """
+import { Entity, Tree, Column, PrimaryGeneratedColumn, TreeChildren, TreeParent } from "typeorm";
+
+@Entity()
+@Tree("closure-table")
+export class Category {
+  @PrimaryGeneratedColumn() id: number;
+  @Column() name: string;
+  @TreeChildren() children: Category[];
+  @TreeParent({ onDelete: "CASCADE" }) parent: Category;
+}
+""",
+    }))
+    parent_id = _fields(models["Category"])["parentId"]
+    assert parent_id.nullable is True
+    assert parent_id.type == "integer"
+    assert parent_id.related_model == "Category"
+    assert parent_id.on_delete == "CASCADE"
