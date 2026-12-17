@@ -683,12 +683,14 @@ def _has_effective_default(field_call: ast.Call, field_type: str) -> bool:
     first, and ``db_default`` replaces it, so a ``None`` there is what the
     column gets and the blank-string and ``auto_now`` fills never run.
     """
-    default = _get_kwarg(field_call, "default")
     db_default = _get_kwarg(field_call, "db_default")
-    if _is_none_literal(default) or _is_none_literal(db_default):
-        return False
     if db_default is not None:
-        return True
+        # ``db_default`` replaces ``default``: Django writes the database default
+        # and fills existing rows from it, so only a literal None there is what
+        # the column gets. A ``default=None`` beside it never reaches the column.
+        return not _is_none_literal(db_default)
+    if _is_none_literal(_get_kwarg(field_call, "default")):
+        return False
     if field_type == "GeneratedField":
         return True
     if _kwarg_literal(field_call, "blank") is True and _is_string_field(field_call, field_type):

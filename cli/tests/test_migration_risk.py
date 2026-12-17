@@ -203,6 +203,7 @@ class AddFieldNotNullTest(unittest.TestCase):
         for field in (
             "models.IntegerField(default=5)",
             "models.CharField(max_length=20, blank=True)",
+            "models.IntegerField(default=None, db_default=5)",
         ):
             with self.subTest(field=field), TemporaryDirectory() as tmp:
                 app = Path(tmp) / "orders"
