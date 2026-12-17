@@ -509,6 +509,9 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
                 # A derived type's column is empty in the other types' rows.
                 if prop.required and e is not table and prop.name not in keys:
                     prop = _Property(**{**prop.__dict__, "required": False})
+                # A key column is never null, whatever its CLR type.
+                if prop.name in keys and not prop.required:
+                    prop = _Property(**{**prop.__dict__, "required": True})
                 f = ParsedField(
                     name=prop.column,
                     type=prop.column_type,

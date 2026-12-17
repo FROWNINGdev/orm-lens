@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **EF Core: a `string` key is `NOT NULL`.** A key column whose CLR type is a
+  reference type (`string`, `byte[]`) was already read as not nullable, but its
+  `args` stayed empty, so `describe`, `scan` and the MCP `describe_model` tool
+  showed no `NOT NULL` for it. ASP.NET Identity's `AspNetUsers` and
+  `AspNetRoles` tables use such a key. Fixes #524.
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.
