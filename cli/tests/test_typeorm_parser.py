@@ -299,6 +299,107 @@ def test_single_table_inheritance(tmp_path: Path) -> None:
     assert _row(content, "body") == ("varchar", "", True, False)
 
 
+def test_typeorm_tree_strategy_columns(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { Column, Entity, PrimaryGeneratedColumn, Tree as EntityTree } from 'typeorm';
+
+@Entity()
+@EntityTree('materialized-path')
+export class Dept {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('nested-set')
+export class Menu {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('closure-table')
+export class Category {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('materialized-path')
+export class ExplicitPath {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Dept"], "mpath") == ("varchar", "DEFAULT ''", True, False)
+    assert _row(models["Menu"], "nsleft") == ("integer", "NOT NULL DEFAULT 1", False, False)
+    assert _row(models["Menu"], "nsright") == ("integer", "NOT NULL DEFAULT 2", False, False)
+    assert set(_fields(models["Category"])) == {"id"}
+    explicit = models["ExplicitPath"]
+    assert [field.name for field in explicit.fields].count("mpath") == 1
+    assert _row(explicit, "mpath") == ("varchar(64)", "NOT NULL", False, False)
+
+
+def test_tree_preserves_explicit_child_column(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { ChildEntity, Column, Entity, PrimaryGeneratedColumn, TableInheritance, Tree } from 'typeorm';
+
+@Entity()
+@TableInheritance({ column: { name: 'kind', type: 'varchar' } })
+@Tree('materialized-path')
+export class Parent {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@ChildEntity()
+export class Child extends Parent {
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Parent"], "mpath") == ("varchar(64)", "", True, False)
+
+
+def test_project_decorators_named_tree_remain_discoverable(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/entity.ts": """
+import { PrimaryGeneratedColumn } from 'typeorm';
+import { Tree } from './wrapper';
+import { Tree as Label } from './columns';
+
+@Tree('wrapped_table')
+export class Wrapped {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Label()
+  label: string;
+}
+""",
+        "src/wrapper.ts": """
+import { Entity } from 'typeorm';
+export function Tree(name: string) { return Entity(name); }
+""",
+        "src/columns.ts": """
+import { Column } from 'typeorm';
+export function Tree() { return Column({ type: 'varchar' }); }
+""",
+    }))
+    assert models["Wrapped"].table_name == "wrapped_table"
+    assert _row(models["Wrapped"], "label") == ("varchar", "NOT NULL", False, False)
+
+
 WRAPPERS = {
     "package.json": PACKAGE,
     "src/flags.ts": """import { Entity, EntityOptions } from 'typeorm';
