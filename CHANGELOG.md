@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **EF Core: `List<string>`, `NpgsqlTsVector` and other class types are
+  nullable.** Only `string`, `byte[]`, `object` and arrays were known as
+  reference types, so a `List<string>` (`text[]`), `Dictionary<string, string>`
+  (`hstore`), `NpgsqlTsVector`, `IPAddress`, a NetTopologySuite geometry or a
+  pgvector `Vector` column without `IsRequired()` was read as `NOT NULL`. They
+  are nullable unless `IsRequired()` now, with or without a namespace.
+  Generic structs (`NpgsqlRange<int>`, SQL Server's `SqlVector<float>`) and
+  enums stay `NOT NULL`. Fixes #525.
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.

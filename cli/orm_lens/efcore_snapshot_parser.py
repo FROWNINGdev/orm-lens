@@ -48,6 +48,37 @@ _ON_DELETE = {
 }
 #: CLR types that are reference types, so optional unless ``IsRequired()``.
 _REFERENCE_TYPES = frozenset({"string", "byte[]", "object"})
+#: Common classes that Npgsql, NetTopologySuite and pgvector map to a column,
+#: so reference types too.
+_PROVIDER_CLASSES = frozenset(
+    {
+        "System.Collections.BitArray",
+        "System.Net.IPAddress",
+        "System.Net.NetworkInformation.PhysicalAddress",
+        "System.Text.Json.JsonDocument",
+        "NpgsqlTypes.NpgsqlTsQuery",
+        "NpgsqlTypes.NpgsqlTsVector",
+        "NetTopologySuite.Geometries.Geometry",
+        "NetTopologySuite.Geometries.GeometryCollection",
+        "NetTopologySuite.Geometries.LineString",
+        "NetTopologySuite.Geometries.MultiLineString",
+        "NetTopologySuite.Geometries.MultiPoint",
+        "NetTopologySuite.Geometries.MultiPolygon",
+        "NetTopologySuite.Geometries.Point",
+        "NetTopologySuite.Geometries.Polygon",
+        "Pgvector.HalfVector",
+        "Pgvector.SparseVector",
+        "Pgvector.Vector",
+    }
+)
+#: A snapshot writes the short name or the full one (``System.Net.IPAddress``).
+#: A full name has to be one of these, so an enum that shares a short name
+#: (``App.Point``) stays a value type.
+_PROVIDER_CLASS_NAMES = _PROVIDER_CLASSES | {n.rsplit(".", 1)[1] for n in _PROVIDER_CLASSES}
+#: Generic types that are structs: Npgsql's ranges, ``cidr`` before Npgsql 8
+#: (``ValueTuple<IPAddress, int>``) and SQL Server's ``SqlVector<float>``.
+#: Any other generic type (``List<string>``, ``Dictionary<string, string>``) is a class.
+_GENERIC_STRUCTS = frozenset({"NpgsqlRange", "SqlVector", "ValueTuple"})
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +293,19 @@ class _Snapshot:
     relationships: list[_Relationship]
 
 
+def _is_reference(clr_type: str) -> bool:
+    """Whether ``clr_type`` (without ``?``) is an array or a class. A value
+    type (``int``, an enum such as ``App.Status``, ``NpgsqlRange<int>``) is
+    never null without ``?``."""
+    if clr_type.endswith("[]"):
+        return True
+    name, generic, _ = clr_type.partition("<")
+    name = name.strip()
+    if generic:
+        return name.rsplit(".", 1)[-1] not in _GENERIC_STRUCTS
+    return name in _REFERENCE_TYPES or name in _PROVIDER_CLASS_NAMES
+
+
 def _property(statement: str, line: int) -> _Property | None:
     calls = _calls(statement)
     if not calls or calls[0][0] != "Property" or not calls[0][2]:
@@ -282,7 +326,7 @@ def _property(statement: str, line: int) -> _Property | None:
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
     nullable_type = clr_type.endswith("?")
-    reference = clr_type.rstrip("?") in _REFERENCE_TYPES or clr_type.endswith("[]")
+    reference = _is_reference(clr_type.rstrip("?"))
     if nullable_type:
         required = False
     elif not reference:
