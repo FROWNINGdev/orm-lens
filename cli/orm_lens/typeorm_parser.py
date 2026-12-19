@@ -1280,6 +1280,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     by_class = {id(cls): tables[id(owner[id(cls)][1])] for _, cls in entities if id(cls) in owner}
     keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]] = []
     for table, g, member, d, kind in relations:
+        target: _Table | None
         if kind == "TreeParent":
             target = table
             kind = "ManyToOne"
@@ -1295,6 +1296,7 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     junctions: list[ParsedModel] = []
     for table, g, member, d, kind in relations:
         src = member.source
+        target = None
         if kind == "TreeParent":
             name = table.model.name
             target = table
