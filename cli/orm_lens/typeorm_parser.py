@@ -54,7 +54,7 @@ _COLUMN_DECORATORS = frozenset(
         "UpdateDateColumn", "DeleteDateColumn", "VersionColumn", "ObjectIdColumn", "ViewColumn",
     }
 )
-_RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany"})
+_RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany", "TreeParent"})
 _ENTITY_DECORATORS = frozenset({"Entity", "ChildEntity", "ViewEntity"})
 _TYPEORM_NAMES = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
     "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance",
@@ -1280,9 +1280,14 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     by_class = {id(cls): tables[id(owner[id(cls)][1])] for _, cls in entities if id(cls) in owner}
     keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]] = []
     for table, g, member, d, kind in relations:
-        name = _target(member.source, d)
-        hit = project.resolve(g, name) if name else None
-        target = by_class.get(id(hit[1])) if hit else None
+        target: _Table | None
+        if kind == "TreeParent":
+            target = table
+            kind = "ManyToOne"
+        else:
+            name = _target(member.source, d)
+            hit = project.resolve(g, name) if name else None
+            target = by_class.get(id(hit[1])) if hit else None
         joins = [x for x in member.decorators if project.decorator(g, x) == "JoinColumn"]
         if target is not None and (kind == "ManyToOne" or (kind == "OneToOne" and joins)):
             keys.append((table, target, member, joins))
@@ -1291,9 +1296,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     junctions: list[ParsedModel] = []
     for table, g, member, d, kind in relations:
         src = member.source
-        name = _target(src, d)
-        hit = project.resolve(g, name) if name else None
-        target = by_class.get(id(hit[1])) if hit else None
+        target = None
+        if kind == "TreeParent":
+            name = table.model.name
+            target = table
+            kind = "ManyToOne"
+        else:
+            name = _target(src, d)
+            hit = project.resolve(g, name) if name else None
+            target = by_class.get(id(hit[1])) if hit else None
         table.model.relationships.append(
             ParsedRelationship(
                 name=member.name,
