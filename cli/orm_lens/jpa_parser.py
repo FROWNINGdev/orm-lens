@@ -1340,7 +1340,29 @@ class _Builder:
             _drop_key_unique(t.model)
             models.append(t.model)
         taken = {m.name for m in models}
+        junction_by_table: dict[str, ParsedModel] = {}
         for junction in self.junctions:
+            table_key = (junction.table_name or junction.name).casefold()
+            existing = junction_by_table.get(table_key)
+            if existing is not None:
+                _drop_key_unique(junction)
+                have_fields = {f.name.casefold() for f in existing.fields}
+                for f in junction.fields:
+                    if f.name.casefold() not in have_fields:
+                        existing.fields.append(f)
+                        have_fields.add(f.name.casefold())
+                have_rels = {
+                    (r.name.casefold(), r.target, r.collection) for r in existing.relationships
+                }
+                for r in junction.relationships:
+                    rel_key = (r.name.casefold(), r.target, r.collection)
+                    if rel_key not in have_rels:
+                        existing.relationships.append(r)
+                        have_rels.add(rel_key)
+                navigation = self.navigation.get(id(junction))
+                if navigation is not None:
+                    navigation.target = existing.name
+                continue
             base, number = junction.name, 1
             while junction.name in taken:
                 junction.name = f"{base}_join" if number == 1 else f"{base}_join_{number}"
@@ -1350,6 +1372,7 @@ class _Builder:
             if navigation is not None:
                 navigation.target = junction.name
             _drop_key_unique(junction)
+            junction_by_table[table_key] = junction
             models.append(junction)
         return models
 
