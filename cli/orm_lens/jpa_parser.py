@@ -1352,10 +1352,10 @@ class _Builder:
                         existing.fields.append(f)
                         have_fields.add(f.name.casefold())
                 have_rels = {
-                    (r.name.casefold(), r.target, r.kind) for r in existing.relationships
+                    (r.name.casefold(), r.target, r.collection) for r in existing.relationships
                 }
                 for r in junction.relationships:
-                    rel_key = (r.name.casefold(), r.target, r.kind)
+                    rel_key = (r.name.casefold(), r.target, r.collection)
                     if rel_key not in have_rels:
                         existing.relationships.append(r)
                         have_rels.add(rel_key)
