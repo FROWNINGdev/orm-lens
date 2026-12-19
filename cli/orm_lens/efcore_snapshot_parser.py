@@ -141,6 +141,35 @@ def _literal_end(text: str, start: int) -> int:
     return start + 3 if text[start + 2 : start + 3] == "'" else start + 1
 
 
+#: Where a comment or a string or character literal starts.
+_NOT_CODE_RE = re.compile(r"//|/\*|[\"']")
+
+
+def _code(text: str) -> str:
+    """``text`` with its comments and string and character literals blanked
+    out (same length, line breaks kept), so a ``using`` line inside one is
+    not read as a directive."""
+    parts: list[str] = []
+    end = 0
+    m = _NOT_CODE_RE.search(text)
+    while m:
+        start = m.start()
+        if m.group() == "//":
+            stop = text.find("\n", start)
+        elif m.group() == "/*":
+            close = text.find("*/", start + 2)
+            stop = -1 if close < 0 else close + 2
+        else:
+            stop = _literal_end(text, start)
+        if stop < 0:
+            stop = len(text)
+        parts += [text[end:start], re.sub(r"[^\n]", " ", text[start:stop])]
+        end = stop
+        m = _NOT_CODE_RE.search(text, end)
+    parts.append(text[end:])
+    return "".join(parts)
+
+
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
 
 
@@ -391,7 +420,7 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
     """Read one snapshot; ``None`` when ``text`` has no ``BuildModel``."""
     if "ModelSnapshot" not in text or "modelBuilder" not in text:
         return None
-    usings = frozenset(_USING_RE.findall(text))
+    usings = frozenset(_USING_RE.findall(_code(text)))
     blocks: list[tuple[str, int, str, int]] = []
     for m in _ENTITY_RE.finditer(text):
         end = _closing(text, m.end())

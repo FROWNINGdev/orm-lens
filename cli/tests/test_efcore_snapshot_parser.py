@@ -775,3 +775,34 @@ def test_a_global_using_counts_like_a_using(tmp_path: Path) -> None:
     assert read("global using NetTopologySuite.Geometries;", "global") == imported
     assert read("using global::NetTopologySuite.Geometries;", "alias") == imported
     assert read("global using global::NetTopologySuite.Geometries;", "both") == imported
+
+
+def test_a_using_in_a_comment_or_a_string_is_not_an_import(tmp_path: Path) -> None:
+    # Only code imports a namespace. EF Core writes no block comment and no
+    # multi-line string, but a snapshot can be edited by hand.
+    def read(text: str, folder: str) -> list[tuple[str, bool, str]]:
+        models = _models(_write(tmp_path / folder, {PATH: text}))
+        return [(f.name, f.nullable, f.args) for f in _fields(models["Map"]).values()]
+
+    imported = [
+        ("Id", False, "NOT NULL"),
+        ("Corner", True, ""),
+        ("Location", True, ""),
+    ]
+    not_imported = [
+        ("Id", False, "NOT NULL"),
+        ("Corner", False, "NOT NULL"),
+        ("Location", True, ""),
+    ]
+    block = "using App;\n/*\nusing NetTopologySuite.Geometries;\n*/"
+    assert read(SHORT_NAMES.replace("USING", block), "block") == not_imported
+    string = SHORT_NAMES.replace("USING", "using App;").replace(
+        '.HasColumnType("integer");',
+        '.HasColumnType("integer")\n.HasComment(@"Made by\nusing NetTopologySuite.Geometries;\n");',
+    )
+    assert read(string, "string") == not_imported
+    # A using after a comment is code, and a // comment hides no line below it.
+    after = "/* moved */ using NetTopologySuite.Geometries;"
+    assert read(SHORT_NAMES.replace("USING", after), "after") == imported
+    line = "// see /* below\nusing NetTopologySuite.Geometries;"
+    assert read(SHORT_NAMES.replace("USING", line), "line") == imported
