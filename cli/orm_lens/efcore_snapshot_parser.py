@@ -36,7 +36,8 @@ _MIGRATION_EXCLUDES = frozenset({"**/migrations/**"})
 _ENTITY_RE = re.compile(r'\bmodelBuilder\s*\.\s*Entity\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\w+)\s*=>\s*\{')
 _INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{")
 _CALL_RE = re.compile(r"\.\s*(\w+)\s*(?:<((?:[^<>]|<[^<>]*>)*)>)?\s*\(")
-_USING_RE = re.compile(r"^[ \t]*using[ \t]+([\w.]+)[ \t]*;", re.M)
+#: A namespace import, also written as C# 10's ``global using`` or with ``global::``.
+_USING_RE = re.compile(r"^[ \t]*(?:global[ \t]+)?using[ \t]+(?:global::)?([\w.]+)[ \t]*;", re.M)
 _ON_DELETE = {
     "Cascade": "CASCADE",
     "SetNull": "SET_NULL",

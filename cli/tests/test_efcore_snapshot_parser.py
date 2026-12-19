@@ -757,3 +757,21 @@ def test_a_short_name_is_a_provider_class_only_with_its_using(tmp_path: Path) ->
         ("Corner", True, ""),
         ("Location", True, ""),
     ]
+
+
+def test_a_global_using_counts_like_a_using(tmp_path: Path) -> None:
+    # A global using imports the namespace in this file too, and global:: is
+    # how the SDK writes the namespace in the global usings it generates.
+    def read(directive: str, folder: str) -> list[tuple[str, bool, str]]:
+        text = SHORT_NAMES.replace("USING", directive)
+        models = _models(_write(tmp_path / folder, {PATH: text}))
+        return [(f.name, f.nullable, f.args) for f in _fields(models["Map"]).values()]
+
+    imported = [
+        ("Id", False, "NOT NULL"),
+        ("Corner", True, ""),
+        ("Location", True, ""),
+    ]
+    assert read("global using NetTopologySuite.Geometries;", "global") == imported
+    assert read("using global::NetTopologySuite.Geometries;", "alias") == imported
+    assert read("global using global::NetTopologySuite.Geometries;", "both") == imported
