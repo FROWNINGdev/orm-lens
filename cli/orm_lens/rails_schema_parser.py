@@ -151,6 +151,14 @@ def singular_forms(word: str) -> list[str]:
         if lower.endswith(plural):
             out.append(word[: -len(plural)] + _IRREGULAR[plural])
             break
+    # Active Support's ``-sis`` rules: ``diagnoses`` is ``diagnosis``, ``axes`` is ``axis``.
+    for pattern, replacement in (
+        (r"(analy|ba|diagno|parenthe|progno|synop|the)s[ie]s$", r"\1sis"),
+        (r"(cris|test)(is|es)$", r"\1is"),
+        (r"^ax[ie]s$", "axis"),
+    ):
+        if re.search(pattern, word, re.I):
+            out.append(re.sub(pattern, replacement, word, flags=re.I))
     if word.endswith("ies") and len(word) > 3:
         out.append(word[:-3] + "y")
     if word.endswith("ves"):

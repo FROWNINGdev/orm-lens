@@ -147,10 +147,32 @@ def test_foreign_keys_find_their_column(tmp_path: Path) -> None:
         ("accounts", "account"), ("categories", "category"), ("statuses", "status"),
         ("boxes", "box"), ("addresses", "address"), ("people", "person"), ("wolves", "wolf"),
         ("news", "news"), ("media_attachments", "media_attachment"),
+        ("diagnoses", "diagnosis"), ("crises", "crisis"), ("theses", "thesis"), ("axes", "axis"),
+        ("synopses", "synopsis"), ("parentheses", "parenthesis"), ("prognoses", "prognosis"),
     ],
 )
 def test_singular_forms(plural: str, singular: str) -> None:
     assert singular in singular_forms(plural)
+
+
+def test_foreign_key_to_a_sis_table(tmp_path: Path) -> None:
+    # Rails leaves out ``column:`` because "diagnoses".singularize is "diagnosis".
+    schema = """\
+ActiveRecord::Schema[8.0].define(version: 2024_01_01_000000) do
+  create_table "diagnoses", force: :cascade do |t|
+    t.string "code", null: false
+  end
+
+  create_table "prescriptions", force: :cascade do |t|
+    t.bigint "diagnosis_id", null: false
+  end
+
+  add_foreign_key "prescriptions", "diagnoses", on_delete: :cascade
+end
+"""
+    models = _models(_write(tmp_path, {"db/schema.rb": schema}))
+    fk = _fields(models["prescriptions"])["diagnosis_id"]
+    assert (fk.relation_kind, fk.related_model, fk.on_delete) == ("ForeignKey", "diagnoses", "CASCADE")
 
 
 def test_diagrams(tmp_path: Path) -> None:
