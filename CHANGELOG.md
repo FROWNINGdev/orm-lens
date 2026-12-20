@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Rails: foreign keys to `diagnoses`, `crises`, `theses` and the like.**
+  `schema.rb` leaves out `column:` when it is the singular of the target table
+  followed by `_id`, and Active Support singularizes these tables to
+  `diagnosis`, `crisis`, `thesis`, `axis`, `synopsis`, `parenthesis` and
+  `prognosis`. The reader didn't know those endings, so `diagnosis_id` lost its
+  foreign key.
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.
