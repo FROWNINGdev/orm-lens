@@ -155,6 +155,30 @@ class DiffSchemasTest(unittest.TestCase):
             r = diff_schemas(old, new)
         self.assertTrue(r.is_empty(), r.to_dict())
 
+    def test_sql_default_with_hash_is_still_a_change(self) -> None:
+        # ``#`` is XOR in PostgreSQL, not the start of a Python comment.
+        def dump(default: str) -> dict:
+            model = _model("db", "users", [_scalar("flags", "integer", default)])
+            return _schema({**model, "orm": "rails"})
+
+        r = diff_schemas(dump("DEFAULT -1 # 2"), dump("DEFAULT -1 # 3"))
+        self.assertEqual([c.name for c in r.changed_fields], ["flags"])
+
+    def test_sqlalchemy_comment_does_not_hide_later_args(self) -> None:
+        # The reader puts a wrapped ``default=(1  # read\n | 2)`` on one line.
+        def dump(args: str) -> dict:
+            model = _model("app", "User", [_scalar("flags", "Integer", args)])
+            return _schema({**model, "orm": "sqlalchemy"})
+
+        r = diff_schemas(
+            dump("default=1 # read | 2, nullable=True"),
+            dump("default=1 # read | 2, nullable=False"),
+        )
+        self.assertEqual([c.name for c in r.changed_fields], ["flags"])
+        # A ``#`` inside a string is no comment.
+        r = diff_schemas(dump("default='#fff'"), dump('default="#fff"'))
+        self.assertTrue(r.is_empty(), r.to_dict())
+
     def test_changed_field_type(self) -> None:
         old = _schema(_model("blog", "Post", [_scalar("body", "CharField", "")]))
         new = _schema(_model("blog", "Post", [_scalar("body", "TextField", "")]))

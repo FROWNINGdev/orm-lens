@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **diff: a reformatted field is no longer a schema change.** A field call
   that black or ruff-format wraps over several lines, gives a trailing comma
   or switches from `'` to `"` was listed under "Changed fields", and `diff`
-  exited 1. The field arguments are now compared as parsed Python, so only a
-  real change (`max_length=100` to `200`) is reported. The output still shows
-  the text as written. Arguments that are not Python are compared as text.
+  exited 1. Django and SQLAlchemy field arguments are now compared as parsed
+  Python, so only a real change (`max_length=100` to `200`) is reported. The
+  output still shows the text as written. Arguments of the other readers, and
+  SQLAlchemy arguments that kept a `#` comment, are compared as text.
 
 ## [py-1.19.0] - 2026-12-17
 
