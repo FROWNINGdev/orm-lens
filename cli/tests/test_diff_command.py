@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import warnings
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -121,6 +122,38 @@ class DiffSchemasTest(unittest.TestCase):
         self.assertIn("args", c.changes)
         self.assertEqual(c.changes["args"]["old"], "max_length=100")
         self.assertEqual(c.changes["args"]["new"], "max_length=200")
+
+    def test_reformatted_field_args_are_not_a_change(self) -> None:
+        # What black does to a long field: wrap it, add a trailing comma,
+        # double the quotes. The field is the same.
+        old = _schema(
+            _model("blog", "Post", [_scalar(
+                "title", "CharField",
+                "max_length=100, choices=[('a', 'A')], default='a'",
+            )])
+        )
+        new = _schema(
+            _model("blog", "Post", [_scalar(
+                "title", "CharField",
+                'max_length=100,\n        choices=[("a", "A")],\n'
+                '        default="a",  # first choice',
+            )])
+        )
+        r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty(), r.to_dict())
+
+    def test_reformatted_regex_validator_is_not_a_change(self) -> None:
+        # ``'\d'`` is a SyntaxWarning when parsed; it must not reach stderr.
+        old = _schema(_model("blog", "Post", [_scalar(
+            "code", "CharField", "validators=[RegexValidator('\\d+')]",
+        )]))
+        new = _schema(_model("blog", "Post", [_scalar(
+            "code", "CharField", 'validators=[RegexValidator("\\d+")],',
+        )]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty(), r.to_dict())
 
     def test_changed_field_type(self) -> None:
         old = _schema(_model("blog", "Post", [_scalar("body", "CharField", "")]))

@@ -17,7 +17,9 @@ schema, so it can be run in CI without the source tree.
 
 from __future__ import annotations
 
+import ast
 import json
+import warnings
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -196,13 +198,48 @@ def _split_fields(model: dict) -> tuple[dict[str, dict], dict[str, dict]]:
     return scalars, relations
 
 
+def _args_shape(args: Any) -> str | None:
+    """``args`` as the call it is, without its layout, or ``None``.
+
+    ``args`` is the raw source between the field call's parentheses, so a
+    formatter that wraps the call over several lines, adds a trailing comma or
+    swaps ``'`` for ``"`` changes the text but not the field. The text is
+    parsed as the argument list of a call and compared as a syntax tree;
+    source that is not a Python argument list gives ``None``.
+    """
+    if not isinstance(args, str):
+        return None
+    try:
+        # The newlines keep a trailing ``# comment`` from eating the ")".
+        # ``'\d'`` in a validator is common: keep its SyntaxWarning quiet.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ast.dump(ast.parse(f"_(\n{args}\n)", mode="eval"))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _same(key: str, ov: Any, nv: Any) -> bool:
+    if ov == nv:
+        return True
+    if key != "args":
+        return False
+    shape = _args_shape(ov)
+    return shape is not None and shape == _args_shape(nv)
+
+
 def _delta(old: dict, new: dict, keys: tuple[str, ...]) -> dict[str, dict[str, Any]]:
-    """Return ``{key: {"old": ..., "new": ...}}`` for each key that differs."""
+    """Return ``{key: {"old": ..., "new": ...}}`` for each key that differs.
+
+    ``args`` that differ only in layout (line breaks, spacing, a trailing
+    comma, quote style, comments) count as the same: like ``lineNumber``,
+    reformatting a ``models.py`` is not a schema change.
+    """
     out: dict[str, dict[str, Any]] = {}
     for k in keys:
         ov = old.get(k)
         nv = new.get(k)
-        if ov != nv:
+        if not _same(k, ov, nv):
             out[k] = {"old": ov, "new": nv}
     return out
 
