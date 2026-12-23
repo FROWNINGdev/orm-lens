@@ -17,7 +17,9 @@ schema, so it can be run in CI without the source tree.
 
 from __future__ import annotations
 
+import ast
 import json
+import warnings
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -196,13 +198,59 @@ def _split_fields(model: dict) -> tuple[dict[str, dict], dict[str, dict]]:
     return scalars, relations
 
 
-def _delta(old: dict, new: dict, keys: tuple[str, ...]) -> dict[str, dict[str, Any]]:
-    """Return ``{key: {"old": ..., "new": ...}}`` for each key that differs."""
+#: ORMs whose ``args`` are Python source. In the text of the other readers a
+#: ``#`` is not a comment (Rails: ``DEFAULT -1 # 2``) and quotes can matter.
+_PYTHON_ORMS = ("django", "sqlalchemy")
+
+
+def _args_shape(args: Any, orm: str) -> str | None:
+    """``args`` as the call it is, without its layout, or ``None``.
+
+    ``args`` is the raw source between the field call's parentheses, so a
+    formatter that wraps the call over several lines, adds a trailing comma or
+    swaps ``'`` for ``"`` changes the text but not the field. The text is
+    parsed as the argument list of a call and compared as a syntax tree;
+    source that is not a Python argument list gives ``None``.
+    """
+    if not isinstance(args, str):
+        return None
+    try:
+        # The newlines keep a trailing ``# comment`` from eating the ")".
+        # The SQLAlchemy reader joins each argument onto one line, where a
+        # ``#`` comment also swallows what follows: let it eat the ")".
+        end = "" if orm == "sqlalchemy" else "\n"
+        # ``'\d'`` in a validator is common: keep its SyntaxWarning quiet.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ast.dump(ast.parse(f"_(\n{args}{end})", mode="eval"))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _same(key: str, ov: Any, nv: Any, orms: tuple[Any, Any]) -> bool:
+    if ov == nv:
+        return True
+    if key != "args" or not all(orm in _PYTHON_ORMS for orm in orms):
+        return False
+    shape = _args_shape(ov, orms[0])
+    return shape is not None and shape == _args_shape(nv, orms[1])
+
+
+def _delta(
+    old: dict, new: dict, keys: tuple[str, ...], orms: tuple[Any, Any]
+) -> dict[str, dict[str, Any]]:
+    """Return ``{key: {"old": ..., "new": ...}}`` for each key that differs.
+
+    When both ``orms`` read Python, ``args`` that differ only in layout (line
+    breaks, spacing, a trailing comma, quote style, comments) count as the
+    same: like ``lineNumber``, reformatting a ``models.py`` is not a schema
+    change.
+    """
     out: dict[str, dict[str, Any]] = {}
     for k in keys:
         ov = old.get(k)
         nv = new.get(k)
-        if ov != nv:
+        if not _same(k, ov, nv, orms):
             out[k] = {"old": ov, "new": nv}
     return out
 
@@ -242,6 +290,10 @@ def diff_schemas(old: Any, new: Any) -> DiffResult:
     for key in common_keys:
         old_scalars, old_relations = _split_fields(old_models[key])
         new_scalars, new_relations = _split_fields(new_models[key])
+        orms = (
+            old_models[key].get("orm", "django"),
+            new_models[key].get("orm", "django"),
+        )
 
         for name in sorted(set(new_scalars) - set(old_scalars)):
             f = new_scalars[name]
@@ -254,7 +306,7 @@ def diff_schemas(old: Any, new: Any) -> DiffResult:
                 ModelFieldRef(model=key, name=name, type=str(f.get("type", "")))
             )
         for name in sorted(set(old_scalars) & set(new_scalars)):
-            delta = _delta(old_scalars[name], new_scalars[name], _CONSTRAINT_KEYS)
+            delta = _delta(old_scalars[name], new_scalars[name], _CONSTRAINT_KEYS, orms)
             if delta:
                 result.changed_fields.append(
                     FieldChange(model=key, name=name, changes=delta)
@@ -282,7 +334,10 @@ def diff_schemas(old: Any, new: Any) -> DiffResult:
             )
         for name in sorted(set(old_relations) & set(new_relations)):
             delta = _delta(
-                old_relations[name], new_relations[name], _RELATION_TARGET_KEYS
+                old_relations[name],
+                new_relations[name],
+                _RELATION_TARGET_KEYS,
+                orms,
             )
             if delta:
                 result.changed_relations.append(
