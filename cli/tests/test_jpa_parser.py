@@ -1599,3 +1599,47 @@ public class Permission {
     models = _models(tmp_path)
     assert sorted(models) == ["Permission", "ROLE_PERM", "Role"]
     assert sorted(_fields(models["ROLE_PERM"])) == ["PERM_ID", "ROLE_ID", "SORT_ORDER"]
+
+
+def test_merged_join_table_preserves_fk_metadata_primary_key_meta_and_case_sensitive_rels(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+}
+"""),
+        SRC + "FirstEmbed.java": _java("com.shop", """@Embeddable
+public class FirstEmbed {
+    @Column(name = "REF_ID") private Long refId;
+    @ManyToOne @JoinColumn(name = "ROLE_A_ID") private Role role;
+}
+"""),
+        SRC + "SecondEmbed.java": _java("com.shop", """@Embeddable
+public class SecondEmbed {
+    @ManyToOne @JoinColumn(name = "REF_ID") private Role Role;
+}
+"""),
+        SRC + "Holder.java": _java("com.shop", """@Entity @Table(name = "HOLDERS")
+public class Holder {
+    @Id @Column(name = "HOLDER_ID") private Long id;
+
+    @ElementCollection
+    @CollectionTable(name = "SHARED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_ID"))
+    private java.util.Set<FirstEmbed> firsts;
+
+    @ElementCollection
+    @CollectionTable(name = "SHARED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_B_ID"))
+    private java.util.Set<SecondEmbed> seconds;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    shared = models["SHARED_ITEMS"]
+    assert _fk(shared, "REF_ID")[:2] == ("Role", "ForeignKey")
+    rel_names = [r.name for r in shared.relationships]
+    assert "role" in rel_names
+    assert "Role" in rel_names
+    pk_fields = [f.name for f in shared.fields if f.primary_key]
+    if len(pk_fields) > 1:
+        assert shared.meta["primaryKey"] == ", ".join(pk_fields)

@@ -1346,16 +1346,30 @@ class _Builder:
             existing = junction_by_table.get(table_key)
             if existing is not None:
                 _drop_key_unique(junction)
-                have_fields = {f.name.casefold() for f in existing.fields}
+                by_name = {f.name.casefold(): f for f in existing.fields}
                 for f in junction.fields:
-                    if f.name.casefold() not in have_fields:
+                    kept = by_name.get(f.name.casefold())
+                    if kept is None:
                         existing.fields.append(f)
-                        have_fields.add(f.name.casefold())
+                        by_name[f.name.casefold()] = f
+                    else:
+                        if f.is_relation and not kept.is_relation:
+                            kept.is_relation = True
+                            kept.related_model = f.related_model
+                            kept.relation_kind = f.relation_kind
+                            kept.on_delete = f.on_delete
+                            kept.key_columns = f.key_columns
+                            kept.references = f.references
+                        if f.primary_key:
+                            kept.primary_key = True
+                pk_fields = [f.name for f in existing.fields if f.primary_key]
+                if len(pk_fields) > 1:
+                    existing.meta["primaryKey"] = ", ".join(pk_fields)
                 have_rels = {
-                    (r.name.casefold(), r.target, r.collection) for r in existing.relationships
+                    (r.name, r.target, r.collection) for r in existing.relationships
                 }
                 for r in junction.relationships:
-                    rel_key = (r.name.casefold(), r.target, r.collection)
+                    rel_key = (r.name, r.target, r.collection)
                     if rel_key not in have_rels:
                         existing.relationships.append(r)
                         have_rels.add(rel_key)
