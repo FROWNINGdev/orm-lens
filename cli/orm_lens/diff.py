@@ -35,13 +35,16 @@ _CONSTRAINT_KEYS: tuple[str, ...] = (
 )
 
 # Attributes that identify a relation target — used to detect "the same
-# relation now points somewhere else".
+# relation now points somewhere else". ``args`` is compared without regard to
+# layout, like field args, and covers what the other keys do not (blank, null,
+# db_constraint).
 _RELATION_TARGET_KEYS: tuple[str, ...] = (
     "relatedModel",
     "relationKind",
     "onDelete",
     "throughModel",
     "relatedName",
+    "args",
 )
 
 

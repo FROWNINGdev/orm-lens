@@ -217,6 +217,29 @@ class DiffSchemasTest(unittest.TestCase):
         self.assertEqual(c.changes["onDelete"]["old"], "CASCADE")
         self.assertEqual(c.changes["onDelete"]["new"], "SET_NULL")
 
+    def test_changed_relation_args(self) -> None:
+        old_rel = _relation("author")
+        old_rel["args"] = "Author, on_delete=models.CASCADE"
+        new_rel = _relation("author")
+        new_rel["args"] = "Author, blank=True, on_delete=models.CASCADE"
+        old = _schema(_model("blog", "Post", [old_rel]))
+        new = _schema(_model("blog", "Post", [new_rel]))
+        r = diff_schemas(old, new)
+        self.assertEqual(len(r.changed_relations), 1)
+        c = r.changed_relations[0]
+        self.assertIn("args", c.changes)
+        self.assertNotIn("onDelete", c.changes)
+
+    def test_relation_args_layout_only_is_not_a_change(self) -> None:
+        old_rel = _relation("author")
+        old_rel["args"] = "Author, on_delete=models.CASCADE"
+        new_rel = _relation("author")
+        new_rel["args"] = "Author,\n    on_delete=models.CASCADE,"
+        old = _schema(_model("blog", "Post", [old_rel]))
+        new = _schema(_model("blog", "Post", [new_rel]))
+        r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty())
+
     def test_mixed_changes_across_multiple_models(self) -> None:
         old = _schema(
             _model("blog", "Post", [_scalar("title"), _relation("author")]),
