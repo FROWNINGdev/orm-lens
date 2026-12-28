@@ -1347,6 +1347,7 @@ class _Builder:
             if existing is not None:
                 _drop_key_unique(junction)
                 by_name = {f.name.casefold(): f for f in existing.fields}
+                copied: list[ParsedField] = []
                 for f in junction.fields:
                     kept = by_name.get(f.name.casefold())
                     if kept is None:
@@ -1360,8 +1361,20 @@ class _Builder:
                             kept.on_delete = f.on_delete
                             kept.key_columns = f.key_columns
                             kept.references = f.references
+                            copied.append(kept)
                         if f.primary_key:
                             kept.primary_key = True
+                            kept.nullable = False
+                            flags, default = _split_default(kept.args)
+                            if not (flags == "NOT NULL" or flags.startswith("NOT NULL ")):
+                                kept.args = " ".join(
+                                    ["NOT", "NULL", *flags.split(), *([default] if default else [])]
+                                )
+                for kept in copied:
+                    kept.key_columns = tuple(
+                        by_name[c.casefold()].name if c.casefold() in by_name else c
+                        for c in kept.key_columns
+                    )
                 pk_fields = [f.name for f in existing.fields if f.primary_key]
                 if len(pk_fields) > 1:
                     existing.meta["primaryKey"] = ", ".join(pk_fields)

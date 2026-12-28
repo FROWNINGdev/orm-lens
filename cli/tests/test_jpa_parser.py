@@ -1611,13 +1611,13 @@ public class Role {
 """),
         SRC + "FirstEmbed.java": _java("com.shop", """@Embeddable
 public class FirstEmbed {
-    @Column(name = "REF_ID") private Long refId;
-    @ManyToOne @JoinColumn(name = "ROLE_A_ID") private Role role;
+    @Column(name = "REF_ID", nullable = false) private Long refId;
+    @ManyToOne @JoinColumn(name = "ROLE_A_ID", nullable = false) private Role role;
 }
 """),
         SRC + "SecondEmbed.java": _java("com.shop", """@Embeddable
 public class SecondEmbed {
-    @ManyToOne @JoinColumn(name = "REF_ID") private Role Role;
+    @ManyToOne @JoinColumn(name = "REF_ID", nullable = false) private Role Role;
 }
 """),
         SRC + "Holder.java": _java("com.shop", """@Entity @Table(name = "HOLDERS")
@@ -1641,5 +1641,54 @@ public class Holder {
     assert "role" in rel_names
     assert "Role" in rel_names
     pk_fields = [f.name for f in shared.fields if f.primary_key]
-    if len(pk_fields) > 1:
-        assert shared.meta["primaryKey"] == ", ".join(pk_fields)
+    assert pk_fields == ["HOLDER_ID", "REF_ID", "ROLE_A_ID", "HOLDER_B_ID"]
+    assert shared.meta["primaryKey"] == "HOLDER_ID, REF_ID, ROLE_A_ID, HOLDER_B_ID"
+
+
+def test_merged_join_table_normalizes_key_columns_and_promoted_pk_nullability(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+}
+"""),
+        SRC + "NullableEmbed.java": _java("com.shop", """@Embeddable
+public class NullableEmbed {
+    @Column(name = "ref_id") private Long refId;
+    @Column(name = "note") private String note;
+}
+"""),
+        SRC + "StrictEmbed.java": _java("com.shop", """@Embeddable
+public class StrictEmbed {
+    @ManyToOne @JoinColumn(name = "REF_ID", nullable = false) private Role role;
+}
+"""),
+        SRC + "Holder.java": _java("com.shop", """@Entity @Table(name = "HOLDERS")
+public class Holder {
+    @Id @Column(name = "HOLDER_ID") private Long id;
+
+    @ElementCollection
+    @CollectionTable(name = "MIXED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_ID"))
+    private java.util.Set<NullableEmbed> firsts;
+
+    @ElementCollection
+    @CollectionTable(name = "MIXED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_B_ID"))
+    private java.util.Set<StrictEmbed> seconds;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    mixed = models["MIXED_ITEMS"]
+    by_name = {f.name: f for f in mixed.fields}
+    ref = by_name["ref_id"]
+    assert ref.primary_key is True
+    assert ref.nullable is False
+    assert ref.args == "NOT NULL"
+    assert ref.key_columns == ("ref_id",)
+    note = by_name["note"]
+    assert note.primary_key is False
+    assert note.nullable is True
+    assert "NOT NULL" not in note.args
+    assert mixed.meta["primaryKey"] == "ref_id, HOLDER_B_ID"
+
