@@ -688,7 +688,9 @@ def _has_effective_default(field_call: ast.Call, field_type: str) -> bool:
         # ``db_default`` replaces ``default``: Django writes the database default
         # and fills existing rows from it, so only a literal None there is what
         # the column gets. A ``default=None`` beside it never reaches the column.
-        return not _is_none_literal(db_default)
+        # JSONField is the exception: its ``db_default=None`` is JSON ``null``,
+        # a value the NOT NULL column accepts, not SQL NULL.
+        return not _is_none_literal(db_default) or field_type.endswith("JSONField")
     if _is_none_literal(_get_kwarg(field_call, "default")):
         return False
     if field_type == "GeneratedField":

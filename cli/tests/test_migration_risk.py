@@ -204,6 +204,8 @@ class AddFieldNotNullTest(unittest.TestCase):
             "models.IntegerField(default=5)",
             "models.CharField(max_length=20, blank=True)",
             "models.IntegerField(default=None, db_default=5)",
+            # JSON null is a value: Django writes DEFAULT 'null' and the rows fill.
+            "models.JSONField(db_default=None)",
         ):
             with self.subTest(field=field), TemporaryDirectory() as tmp:
                 app = Path(tmp) / "orders"
