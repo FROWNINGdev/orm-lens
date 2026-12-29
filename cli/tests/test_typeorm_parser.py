@@ -603,6 +603,29 @@ def test_a_malformed_string_is_rejected_quickly() -> None:
     assert time.perf_counter() - start < 1
 
 
+def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) -> None:
+    # The type arguments after ``extends`` used to come off one level per
+    # regex pass. The bound is loose on purpose: the scan takes a fraction of
+    # a second.
+    depth = 64_000
+    base = "Base<" + "A<" * depth + "X" + ">" * depth + ">"
+    files = {
+        "package.json": PACKAGE,
+        "src/base.ts": BASE,
+        "src/probe.ts": (
+            "import { Column, Entity } from 'typeorm';\n"
+            "import { Base } from './base';\n\n"
+            f"@Entity()\nexport class Probe extends {base} {{\n  @Column()\n  label: string;\n}}\n"
+        ),
+    }
+    started = time.perf_counter()
+    models = _models(_write(tmp_path, files))
+    assert time.perf_counter() - started < 10
+    # ``id`` and ``createdAt`` come from Base: they are what proves the
+    # nested ``extends`` was read, ``label`` is declared on Probe itself.
+    assert {"id", "createdAt", "label"} <= set(_fields(models["Probe"]))
+
+
 @pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs named pipes")
 def test_a_package_json_pipe_is_skipped(tmp_path: Path) -> None:
     import os
@@ -780,26 +803,3 @@ def test_a_long_re_export_chain_is_followed(tmp_path: Path) -> None:
         )
     models = _models(_write(tmp_path, files))
     assert _fields(models["Deep1"])["data"].type == "json"
-
-
-def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) -> None:
-    # The type arguments after ``extends`` used to come off one level per
-    # regex pass. The bound is loose on purpose: the scan takes a fraction of
-    # a second.
-    depth = 64_000
-    base = "Base<" + "A<" * depth + "X" + ">" * depth + ">"
-    files = {
-        "package.json": PACKAGE,
-        "src/base.ts": BASE,
-        "src/probe.ts": (
-            "import { Column, Entity } from 'typeorm';\n"
-            "import { Base } from './base';\n\n"
-            f"@Entity()\nexport class Probe extends {base} {{\n  @Column()\n  label: string;\n}}\n"
-        ),
-    }
-    started = time.perf_counter()
-    models = _models(_write(tmp_path, files))
-    assert time.perf_counter() - started < 10
-    # ``id`` and ``createdAt`` come from Base: they are what proves the
-    # nested ``extends`` was read, ``label`` is declared on Probe itself.
-    assert {"id", "createdAt", "label"} <= set(_fields(models["Probe"]))
