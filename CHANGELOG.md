@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Scans no longer stall on deeply nested types or base lists.** Type
+  arguments in a JPA field type and after a TypeORM `extends`, and calls in a
+  Django base list, came off one level of nesting per pass, each pass
+  rescanning the whole text, and a call in a base list was looked for from
+  every character of a long name. A 128 KB Java file with a field typed
+  64,000 levels deep took over a minute to scan and a 40 KB `models.py` about
+  40 seconds; both now take a fraction of a second, in the CLI, the MCP
+  server and the extension. A base list with calls nested more than 64 deep
+  is left unread; everything else reads as before. Reported by @q7256 and
+  @zengjiahao-1322. (#547)
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.
