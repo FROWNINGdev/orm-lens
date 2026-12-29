@@ -837,6 +837,9 @@ class _Key:
     """(association kind, its onDelete, whether it adds default constraints)."""
     own: str | None = None
     """The attribute's own ``references`` delete policy, which wins."""
+    forced: bool = False
+    """An association's ``onUpdate`` or ``foreignKeyConstraint`` makes the
+    constraint even with ``constraints: false``."""
     field: str | None = None
     """The column a ``foreignKey`` object's ``field`` gives the key."""
     ref: str | None = None
@@ -857,7 +860,9 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
         if on_delete and (constraints or kind != "belongsToMany"):
             return on_delete
     if key.rules and not any(constraints for _, _, constraints in key.rules):
-        return None
+        # ``onUpdate`` or ``foreignKeyConstraint`` alone still makes the
+        # constraint, with no delete action: the database's NO ACTION.
+        return "NO_ACTION" if key.forced else None
     # A declared attribute is nullable only with ``allowNull: true``; one the
     # association adds is nullable unless its ``foreignKey`` says otherwise.
     nullable = key.declared_null is True if attr.declared else attr.allow_null is not False
@@ -999,6 +1004,8 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 through_keys.setdefault(id(through), (through, []))[1].extend(s[0] for s in sides)
                 continue
             k.rules.append((assoc.kind, on_delete, constraints))
+            if _string(assoc.options.get("onUpdate", "")) or _bool(assoc.options.get("foreignKeyConstraint")) is True:
+                k.forced = True
             k.field = k.field or given.field
             if k.allow_null is None:
                 k.allow_null = given.allow_null

@@ -868,13 +868,15 @@ const Post = sequelize.define("Post", {
         ("belongsTo", 'onDelete: "CASCADE"', "Child", "CASCADE"),
         ("hasOne", 'onDelete: "RESTRICT"', "Child", "RESTRICT"),
         ("hasMany", 'onDelete: "SET NULL"', "Child", "SET_NULL"),
-        ("belongsTo", 'onUpdate: "CASCADE"', "Child", None),
-        ("belongsTo", "foreignKeyConstraint: true", "Child", None),
+        # The constraint is still made, with no delete action of its own.
+        ("belongsTo", 'onUpdate: "CASCADE"', "Child", "NO_ACTION"),
+        ("belongsTo", "foreignKeyConstraint: true", "Child", "NO_ACTION"),
+        ("hasMany", 'onUpdate: "CASCADE"', "Child", "NO_ACTION"),
         ("belongsTo", "", "Child", None),
     ],
-    ids=["belongs-to", "has-one", "has-many", "update-only", "constraint-only", "no-action"],
+    ids=["belongs-to", "has-one", "has-many", "update-only", "constraint-only", "has-many-update-only", "no-options"],
 )
-def test_constraints_false_keeps_only_an_explicit_delete_action(
+def test_constraints_false_drops_only_the_default_delete_action(
     tmp_path: Path, association: str, options: str, holder: str, expected: str | None,
 ) -> None:
     source, target = ("Child", "Parent") if association == "belongsTo" else ("Parent", "Child")
