@@ -2,7 +2,7 @@
   "name": "django-orm-lens",
   "displayName": "ORM Lens for Django — ER Diagram, N+1 & Autocomplete",
   "description": "Autocomplete Django model fields and lookups inside .filter(), and see your entire schema in your editor. Live sidebar, ER diagrams, impact analysis, blast radius and schema drift. Static analysis - no DB, no Django boot. Free and MIT, no Pro tier.",
-  "version": "0.22.8",
+  "version": "0.23.0",
   "preview": false,
   "galleryBanner": {
     "color": "#0c4b33",
@@ -327,7 +327,7 @@
     "publish": "vsce publish"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/vscode": "^1.85.0",
@@ -337,7 +337,7 @@
     "typescript": "^5.4.0"
   },
   "dependencies": {
-    "@xyflow/react": "^13.0.3",
+    "@xyflow/react": "^13.1.0",
     "elkjs": "^0.12.2",
     "html-to-image": "^1.11.13",
     "react": "^19.3.1",

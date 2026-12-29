@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.FROWNINGdev/orm-lens",
   "title": "ORM Lens",
-  "description": "Django and SQLAlchemy static analysis: models, relations, migrations, Alembic, N+1.",
-  "version": "1.18.8",
+  "description": "Static ORM schema analysis: Django, SQLAlchemy, Prisma, Rails, EF Core, JPA and more. No DB.",
+  "version": "1.19.0",
   "repository": {
     "url": "https://github.com/FROWNINGdev/orm-lens",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "orm-lens",
-      "version": "1.18.8",
+      "version": "1.19.0",
       "transport": {
         "type": "stdio"
       },

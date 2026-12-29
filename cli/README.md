@@ -218,7 +218,7 @@ pre-commit users get two ready-made hooks:
 ```yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.8
+    rev: py-v1.19.0
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
