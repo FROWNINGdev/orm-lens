@@ -13,6 +13,13 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    # The requirements here are lower bounds (`pytest>=8`), and the package
+    # still supports Python 3.9. The default strategy raises a bound to the
+    # newest release, which for pytest 9.2, twine 7 and setuptools 84 means a
+    # version that needs Python 3.10: PRs #540, #543 and #544 could not even
+    # install on the 3.9 job. A bound that already allows the new release is
+    # left alone; it is raised only when it has to be.
+    versioning-strategy: "increase-if-necessary"
     labels:
       - "dependencies"
       - "python"
