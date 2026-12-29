@@ -7,6 +7,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Scans no longer stall on deeply nested types or base lists.** Type
+  arguments in a JPA field type and after a TypeORM `extends`, and calls in a
+  Django base list, came off one level of nesting per pass, each pass
+  rescanning the whole text, and a call in a base list was looked for from
+  every character of a long name. A 128 KB Java file with a field typed
+  64,000 levels deep took over a minute to scan and a 40 KB `models.py` about
+  40 seconds; both now take a fraction of a second, in the CLI, the MCP
+  server and the extension. A base list with calls nested more than 64 deep
+  is left unread; everything else reads as before. Reported by @q7256 and
+  @zengjiahao-1322 (#547).
+
+### Fixed
+
+- **`default=None` on a NOT NULL column is a migration risk.** `migration-risk`
+  treated `AddField` with `default=None` — and `db_default=None` — as safe
+  because a default was written. Django passes that `None` to the schema
+  editor's `_effective_default`, so the `ADD COLUMN` fails on a populated table
+  with `IntegrityError: NOT NULL constraint failed`, exactly as a missing
+  default does. A literal `None` settles the question before the `blank=True` and
+  `auto_now` fills Django would otherwise use, and `db_default=None` does so even
+  when a Python `default` is set, since `db_default` replaces it.
+  `add_field_not_null_no_default` reports all of them and names the keyword it
+  found. `default=None` beside a usable `db_default` stays safe, and so does
+  `db_default=None` on a `JSONField`, which stores JSON `null`. Checked against
+  Django 5.0 to 6.0 on SQLite (#518).
+
+- **diff: a reformatted field is no longer a schema change.** A field call
+  that black or ruff-format wraps over several lines, gives a trailing comma
+  or switches from `'` to `"` was listed under "Changed fields", and `diff`
+  exited 1. Django and SQLAlchemy field arguments are now compared as parsed
+  Python, so only a real change (`max_length=100` to `200`) is reported. The
+  output still shows the text as written. Arguments of the other readers, and
+  SQLAlchemy arguments that kept a `#` comment, are compared as text (#545).
+
+- **diff: a change to a relation's arguments is reported.** `null=True` or
+  `db_index=False` added to a `ForeignKey`, a SQLAlchemy foreign-key column
+  that became `nullable=False`, or one that lost its `NOT NULL` in a Rails
+  schema left the output empty: only the target, the kind, `on_delete`, the
+  through model and `related_name` of a relation were compared. Its arguments
+  are now compared the way a field's are, so such a change is listed under
+  "Changed relations" and `diff` exits 1 (#545).
+
+- **EF Core: a `string` key is `NOT NULL`.** A key column whose CLR type is a
+  reference type (`string`, `byte[]`) was already read as not nullable, but its
+  `args` stayed empty, so `describe`, `scan` and the MCP `describe_model` tool
+  showed no `NOT NULL` for it. ASP.NET Identity's `AspNetUsers` and
+  `AspNetRoles` tables use such a key. Fixes #524 (#531).
+
+- **EF Core: `List<string>`, `NpgsqlTsVector` and other class types are
+  nullable.** Only `string`, `byte[]`, `object` and arrays were known as
+  reference types, so a `List<string>` (`text[]`), `Dictionary<string, string>`
+  (`hstore`), `NpgsqlTsVector`, `IPAddress`, a NetTopologySuite geometry or a
+  pgvector `Vector` column without `IsRequired()` was read as `NOT NULL`. They
+  are nullable unless `IsRequired()` now, with or without a namespace.
+  Generic structs (`NpgsqlRange<int>`, SQL Server's `SqlVector<float>`) and
+  enums stay `NOT NULL`. Fixes #525 (#536).
+
+- **JPA: a join table named from both sides is one table.** Two owning
+  `@ManyToMany` sides that name the same `@JoinTable`, with no `mappedBy`, gave
+  two models: the table and a phantom `<table>_join` with the same keys.
+  Hibernate builds one table, and so does the reader now: the second side's
+  columns are merged into the first, with names compared without case. A join
+  table that collides with an entity's table is still listed as
+  `<table>_join`. BroadleafCommerce goes from 186 models and 235 keys to 181
+  and 225. Fixes #528 (#533).
+
+- **Rails: foreign keys to `diagnoses`, `crises`, `theses` and the like.**
+  `schema.rb` leaves out `column:` when it is the singular of the target table
+  followed by `_id`, and Active Support singularizes these tables to
+  `diagnosis`, `crisis`, `thesis`, `axis`, `synopsis`, `parenthesis` and
+  `prognosis`. The reader didn't know those endings, so `diagnosis_id` lost its
+  foreign key. Fixes #537 (#538).
+
+- **Sequelize: `constraints: false` keeps an explicit delete action.** A
+  `belongsTo`, `hasOne` or `hasMany` with `constraints: false` and an
+  `onDelete` still gets its foreign key from Sequelize, with that action; the
+  key was read as having no constraint. Without `onDelete` no default action
+  is added, and join-table keys are unchanged. With only `onUpdate` or
+  `foreignKeyConstraint: true` the key is `NO ACTION`, as Sequelize still
+  makes the constraint. Fixes #522 (#532).
+
+- **Sequelize keys declared with `references` take the association's delete
+  policy.** A key attribute that declares `references` without its own
+  `onDelete` was reported as `NO ACTION` even when a `belongsTo`, `hasOne`,
+  `hasMany` or `belongsToMany` on that key sets one. The association's
+  `onDelete`, or its default, now applies, as in Sequelize. An `onDelete`
+  written on the attribute still wins, and a key with no association stays
+  `NO ACTION`. Fixes #521 (#535).
+
+- **TypeORM: `@Tree("materialized-path")` and `@Tree("nested-set")` columns.**
+  TypeORM adds `mpath` (`varchar`, nullable, default `''`) to the table of a
+  materialized-path entity, and `nsleft` and `nsright` (`integer`, `NOT NULL`,
+  defaults 1 and 2) to a nested-set one. The reader showed neither. A column
+  the entity declares under one of those names is kept as written.
+  Fixes #527 (#530).
+
+- **TypeORM: `@TreeParent()` is a key to the entity's own table.**
+  `@TreeParent()` is a many-to-one to the same entity for every tree type: the
+  table gets a nullable `parentId` with a foreign key to itself, and the
+  `onDelete` of the decorator's options. The reader ignored the decorator, so
+  tree entities lost the column and their self-reference. Fixes #526 (#534).
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.
