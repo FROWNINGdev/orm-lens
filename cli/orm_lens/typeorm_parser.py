@@ -1278,8 +1278,9 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
 
     # Explicit columns from single-table children take priority over defaults.
     for f, cls in entities:
-        if (table := tables.get(id(cls))) is not None:
-            _tree_columns(project, f, cls, table)
+        tree_table = tables.get(id(cls))
+        if tree_table is not None:
+            _tree_columns(project, f, cls, tree_table)
 
     for t in tables.values():
         if len(t.primary_columns()) > 1:
@@ -1409,6 +1410,7 @@ def _tree_columns(project: _Project, f: _File, cls: _Class, table: _Table) -> No
         if project.decorator(f, decorator) != "Tree" or not decorator.args:
             continue
         strategy = _string(f.source.raw(decorator.args[0]))
+        columns: tuple[tuple[str, str, str, bool], ...]
         if strategy == "materialized-path":
             columns = (("mpath", "varchar", "DEFAULT ''", True),)
         elif strategy == "nested-set":
