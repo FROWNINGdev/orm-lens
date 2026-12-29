@@ -4,6 +4,7 @@ join tables, single-table inheritance, and the commands that show them."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -779,3 +780,24 @@ def test_a_long_re_export_chain_is_followed(tmp_path: Path) -> None:
         )
     models = _models(_write(tmp_path, files))
     assert _fields(models["Deep1"])["data"].type == "json"
+
+
+def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) -> None:
+    # The type arguments after ``extends`` used to come off one level per
+    # regex pass. The bound is loose on purpose: the scan takes a fraction of
+    # a second.
+    depth = 64_000
+    base = "Base<" + "A<" * depth + "X" + ">" * depth + ">"
+    files = {
+        "package.json": PACKAGE,
+        "src/base.ts": BASE,
+        "src/probe.ts": (
+            "import { Column, Entity } from 'typeorm';\n"
+            "import { Base } from './base';\n\n"
+            f"@Entity()\nexport class Probe extends {base} {{\n  @Column()\n  label: string;\n}}\n"
+        ),
+    }
+    started = time.perf_counter()
+    models = _models(_write(tmp_path, files))
+    assert time.perf_counter() - started < 10
+    assert "label" in _fields(models["Probe"])

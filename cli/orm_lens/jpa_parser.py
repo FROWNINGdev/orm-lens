@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
+from ._text import strip_angle_groups
 from .models import ParsedField, ParsedModel, ParsedRelationship
 
 _MAX_BYTES = 2_000_000
@@ -292,13 +293,7 @@ def _class_literal(raw: str | None) -> str | None:
 
 def _base_type(java_type: str) -> str:
     """``java.util.List<Order>[]`` -> ``java.util.List``."""
-    t = java_type
-    while True:
-        stripped = re.sub(r"<[^<>]*>", "", t)
-        if stripped == t:
-            break
-        t = stripped
-    return re.sub(r"[\s\[\]]|\.\.\.", "", t)
+    return re.sub(r"[\s\[\]]|\.\.\.", "", strip_angle_groups(java_type))
 
 
 def _type_args(java_type: str) -> list[str]:

@@ -128,7 +128,18 @@ const CLASS_START_RE =
 // A call in a base list, e.g. `ExportModelOperationsMixin("recipe")` — its
 // result can't be resolved statically, so `readMultilineClass` drops the
 // call and keeps the other bases (issue #335).
-const CALL_IN_BASES_RE = /[A-Za-z_][\w.]*\s*\([^()]*\)/g;
+//
+// The match starts at the beginning of the dotted word, not at whichever of
+// its characters the scan happens to be on: unanchored, a long name was
+// rescanned from each of its characters, so one replacement was quadratic in
+// the length of the name. The group is what comes before the word's first
+// letter (digits, dots); it is put back, as the unanchored pattern never
+// removed it either.
+const CALL_IN_BASES_RE = /(?<![\w.])((?:[^\WA-Za-z_]|\.)*)[A-Za-z_][\w.]*\s*\([^()]*\)/g;
+// Each pass drops one level of nested calls and rescans the base list. Real
+// base lists nest two or three deep; a header nested deeper than this is left
+// alone instead of being rescanned once per level.
+const MAX_CALL_NESTING = 64;
 
 function readMultilineClass(
   lines: string[],
@@ -149,15 +160,15 @@ function readMultilineClass(
     if (sawOpen && depth === 0) {
       const [head, ...restParts] = buffer.split('(');
       let rest = restParts.join('(');
-      let stripped = rest;
-      do {
+      for (let pass = 0; pass < MAX_CALL_NESTING; pass++) {
         // `Mixin("label")` in a base list is a call whose result can't be
         // resolved statically; drop it, keep the other bases. The loop
         // strips nested calls from the inside out, so
         // `Mixin(get_label("x"))` is dropped in two passes.
+        const stripped = rest.replace(CALL_IN_BASES_RE, '$1');
+        if (stripped === rest) break;
         rest = stripped;
-        stripped = rest.replace(CALL_IN_BASES_RE, '');
-      } while (stripped !== rest);
+      }
       const m = (head + '(' + rest).match(CLASS_RE);
       if (m) return { match: m, endIdx: i };
       break;

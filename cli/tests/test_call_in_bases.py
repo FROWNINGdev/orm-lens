@@ -9,6 +9,7 @@ before matching, so the other bases still decide whether this is a model.
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from orm_lens.parser import parse_models_file
@@ -74,3 +75,35 @@ class CallInBasesTest(unittest.TestCase):
     def test_call_as_the_only_base_is_still_not_a_model(self) -> None:
         models = parse_models_file("shop/models.py", NO_MODEL_BASE)
         self.assertEqual(models, [])
+
+    def test_calls_nested_ten_deep_are_stripped(self) -> None:
+        models = parse_models_file("shop/models.py", _header("Ten", "A(" * 10 + '"x"' + ")" * 10))
+        self.assertEqual([m.name for m in models], ["Ten"])
+
+    def test_a_very_long_base_name_is_read_in_linear_time(self) -> None:
+        # Unanchored, the call pattern rescanned the name from each of its
+        # characters: 128 KB of it took over a minute. The bounds here are
+        # loose on purpose, the scans take milliseconds.
+        source = _header("Long", "a" * 128_000 + ', Mixin("x")')
+        started = time.perf_counter()
+        models = parse_models_file("shop/models.py", source)
+        self.assertLess(time.perf_counter() - started, 5)
+        self.assertEqual([m.name for m in models], ["Long"])
+
+    def test_calls_nested_past_the_limit_do_not_stall_the_scan(self) -> None:
+        # One rescan per level took 39 seconds at this depth. Nothing writes
+        # a base list like this, so the header is left unread instead.
+        depth = 8_000
+        source = _header("Deep", "mix(" * depth + '"x"' + ")" * depth)
+        started = time.perf_counter()
+        models = parse_models_file("shop/models.py", source)
+        self.assertLess(time.perf_counter() - started, 5)
+        self.assertEqual(models, [])
+
+
+def _header(name: str, first_base: str) -> str:
+    return (
+        "from django.db import models\n\n\n"
+        f"class {name}({first_base}, models.Model):\n"
+        "    text = models.TextField()\n"
+    )
