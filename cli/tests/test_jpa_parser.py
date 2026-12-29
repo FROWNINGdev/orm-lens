@@ -1553,3 +1553,4 @@ def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) ->
     models = _models(tmp_path)
     assert time.perf_counter() - started < 10
     assert _row(models["Probe"], "id")[3] is True
+    assert "field" in _fields(models["Probe"])

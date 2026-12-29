@@ -100,6 +100,22 @@ class CallInBasesTest(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 5)
         self.assertEqual(models, [])
 
+    def test_calls_nested_to_the_limit_are_still_stripped(self) -> None:
+        source = _header("Edge", "A(" * 64 + '"x"' + ")" * 64)
+        self.assertEqual([m.name for m in parse_models_file("shop/models.py", source)], ["Edge"])
+
+    def test_a_half_stripped_base_list_is_not_read_as_a_header(self) -> None:
+        # One level past the limit leaves ``Mixin({f(): 1})`` behind, and the
+        # ``):`` after the dictionary key looks like the end of a class
+        # header. The bases came back as ``["models.Model", "Mixin({f("]``.
+        inner = "f(" * 65 + '"x"' + ")" * 65
+        source = (
+            "from django.db import models\n\n\n"
+            f"class Probe(models.Model, Mixin({{{inner}: 1}})):\n"
+            "    text = models.TextField()\n"
+        )
+        self.assertEqual(parse_models_file("shop/models.py", source), [])
+
 
 def _header(name: str, first_base: str) -> str:
     return (

@@ -160,7 +160,8 @@ function readMultilineClass(
     if (sawOpen && depth === 0) {
       const [head, ...restParts] = buffer.split('(');
       let rest = restParts.join('(');
-      for (let pass = 0; pass < MAX_CALL_NESTING; pass++) {
+      let pass = 0;
+      for (; pass < MAX_CALL_NESTING; pass++) {
         // `Mixin("label")` in a base list is a call whose result can't be
         // resolved statically; drop it, keep the other bases. The loop
         // strips nested calls from the inside out, so
@@ -169,6 +170,11 @@ function readMultilineClass(
         if (stripped === rest) break;
         rest = stripped;
       }
+      // Every pass still found a call. If one is left, the base list is only
+      // half reduced, and CLASS_RE would take a `):` inside it for the end of
+      // the header and return the bases cut off mid-call. Unread is the
+      // honest answer. `search` ignores the pattern's `g` flag and lastIndex.
+      if (pass === MAX_CALL_NESTING && rest.search(CALL_IN_BASES_RE) !== -1) break;
       const m = (head + '(' + rest).match(CLASS_RE);
       if (m) return { match: m, endIdx: i };
       break;

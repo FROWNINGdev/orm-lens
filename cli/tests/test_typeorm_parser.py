@@ -800,4 +800,6 @@ def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) ->
     started = time.perf_counter()
     models = _models(_write(tmp_path, files))
     assert time.perf_counter() - started < 10
-    assert "label" in _fields(models["Probe"])
+    # ``id`` and ``createdAt`` come from Base: they are what proves the
+    # nested ``extends`` was read, ``label`` is declared on Probe itself.
+    assert {"id", "createdAt", "label"} <= set(_fields(models["Probe"]))

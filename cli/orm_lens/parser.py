@@ -264,6 +264,13 @@ def _read_multiline_class(lines: Sequence[str], start: int):
                 if stripped == rest:
                     break
                 rest = stripped
+            else:
+                # Every pass still found a call. If one is left, the base
+                # list is only half reduced, and CLASS_RE would take a ``):``
+                # inside it for the end of the header and return the bases
+                # cut off mid-call. Unread is the honest answer.
+                if _CALL_IN_BASES_RE.search(rest):
+                    return None, i
             m = CLASS_RE.match(head + "(" + rest)
             if m:
                 return m, i

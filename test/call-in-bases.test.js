@@ -130,3 +130,19 @@ test('calls nested past the limit do not stall the scan', () => {
   assert.ok(performance.now() - started < 5000);
   assert.deepEqual(models, []);
 });
+
+test('calls nested to the limit are still stripped', () => {
+  const models = parseModelsFile('shop/models.py', header('Edge', 'A('.repeat(64) + '"x"' + ')'.repeat(64)));
+  assert.deepEqual(
+    models.map((m) => m.name),
+    ['Edge'],
+  );
+});
+
+// One level past the limit leaves `Mixin({f(): 1})` behind, and the `):`
+// after the dictionary key looks like the end of a class header.
+test('a half-stripped base list is not read as a header', () => {
+  const inner = 'f('.repeat(65) + '"x"' + ')'.repeat(65);
+  const source = `from django.db import models\n\n\nclass Probe(models.Model, Mixin({${inner}: 1})):\n    text = models.TextField()\n`;
+  assert.deepEqual(parseModelsFile('shop/models.py', source), []);
+});
