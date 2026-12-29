@@ -836,10 +836,12 @@ class _Key:
     rules: list[tuple[str, str | None, bool]] = field(default_factory=list)
     """(association kind, its onDelete, whether it adds default constraints)."""
     own: str | None = None
-    """The attribute's own ``references`` delete policy, which wins."""
+    """The attribute's own ``onDelete``, which wins."""
     forced: bool = False
     """An association's ``onUpdate`` or ``foreignKeyConstraint`` makes the
     constraint even with ``constraints: false``."""
+    own_reference: bool = False
+    """Whether the attribute itself declares ``references``."""
     field: str | None = None
     """The column a ``foreignKey`` object's ``field`` gives the key."""
     ref: str | None = None
@@ -859,10 +861,11 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
     for kind, on_delete, constraints in key.rules:
         if on_delete and (constraints or kind != "belongsToMany"):
             return on_delete
-    if key.rules and not any(constraints for _, _, constraints in key.rules):
-        # ``onUpdate`` or ``foreignKeyConstraint`` alone still makes the
-        # constraint, with no delete action: the database's NO ACTION.
-        return "NO_ACTION" if key.forced else None
+    if not any(constraints for _, _, constraints in key.rules):
+        # The attribute's own ``references``, or an association's ``onUpdate``
+        # or ``foreignKeyConstraint``, still makes the constraint, with no
+        # delete action: the database's NO ACTION.
+        return "NO_ACTION" if key.own_reference or key.forced else None
     # A declared attribute is nullable only with ``allowNull: true``; one the
     # association adds is nullable unless its ``foreignKey`` says otherwise.
     nullable = key.declared_null is True if attr.declared else attr.allow_null is not False
@@ -1021,7 +1024,9 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             if target is not None and id(target) in names:
                 k = key(model, attr.name, target, attr.line)
                 k.target = target
-                k.own = attr.on_delete or "NO_ACTION"
+                k.own_reference = True
+                if attr.on_delete is not None:
+                    k.own = attr.on_delete
 
     def materialize(k: _Key) -> None:
         """Add the key when the model doesn't declare it, with the type of the
