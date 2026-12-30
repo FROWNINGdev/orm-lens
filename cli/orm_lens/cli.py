@@ -660,6 +660,10 @@ def _cmd_impact(args: argparse.Namespace) -> int:
 def _cmd_blast_radius(args: argparse.Namespace) -> int:
     """Join migration risks with the code that still references what changes."""
     risks = analyze_migration_risks(args.path)
+    if not risks:
+        note = _unread_models_note(args, "blast-radius", ("django",))
+        if note:
+            print(note, file=sys.stderr)
     if args.severity != "all":
         threshold = _SEVERITY_ORDER[args.severity]
         risks = [
