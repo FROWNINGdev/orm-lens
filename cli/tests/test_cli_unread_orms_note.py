@@ -106,7 +106,18 @@ def test_json_output_is_untouched(tmp_path: Path, command: str) -> None:
     assert f"note: {command} checks" in err
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+def test_blast_radius_names_the_models_it_did_not_check(tmp_path: Path) -> None:
+    exit_code, out, err = _run(["blast-radius", "--path", str(_prisma_project(tmp_path))])
+
+    assert exit_code == 0
+    assert out == "no schema-changing operations found — nothing to review.\n"
+    assert (
+        "note: blast-radius checks Django code only, and this workspace has none. "
+        "Its 2 Prisma models were not checked"
+    ) in err
+
+
+@pytest.mark.parametrize("command", ["nplusone", "drift", "blast-radius"])
 def test_quiet_drops_the_note(tmp_path: Path, command: str) -> None:
     project = str(_prisma_project(tmp_path))
     exit_code, _, err = _run([command, "--path", project, "--quiet"])
@@ -115,7 +126,7 @@ def test_quiet_drops_the_note(tmp_path: Path, command: str) -> None:
     assert err == ""
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "blast-radius"])
 def test_no_note_when_there_is_django_code_to_check(tmp_path: Path, command: str) -> None:
     # A Django backend next to a Prisma service: the command did check
     # something, so its answer is not about nothing.
