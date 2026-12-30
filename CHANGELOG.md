@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [py-1.19.1] - 2026-12-30
+
+> A crafted file can no longer stall a scan, and 13 other fixes.
+
 ### Security
 
 - **Scans no longer stall on deeply nested types or base lists.** Type
@@ -121,7 +125,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a schema neither command looked at. Both now add a note on stderr that
   counts the models they do not read and names the commands that do (`scan`,
   `list`, `describe`, `hover`, `er`). stdout and the exit code are unchanged,
-  and `--quiet` drops the note.
+  and `--quiet` drops the note (#554).
+
+## [0.23.1] - 2026-12-30
+
+> A crafted models.py can no longer stall the model scan.
+
+### Security
+
+- **The model scan no longer stalls on a crafted base list.** A call in a
+  class's base list was looked for from every character of a long name, and
+  nested calls came off one level per pass, each pass rescanning the whole
+  header: a 40 KB `models.py` could hold the scan for about 40 seconds. It now
+  takes a fraction of a second. A base list with calls nested more than 64
+  deep is left unread; everything else reads as before. Reported by @q7256
+  and @zengjiahao-1322 (#547).
 
 ## [py-1.19.0] - 2026-12-17
 
