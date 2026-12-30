@@ -240,6 +240,28 @@ def _find_model(index: WorkspaceIndex, ref: str) -> ParsedModel | None:
     return find_model(index, ref)
 
 
+def _django_model_error(args: argparse.Namespace) -> str:
+    """Check whether a failed Django lookup names a model visible to ``list``."""
+    missing = f"error: model {args.model!r} not found"
+    try:
+        index = scan_workspace(
+            args.path, _resolve_excludes(args.exclude),
+            include_sqlalchemy=True, include_other_orms=True,
+        )
+        model = _find_model(index, args.model)
+    except Exception:
+        # A failure in an extra reader must not replace the original lookup error.
+        return missing
+    if model is None or model.orm == "django":
+        return missing
+    label = ORM_LABELS[model.orm]
+    article = "an" if label[0] in "AEIOU" else "a"
+    return (
+        f"error: {args.model!r} is {article} {label} model; "
+        f"{args.command} reads Django models only"
+    )
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     idx = _load_index(args, include_other_orms=True)
     print(format_index(idx, args.format))
@@ -459,7 +481,7 @@ def _cmd_suggest_indexes(args: argparse.Namespace) -> int:
     idx = _load_index(args)
     model = _find_model(idx, args.model)
     if model is None:
-        print(f"error: model {args.model!r} not found", file=sys.stderr)
+        print(_django_model_error(args), file=sys.stderr)
         return 2
     app_label = next((a.name for a in idx.apps if model in a.models), "")
     result = suggest_indexes(
@@ -713,7 +735,7 @@ def _cmd_cascade(args: argparse.Namespace) -> int:
     idx = _load_index(args)
     result = cascade_preview(idx, args.model)
     if "error" in result:
-        print(f"error: model {args.model!r} not found", file=sys.stderr)
+        print(_django_model_error(args), file=sys.stderr)
         return 2
     skipped_delete_receivers(result, args.path, idx)
     if args.format == "json":
