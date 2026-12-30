@@ -111,3 +111,112 @@ def test_a_clean_staged_migration_exits_zero(tmp_path: Path) -> None:
     code, files = _run(["--path", str(tmp_path), str(mig / "0001_initial.py")])
     assert code == 0
     assert files == []
+
+
+# ---------------------------------------------------------------------------
+# Hidden lower-severity findings (#559)
+#
+# The default severity is critical, so a project whose findings are all
+# warning/info used to print "No risky migration operations found." The
+# text report now says what is hidden instead.
+# ---------------------------------------------------------------------------
+
+WARNING_ONLY = """from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    dependencies = [("shop", "0001_initial")]
+    operations = [
+        migrations.AddIndex(
+            model_name="item",
+            index=models.Index(fields=["code"], name="item_code_idx"),
+        ),
+    ]
+"""
+
+WARNING_AND_INFO = """from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    dependencies = [("shop", "0001_initial")]
+    operations = [
+        migrations.AddIndex(
+            model_name="item",
+            index=models.Index(fields=["code"], name="item_code_idx"),
+        ),
+        migrations.AlterIndexTogether(
+            name="item",
+            index_together={("code", "sku")},
+        ),
+    ]
+"""
+
+
+def _hidden_project(tmp_path: Path, second_migration: str | None) -> Path:
+    mig = tmp_path / "shop" / "migrations"
+    mig.mkdir(parents=True)
+    (tmp_path / "shop" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "shop" / "models.py").write_text(
+        "from django.db import models\n\n\nclass Item(models.Model):\n"
+        "    code = models.CharField(max_length=10)\n"
+        "    sku = models.CharField(max_length=10)\n",
+        encoding="utf-8",
+    )
+    (mig / "__init__.py").write_text("", encoding="utf-8")
+    (mig / "0001_initial.py").write_text(INITIAL, encoding="utf-8")
+    if second_migration is not None:
+        (mig / "0002_change.py").write_text(second_migration, encoding="utf-8")
+    return mig
+
+
+def _run_text(argv: list[str]) -> tuple[int, str]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = main(["migration-risk", *argv])
+    return code, out.getvalue()
+
+
+def test_one_hidden_warning_level_is_named(tmp_path: Path) -> None:
+    _hidden_project(tmp_path, WARNING_ONLY)
+    code, out = _run_text(["--path", str(tmp_path)])
+    assert code == 0
+    assert out.strip() == (
+        "No critical migration risks. 1 warning is hidden: "
+        "pass --severity all to see it."
+    )
+
+
+def test_two_hidden_levels_are_named(tmp_path: Path) -> None:
+    _hidden_project(tmp_path, WARNING_AND_INFO)
+    code, out = _run_text(["--path", str(tmp_path)])
+    assert code == 0
+    assert out.strip() == (
+        "No critical migration risks. 1 warning and 1 info finding are "
+        "hidden: pass --severity all to see them."
+    )
+
+
+def test_nothing_found_keeps_the_original_line(tmp_path: Path) -> None:
+    _hidden_project(tmp_path, None)
+    code, out = _run_text(["--path", str(tmp_path)])
+    assert code == 0
+    assert out.strip() == "No risky migration operations found."
+
+
+def test_severity_all_prints_no_hidden_line(tmp_path: Path) -> None:
+    _hidden_project(tmp_path, WARNING_ONLY)
+    code, out = _run_text(["--path", str(tmp_path), "--severity", "all"])
+    assert code == 0
+    assert "AddIndex" in out
+    assert "hidden" not in out
+
+
+def test_only_narrowing_does_not_claim_outside_findings_hidden(
+    tmp_path: Path,
+) -> None:
+    mig = _hidden_project(tmp_path, WARNING_ONLY)
+    code, out = _run_text(
+        ["--path", str(tmp_path), "--only", str(mig / "0001_initial.py")]
+    )
+    assert code == 0
+    assert out.strip() == "No risky migration operations found."
