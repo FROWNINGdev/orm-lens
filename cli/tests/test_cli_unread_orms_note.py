@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,59 @@ def test_one_model_is_singular(tmp_path: Path) -> None:
     _, _, err = _run(["nplusone", "--path", str(_prisma_project(tmp_path, one))])
 
     assert "Its 1 Prisma model was not checked" in err
+
+
+def test_impact_names_the_models_it_did_not_check(tmp_path: Path) -> None:
+    args = ["impact", "User", "--path", str(_prisma_project(tmp_path))]
+    exit_code, out, err = _run(args)
+
+    assert exit_code == 0
+    assert out == "no references to 'User' found.\n"
+    assert (
+        "note: impact checks Django and SQLAlchemy code only, and this workspace has none. "
+        "Its 2 Prisma models were not checked"
+    ) in err
+
+    exit_code, out, err = _run([*args, "--format", "json"])
+    assert exit_code == 0
+    assert json.loads(out) == {"needle": "User", "findings": []}
+    assert "note: impact checks Django and SQLAlchemy code only" in err
+
+    assert _run([*args, "--quiet"]) == (0, "no references to 'User' found.\n", "")
+
+
+def test_impact_skips_the_note_when_django_models_exist(tmp_path: Path) -> None:
+    project = _prisma_project(_django_app(tmp_path))
+    _, out, err = _run(["impact", "User", "--path", str(project)])
+
+    assert out == "no references to 'User' found.\n"
+    assert "note:" not in err
+
+
+def test_impact_skips_the_note_when_sqlalchemy_models_exist(tmp_path: Path) -> None:
+    project = _prisma_project(tmp_path)
+    (project / "tables.py").write_text(
+        "from sqlalchemy import Column, Integer\n"
+        "from sqlalchemy.orm import declarative_base\n"
+        "Base = declarative_base()\n"
+        "class Author(Base):\n"
+        "    __tablename__ = 'authors'\n"
+        "    id = Column(Integer, primary_key=True)\n",
+        encoding="utf-8",
+    )
+    _, out, err = _run(["impact", "User", "--path", str(project)])
+
+    assert out == "no references to 'User' found.\n"
+    assert "note:" not in err
+
+
+def test_impact_skips_the_note_when_it_found_references(tmp_path: Path) -> None:
+    project = _prisma_project(tmp_path)
+    (project / "views.py").write_text("users = User.objects.all()\n", encoding="utf-8")
+    _, out, err = _run(["impact", "User", "--path", str(project)])
+
+    assert "views.py:1" in out
+    assert "note:" not in err
 
 
 @pytest.mark.parametrize("command", ["nplusone", "drift"])

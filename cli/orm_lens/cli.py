@@ -624,6 +624,10 @@ def _cmd_stats_sql(_args: argparse.Namespace) -> int:
 def _cmd_impact(args: argparse.Namespace) -> int:
     """Every reference to a model or field name, grouped by Django layer."""
     findings = scan_impact(args.path, args.name)
+    if not findings:
+        note = _unread_models_note(args, "impact", ("django", "sqlalchemy"))
+        if note:
+            print(note, file=sys.stderr)
     if args.confidence != "all":
         threshold = {"certain": 0, "likely": 1, "possibly": 2}[args.confidence]
         rank = {"certain": 0, "likely": 1, "possibly": 2}
