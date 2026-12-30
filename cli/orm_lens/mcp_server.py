@@ -469,6 +469,12 @@ _WORKSPACE_HINT = (
     "or the migrations)."
 )
 
+# Django-only tools say so up front: on another ORM they return an empty
+# result, which an agent would otherwise report as a clean schema.
+_ONLY_ON_OTHER_ORM = "{orms} only: on a project of another ORM this returns an empty result. "
+_DJANGO_ONLY = _ONLY_ON_OTHER_ORM.format(orms="Django")
+_DJANGO_AND_SQLALCHEMY_ONLY = _ONLY_ON_OTHER_ORM.format(orms="Django and SQLAlchemy")
+
 TOOLS: dict[str, dict[str, Any]] = {
     "list_apps": {
         "handler": _tool_list_apps,
@@ -509,7 +515,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "cascade_preview": {
         "handler": _tool_cascade_preview,
         "description": (
-            "Blast radius of deleting a row: inbound relations grouped by "
+            _DJANGO_ONLY
+            + "Blast radius of deleting a row: inbound relations grouped by "
             "on_delete behavior (cascade_kills, set_null, protected, "
             "unhandled for DO_NOTHING, custom for manual review). DB_CASCADE entries list the "
             "pre_delete/post_delete receivers that will not run as "
@@ -527,7 +534,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "describe_migration_dependency": {
         "handler": _tool_describe_migration_dependency,
         "description": (
-            "Return per-app migration DAG (dependencies, roots, leaves, "
+            _DJANGO_ONLY
+            + "Return per-app migration DAG (dependencies, roots, leaves, "
             "cross-app deps) from static AST parse of migrations/*.py. No "
             "Django boot, no DB. Lets agents debug migration conflicts "
             "safely." + _WORKSPACE_HINT
@@ -536,7 +544,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "suggest_indexes": {
         "handler": _tool_suggest_indexes,
         "description": (
-            "Static analysis of every filter/exclude/get/order_by/aggregate "
+            _DJANGO_ONLY
+            + "Static analysis of every filter/exclude/get/order_by/aggregate "
             "usage of a model across the workspace. Returns field-usage "
             "frequency and proposes Meta.indexes covering entries. "
             "Zero-runtime, no DB, no Django boot." + _WORKSPACE_HINT
@@ -545,7 +554,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "signal_graph": {
         "handler": _tool_signal_graph,
         "description": (
-            "Parse every @receiver() decorator, signal.connect() call and "
+            _DJANGO_ONLY
+            + "Parse every @receiver() decorator, signal.connect() call and "
             "Signal() definition in "
             "the workspace. Returns sender->signal->handler DAG plus custom-"
             "signal send-sites and orphan handlers. Zero-runtime, no DB, no "
@@ -567,7 +577,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "blast_radius": {
         "handler": _tool_blast_radius,
         "description": (
-            "What a destructive schema change actually hits. Joins migration "
+            _DJANGO_ONLY
+            + "What a destructive schema change actually hits. Joins migration "
             "risk rules with a workspace-wide reference scan: for every "
             "RemoveField / DeleteModel / RenameField / RenameModel / "
             "AlterField it reports the risks, the code still reading the "
@@ -582,7 +593,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "drift": {
         "handler": _tool_drift,
         "description": (
-            "Do the migrations still describe the models? Replays each app's "
+            _DJANGO_ONLY
+            + "Do the migrations still describe the models? Replays each app's "
             "migrations into the field set they imply and diffs it against "
             "models.py - makemigrations --check without a settings module, "
             "an app registry or an installed dependency. Reports fields "
@@ -594,7 +606,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     "impact": {
         "handler": _tool_impact,
         "description": (
-            "Everything that still references a field or model name, grouped "
+            # A text search over .py files and templates: it finds references
+            # in any Python project, so SQLAlchemy code is covered too.
+            _DJANGO_AND_SQLALCHEMY_ONLY
+            + "Everything that still references a field or model name, grouped "
             "by Django layer (models, serializers, forms, admin, views, urls, "
             "templates, tests, migrations), each finding tagged certain / "
             "likely / possibly. Answers 'what breaks if I remove this?'. "
@@ -605,7 +620,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "nplusone_scan": {
         "handler": _tool_nplusone_scan,
         "description": (
-            "Static scan for Django ORM N+1 anti-patterns. Walks every .py "
+            _DJANGO_AND_SQLALCHEMY_ONLY
+            + "Static scan for Django ORM N+1 anti-patterns. Walks every .py "
             "file, finds 'for x in <queryset>:' loops that touch related "
             "objects (FK/O2O/M2M/reverse) without matching select_related "
             "or prefetch_related. SQLAlchemy loops that read a lazy "
