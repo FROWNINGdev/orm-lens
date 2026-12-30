@@ -36,6 +36,8 @@ _MIGRATION_EXCLUDES = frozenset({"**/migrations/**"})
 _ENTITY_RE = re.compile(r'\bmodelBuilder\s*\.\s*Entity\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\w+)\s*=>\s*\{')
 _INDEX_ARRAY_RE = re.compile(r"\.\s*HasIndex\s*\(\s*new\s*(?:string\s*)?\[\s*\]\s*\{")
 _CALL_RE = re.compile(r"\.\s*(\w+)\s*(?:<((?:[^<>]|<[^<>]*>)*)>)?\s*\(")
+#: A namespace import, also written as C# 10's ``global using`` or with ``global::``.
+_USING_RE = re.compile(r"^[ \t]*(?:global[ \t]+)?using[ \t]+(?:global::)?([\w.]+)[ \t]*;", re.M)
 _ON_DELETE = {
     "Cascade": "CASCADE",
     "SetNull": "SET_NULL",
@@ -48,6 +50,42 @@ _ON_DELETE = {
 }
 #: CLR types that are reference types, so optional unless ``IsRequired()``.
 _REFERENCE_TYPES = frozenset({"string", "byte[]", "object"})
+#: Common classes that Npgsql, NetTopologySuite and pgvector map to a column,
+#: so reference types too.
+_PROVIDER_CLASSES = frozenset(
+    {
+        "System.Collections.BitArray",
+        "System.Net.IPAddress",
+        "System.Net.NetworkInformation.PhysicalAddress",
+        "System.Text.Json.JsonDocument",
+        "NpgsqlTypes.NpgsqlTsQuery",
+        "NpgsqlTypes.NpgsqlTsVector",
+        "NetTopologySuite.Geometries.Geometry",
+        "NetTopologySuite.Geometries.GeometryCollection",
+        "NetTopologySuite.Geometries.LineString",
+        "NetTopologySuite.Geometries.MultiLineString",
+        "NetTopologySuite.Geometries.MultiPoint",
+        "NetTopologySuite.Geometries.MultiPolygon",
+        "NetTopologySuite.Geometries.Point",
+        "NetTopologySuite.Geometries.Polygon",
+        "Pgvector.HalfVector",
+        "Pgvector.SparseVector",
+        "Pgvector.Vector",
+    }
+)
+#: A snapshot writes the full name (``System.Net.IPAddress``) or the short one
+#: with a ``using`` of its namespace, which EF Core writes for the type of every
+#: property. So an enum that shares a short name (``App.Point``, or ``Point``
+#: under ``using App;``) stays a value type.
+_PROVIDER_NAMESPACES = {n.rsplit(".", 1)[1]: n.rsplit(".", 1)[0] for n in _PROVIDER_CLASSES}
+#: Generic types that are structs: Npgsql's ranges, ``cidr`` before Npgsql 8
+#: (``ValueTuple<IPAddress, int>``) and SQL Server's ``SqlVector<float>``.
+#: Any other generic type (``List<string>``, ``Dictionary<string, string>``) is
+#: read as a class: the snapshot does not say which it is. An app's own struct
+#: does not show up there, since a snapshot writes a value converter's provider
+#: type, but a provider's generic struct missing here reads as nullable unless
+#: ``IsRequired()``.
+_GENERIC_STRUCTS = frozenset({"NpgsqlRange", "SqlVector", "ValueTuple"})
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +139,35 @@ def _literal_end(text: str, start: int) -> int:
         end = text.find("'", start + 3)
         return len(text) if end < 0 else end + 1
     return start + 3 if text[start + 2 : start + 3] == "'" else start + 1
+
+
+#: Where a comment or a string or character literal starts.
+_NOT_CODE_RE = re.compile(r"//|/\*|[\"']")
+
+
+def _code(text: str) -> str:
+    """``text`` with its comments and string and character literals blanked
+    out (same length, line breaks kept), so a ``using`` line inside one is
+    not read as a directive."""
+    parts: list[str] = []
+    end = 0
+    m = _NOT_CODE_RE.search(text)
+    while m:
+        start = m.start()
+        if m.group() == "//":
+            stop = text.find("\n", start)
+        elif m.group() == "/*":
+            close = text.find("*/", start + 2)
+            stop = -1 if close < 0 else close + 2
+        else:
+            stop = _literal_end(text, start)
+        if stop < 0:
+            stop = len(text)
+        parts += [text[end:start], re.sub(r"[^\n]", " ", text[start:stop])]
+        end = stop
+        m = _NOT_CODE_RE.search(text, end)
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
@@ -262,7 +329,24 @@ class _Snapshot:
     relationships: list[_Relationship]
 
 
-def _property(statement: str, line: int) -> _Property | None:
+def _is_reference(clr_type: str, usings: Collection[str]) -> bool:
+    """Whether ``clr_type`` (without ``?``) is an array or a class. A value
+    type (``int``, an enum such as ``App.Status``, ``NpgsqlRange<int>``) is
+    never null without ``?``. ``usings`` are the namespaces the snapshot
+    imports."""
+    if clr_type.endswith("[]"):
+        return True
+    name, generic, _ = clr_type.partition("<")
+    name = name.strip()
+    if generic:
+        return name.rsplit(".", 1)[-1] not in _GENERIC_STRUCTS
+    if name in _REFERENCE_TYPES or name in _PROVIDER_CLASSES:
+        return True
+    namespace = _PROVIDER_NAMESPACES.get(name)
+    return namespace is not None and namespace in usings
+
+
+def _property(statement: str, line: int, usings: Collection[str]) -> _Property | None:
     calls = _calls(statement)
     if not calls or calls[0][0] != "Property" or not calls[0][2]:
         return None
@@ -282,7 +366,7 @@ def _property(statement: str, line: int) -> _Property | None:
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
     nullable_type = clr_type.endswith("?")
-    reference = clr_type.rstrip("?") in _REFERENCE_TYPES or clr_type.endswith("[]")
+    reference = _is_reference(clr_type.rstrip("?"), usings)
     if nullable_type:
         required = False
     elif not reference:
@@ -336,6 +420,7 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
     """Read one snapshot; ``None`` when ``text`` has no ``BuildModel``."""
     if "ModelSnapshot" not in text or "modelBuilder" not in text:
         return None
+    usings = frozenset(_USING_RE.findall(_code(text)))
     blocks: list[tuple[str, int, str, int]] = []
     for m in _ENTITY_RE.finditer(text):
         end = _closing(text, m.end())
@@ -353,7 +438,7 @@ def parse_snapshot(path: Path, text: str) -> _Snapshot | None:
                 continue
             method, _, args = calls[0]
             if method == "Property":
-                prop = _property(statement, line)
+                prop = _property(statement, line, usings)
                 if prop is not None:
                     entity.properties[prop.name] = prop
             elif method == "HasKey" and args:
