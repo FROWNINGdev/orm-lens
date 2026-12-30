@@ -207,7 +207,7 @@ Today, that means: `Ctrl+P`, "models", scroll through 30 hits, open five files, 
 
 <table>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 📚 A tree of everything
 
@@ -216,7 +216,7 @@ Every app → every model → every field → every `Meta` option. Grouped by ap
 Icons distinguish `CharField` from `ForeignKey` from `ManyToManyField` at a glance.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🕸️ A live ER diagram
 
@@ -227,14 +227,14 @@ One command opens a Mermaid entity-relationship diagram of your entire schema. W
 </td>
 </tr>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🔎 Hover for relations
 
 Hover over `ForeignKey('app.Model')` in any Python file → a card pops up with the target model's fields, relations, and a "Jump to" link. No `Ctrl+F`, no file dialog.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🧭 Jump-to-definition
 
@@ -243,14 +243,14 @@ Click any field in the tree → cursor lands on the exact line. Filter the tree 
 </td>
 </tr>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### ⚡ Zero configuration
 
 No `DJANGO_SETTINGS_MODULE`. No `runserver`. Parses `models.py` statically. Works with a broken venv, a missing dependency, or on someone else's laptop.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🎨 Native VS Code UI
 
@@ -266,7 +266,7 @@ Dark theme. Light theme. Your theme. Follows your icon theme, your font, your ke
 
 <table>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 💥 Blast radius
 
@@ -275,7 +275,7 @@ The review-time question a schema change actually raises: **what does this hit?*
 `migration-risk`, `impact` and `cascade` each answer a third of that; nobody joins them by hand, so the tool does. `--format markdown` is a postable PR comment; `--stats` turns "probably populated" into `~41 000 000 rows, 12.0 GB` from a read-only query you run yourself, with no database credential anywhere near CI.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🧭 Schema drift
 
@@ -286,7 +286,7 @@ Django's own check needs a working settings module, an importable app registry a
 </td>
 </tr>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🎯 Inline diagnostics & QuickFixes (18 rules)
 
@@ -295,7 +295,7 @@ Static analysis over `.py` files with Ruff-style codes (`DOL001`..`DOL041`), Cli
 Suppress inline with `# orm-lens-disable-next-line DOL007`.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🧪 Factory generator
 
@@ -306,7 +306,7 @@ Also available as CodeLens above each model class.
 </td>
 </tr>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🕰 Time-Travel Schema Diff
 
@@ -315,7 +315,7 @@ Pick a `models.py`, pick two commits, get a typed diff as PR-ready markdown. `Ad
 Renames are first-class events, never `Add + Drop`. Blob-SHA LRU cache — commits that don't touch `models.py` share their parsed snapshot.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🔎 Impact analysis
 
@@ -326,7 +326,7 @@ Findings carry a **Certain / Likely / Possibly** confidence tag. Handles ORM str
 </td>
 </tr>
 <tr>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### ⚡ Interactive query builder
 
@@ -335,7 +335,7 @@ Right-click a field or model → pick a template → snippet inserted at cursor 
 `.filter(field=?)` on an FK auto-appends `.select_related(...)`, `.annotate(post_count=Count('post_set'))` honours `related_name`, `.prefetch_related` for M2M, `.values('field').distinct()`, `.only('field')`.
 
 </td>
-<td width="50%" valign="top">
+<td width="50%" valign="top" markdown="1">
 
 ### 🎨 Sidebar UX overhaul
 
