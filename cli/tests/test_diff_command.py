@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import warnings
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -122,6 +123,62 @@ class DiffSchemasTest(unittest.TestCase):
         self.assertEqual(c.changes["args"]["old"], "max_length=100")
         self.assertEqual(c.changes["args"]["new"], "max_length=200")
 
+    def test_reformatted_field_args_are_not_a_change(self) -> None:
+        # What black does to a long field: wrap it, add a trailing comma,
+        # double the quotes. The field is the same.
+        old = _schema(
+            _model("blog", "Post", [_scalar(
+                "title", "CharField",
+                "max_length=100, choices=[('a', 'A')], default='a'",
+            )])
+        )
+        new = _schema(
+            _model("blog", "Post", [_scalar(
+                "title", "CharField",
+                'max_length=100,\n        choices=[("a", "A")],\n'
+                '        default="a",  # first choice',
+            )])
+        )
+        r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty(), r.to_dict())
+
+    def test_reformatted_regex_validator_is_not_a_change(self) -> None:
+        # ``'\d'`` is a SyntaxWarning when parsed; it must not reach stderr.
+        old = _schema(_model("blog", "Post", [_scalar(
+            "code", "CharField", "validators=[RegexValidator('\\d+')]",
+        )]))
+        new = _schema(_model("blog", "Post", [_scalar(
+            "code", "CharField", 'validators=[RegexValidator("\\d+")],',
+        )]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty(), r.to_dict())
+
+    def test_sql_default_with_hash_is_still_a_change(self) -> None:
+        # ``#`` is XOR in PostgreSQL, not the start of a Python comment.
+        def dump(default: str) -> dict:
+            model = _model("db", "users", [_scalar("flags", "integer", default)])
+            return _schema({**model, "orm": "rails"})
+
+        r = diff_schemas(dump("DEFAULT -1 # 2"), dump("DEFAULT -1 # 3"))
+        self.assertEqual([c.name for c in r.changed_fields], ["flags"])
+
+    def test_sqlalchemy_comment_does_not_hide_later_args(self) -> None:
+        # The reader puts a wrapped ``default=(1  # read\n | 2)`` on one line.
+        def dump(args: str) -> dict:
+            model = _model("app", "User", [_scalar("flags", "Integer", args)])
+            return _schema({**model, "orm": "sqlalchemy"})
+
+        r = diff_schemas(
+            dump("default=1 # read | 2, nullable=True"),
+            dump("default=1 # read | 2, nullable=False"),
+        )
+        self.assertEqual([c.name for c in r.changed_fields], ["flags"])
+        # A ``#`` inside a string is no comment.
+        r = diff_schemas(dump("default='#fff'"), dump('default="#fff"'))
+        self.assertTrue(r.is_empty(), r.to_dict())
+
     def test_changed_field_type(self) -> None:
         old = _schema(_model("blog", "Post", [_scalar("body", "CharField", "")]))
         new = _schema(_model("blog", "Post", [_scalar("body", "TextField", "")]))
@@ -159,6 +216,29 @@ class DiffSchemasTest(unittest.TestCase):
         self.assertIn("onDelete", c.changes)
         self.assertEqual(c.changes["onDelete"]["old"], "CASCADE")
         self.assertEqual(c.changes["onDelete"]["new"], "SET_NULL")
+
+    def test_changed_relation_args(self) -> None:
+        old_rel = _relation("author")
+        old_rel["args"] = "Author, on_delete=models.CASCADE"
+        new_rel = _relation("author")
+        new_rel["args"] = "Author, blank=True, on_delete=models.CASCADE"
+        old = _schema(_model("blog", "Post", [old_rel]))
+        new = _schema(_model("blog", "Post", [new_rel]))
+        r = diff_schemas(old, new)
+        self.assertEqual(len(r.changed_relations), 1)
+        c = r.changed_relations[0]
+        self.assertIn("args", c.changes)
+        self.assertNotIn("onDelete", c.changes)
+
+    def test_relation_args_layout_only_is_not_a_change(self) -> None:
+        old_rel = _relation("author")
+        old_rel["args"] = "Author, on_delete=models.CASCADE"
+        new_rel = _relation("author")
+        new_rel["args"] = "Author,\n    on_delete=models.CASCADE,"
+        old = _schema(_model("blog", "Post", [old_rel]))
+        new = _schema(_model("blog", "Post", [new_rel]))
+        r = diff_schemas(old, new)
+        self.assertTrue(r.is_empty())
 
     def test_mixed_changes_across_multiple_models(self) -> None:
         old = _schema(
