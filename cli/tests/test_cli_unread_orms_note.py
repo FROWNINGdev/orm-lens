@@ -89,6 +89,17 @@ def test_drift_names_the_models_it_did_not_check(tmp_path: Path) -> None:
     ) in err
 
 
+def test_signals_names_the_models_it_did_not_check(tmp_path: Path) -> None:
+    exit_code, out, err = _run(["signals", "--path", str(_prisma_project(tmp_path))])
+
+    assert exit_code == 0
+    assert out.strip() == "No signal receivers found."
+    assert (
+        "note: signals checks Django code only, and this workspace has none. "
+        "Its 2 Prisma models were not checked"
+    ) in err
+
+
 def test_one_model_is_singular(tmp_path: Path) -> None:
     one = PRISMA.split("model Post")[0].replace("  posts Post[]\n", "")
     _, _, err = _run(["nplusone", "--path", str(_prisma_project(tmp_path, one))])
@@ -96,7 +107,7 @@ def test_one_model_is_singular(tmp_path: Path) -> None:
     assert "Its 1 Prisma model was not checked" in err
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_json_output_is_untouched(tmp_path: Path, command: str) -> None:
     project = str(_prisma_project(tmp_path))
     exit_code, out, err = _run([command, "--path", project, "--format", "json"])
@@ -106,7 +117,7 @@ def test_json_output_is_untouched(tmp_path: Path, command: str) -> None:
     assert f"note: {command} checks" in err
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_quiet_drops_the_note(tmp_path: Path, command: str) -> None:
     project = str(_prisma_project(tmp_path))
     exit_code, _, err = _run([command, "--path", project, "--quiet"])
@@ -115,7 +126,7 @@ def test_quiet_drops_the_note(tmp_path: Path, command: str) -> None:
     assert err == ""
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_no_note_when_there_is_django_code_to_check(tmp_path: Path, command: str) -> None:
     # A Django backend next to a Prisma service: the command did check
     # something, so its answer is not about nothing.
@@ -125,7 +136,7 @@ def test_no_note_when_there_is_django_code_to_check(tmp_path: Path, command: str
     assert "note:" not in err
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_a_reader_that_fails_costs_only_the_note(
     tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -145,7 +156,7 @@ def test_a_reader_that_fails_costs_only_the_note(
     assert "note:" not in err
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_django_code_never_starts_the_other_readers(
     tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -164,7 +175,7 @@ def test_django_code_never_starts_the_other_readers(
     assert full_scans == []
 
 
-@pytest.mark.parametrize("command", ["nplusone", "drift"])
+@pytest.mark.parametrize("command", ["nplusone", "drift", "signals"])
 def test_no_note_in_a_workspace_with_no_models(tmp_path: Path, command: str) -> None:
     _, _, err = _run([command, "--path", str(tmp_path)])
 
