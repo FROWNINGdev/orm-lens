@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import json
 import sys
+import textwrap
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -49,6 +50,7 @@ from .formatters import format_hover, format_index, format_model
 from .impact import group_by_layer, scan_impact
 from .migrations_parser import analyze_migration_risks, describe_migration_dependency
 from .models import (
+    ORM_LABELS,
     ParsedModel,
     WorkspaceIndex,
     cascade_preview,
@@ -177,6 +179,53 @@ def _load_index(
     return index
 
 
+def _unread_models_note(
+    args: argparse.Namespace, command: str, reads: Sequence[str]
+) -> str | None:
+    """What ``command`` did not look at, when it had nothing of its own to check.
+
+    ``nplusone`` on a Prisma project answered "No N+1 anti-patterns detected"
+    and ``drift`` "no drift". Both are true of the Django code that is not
+    there, and both read as a clean result for the schema that is. The note
+    names the models the command does not read and the commands that do.
+
+    ``reads`` holds the :data:`ORM_LABELS` keys the command understands. There
+    is no note when the workspace has a model of one of them (the command did
+    check something), when it has no models at all (``_load_index`` already
+    says so), or under ``--quiet``. The caller prints it to stderr, so stdout
+    and the exit code stay what they were.
+
+    This scans the workspace a second time, with every reader on: call it only
+    once the command's own result is empty.
+    """
+    if getattr(args, "quiet", False):
+        return None
+    index = scan_workspace(
+        args.path,
+        _resolve_excludes(args.exclude),
+        include_sqlalchemy=True,
+        include_other_orms=True,
+    )
+    counts: dict[str, int] = {}
+    for app in index.apps:
+        for model in app.models:
+            counts[model.orm] = counts.get(model.orm, 0) + 1
+    if not counts or any(orm in counts for orm in reads):
+        return None
+    unread = ", ".join(
+        f"{counts[orm]} {label}" for orm, label in ORM_LABELS.items() if orm in counts
+    )
+    total = sum(counts.values())
+    read = " and ".join(ORM_LABELS[orm] for orm in reads)
+    return textwrap.fill(
+        f"note: {command} checks {read} code only, and this workspace has none. "
+        f"Its {unread} {'model was' if total == 1 else 'models were'} not checked: "
+        "scan, list, describe, hover and er read them.",
+        width=79,
+        subsequent_indent="      ",
+    )
+
+
 def _find_model(index: WorkspaceIndex, ref: str) -> ParsedModel | None:
     # Thin wrapper kept for local call sites; delegates to the shared helper
     # so lookup semantics match the MCP server.
@@ -285,6 +334,10 @@ def _cmd_nplusone(args: argparse.Namespace) -> int:
         findings = [f for f in findings if f.confidence == "high"]
     elif args.confidence == "medium":
         findings = [f for f in findings if f.confidence in ("high", "medium")]
+    if idx.total_models() == 0:
+        note = _unread_models_note(args, "nplusone", ("django", "sqlalchemy"))
+        if note:
+            print(note, file=sys.stderr)
     if args.format == "json":
         print(json.dumps([f.to_dict() for f in findings], indent=2, ensure_ascii=False))
     elif args.format == "sarif":
@@ -534,6 +587,10 @@ def _migration_deps_mermaid(result: dict) -> str:
 def _cmd_drift(args: argparse.Namespace) -> int:
     """Do the migrations still describe the models? No Django boot required."""
     report = detect_drift(args.path)
+    if not report.drifted and not report.migrations_replayed:
+        note = _unread_models_note(args, "drift", ("django",))
+        if note:
+            print(note, file=sys.stderr)
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
