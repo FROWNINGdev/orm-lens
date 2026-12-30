@@ -554,7 +554,7 @@ The comment goes up **before** the job fails, so a blocked PR still explains why
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.19.0
+    rev: py-v1.19.1
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
@@ -589,11 +589,11 @@ repos:
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.0/templates/migration-risk.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.1/templates/migration-risk.yml
     inputs:
       path: backend            # project root, relative to the repository
       # severity: warning      # report warnings too; critical findings still fail the job
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.0/templates/nplusone.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.1/templates/nplusone.yml
 ```
 
 Or write the job yourself:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orm-lens"
-version = "1.19.0"
+version = "1.19.1"
 description = "Static analysis + MCP server for ORM schemas: Django and SQLAlchemy, plus Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Laravel Eloquent (preview). ER diagrams, N+1, migration risk for Django, Alembic and SQL migrations, blast radius and schema drift. No DB, no app boot. Free and MIT."
 readme = "README.md"
 requires-python = ">=3.9"

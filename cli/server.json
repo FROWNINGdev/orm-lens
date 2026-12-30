@@ -3,7 +3,7 @@
   "name": "io.github.FROWNINGdev/orm-lens",
   "title": "ORM Lens",
   "description": "Static ORM schema analysis: Django, SQLAlchemy, Prisma, Rails, EF Core, JPA and more. No DB.",
-  "version": "1.19.0",
+  "version": "1.19.1",
   "repository": {
     "url": "https://github.com/FROWNINGdev/orm-lens",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "orm-lens",
-      "version": "1.19.0",
+      "version": "1.19.1",
       "transport": {
         "type": "stdio"
       },
