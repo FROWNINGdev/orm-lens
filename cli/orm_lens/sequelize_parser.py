@@ -834,9 +834,12 @@ class _Key:
     line: int
     allow_null: bool | None = None
     rules: list[tuple[str, str | None, bool]] = field(default_factory=list)
-    """(association kind, its onDelete, whether it makes a constraint)."""
+    """(association kind, its onDelete, whether it adds default constraints)."""
     own: str | None = None
-    """The attribute's own ``references`` delete policy, which wins."""
+    """The attribute's own ``onDelete``, which wins."""
+    forced: bool = False
+    """An association's ``onUpdate`` or ``foreignKeyConstraint`` makes the
+    constraint even with ``constraints: false``."""
     own_reference: bool = False
     """Whether the attribute itself declares ``references``."""
     field: str | None = None
@@ -852,13 +855,17 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
     """What the database does on delete, as Sequelize creates the key."""
     if key.own is not None:
         return key.own
-    if not key.rules:
-        return "NO_ACTION" if key.own_reference else None
-    if not any(constraints for _, _, constraints in key.rules):
-        return "NO_ACTION" if key.own_reference else None
-    for _, on_delete, _ in key.rules:
-        if on_delete:
+    # For direct associations, Sequelize v5/v6 skips the defaults when
+    # constraints is false, but still passes an explicit onDelete to its
+    # foreign-key helper. Join-table associations skip both.
+    for kind, on_delete, constraints in key.rules:
+        if on_delete and (constraints or kind != "belongsToMany"):
             return on_delete
+    if not any(constraints for _, _, constraints in key.rules):
+        # The attribute's own ``references``, or an association's ``onUpdate``
+        # or ``foreignKeyConstraint``, still makes the constraint, with no
+        # delete action: the database's NO ACTION.
+        return "NO_ACTION" if key.own_reference or key.forced else None
     # A declared attribute is nullable only with ``allowNull: true``; one the
     # association adds is nullable unless its ``foreignKey`` says otherwise.
     nullable = key.declared_null is True if attr.declared else attr.allow_null is not False
@@ -1000,6 +1007,8 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
                 through_keys.setdefault(id(through), (through, []))[1].extend(s[0] for s in sides)
                 continue
             k.rules.append((assoc.kind, on_delete, constraints))
+            if _string(assoc.options.get("onUpdate", "")) or _bool(assoc.options.get("foreignKeyConstraint")) is True:
+                k.forced = True
             k.field = k.field or given.field
             if k.allow_null is None:
                 k.allow_null = given.allow_null
