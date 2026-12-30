@@ -98,3 +98,51 @@ test('a call as the only base is still not a model (issue #335)', () => {
   const models = parseModelsFile('shop/models.py', NO_MODEL_BASE);
   assert.deepEqual(models, []);
 });
+
+const header = (name, firstBase) =>
+  `from django.db import models\n\n\nclass ${name}(${firstBase}, models.Model):\n    text = models.TextField()\n`;
+
+test('calls nested ten deep are stripped', () => {
+  const models = parseModelsFile('shop/models.py', header('Ten', 'A('.repeat(10) + '"x"' + ')'.repeat(10)));
+  assert.deepEqual(
+    models.map((m) => m.name),
+    ['Ten'],
+  );
+});
+
+// Unanchored, the call pattern rescanned a long name from each of its
+// characters, and nested calls cost one full rescan per level. The bounds are
+// loose on purpose: both scans take milliseconds.
+test('a very long base name is read in linear time', () => {
+  const started = performance.now();
+  const models = parseModelsFile('shop/models.py', header('Long', 'a'.repeat(128000) + ', Mixin("x")'));
+  assert.ok(performance.now() - started < 5000);
+  assert.deepEqual(
+    models.map((m) => m.name),
+    ['Long'],
+  );
+});
+
+test('calls nested past the limit do not stall the scan', () => {
+  const depth = 8000;
+  const started = performance.now();
+  const models = parseModelsFile('shop/models.py', header('Deep', 'mix('.repeat(depth) + '"x"' + ')'.repeat(depth)));
+  assert.ok(performance.now() - started < 5000);
+  assert.deepEqual(models, []);
+});
+
+test('calls nested to the limit are still stripped', () => {
+  const models = parseModelsFile('shop/models.py', header('Edge', 'A('.repeat(64) + '"x"' + ')'.repeat(64)));
+  assert.deepEqual(
+    models.map((m) => m.name),
+    ['Edge'],
+  );
+});
+
+// One level past the limit leaves `Mixin({f(): 1})` behind, and the `):`
+// after the dictionary key looks like the end of a class header.
+test('a half-stripped base list is not read as a header', () => {
+  const inner = 'f('.repeat(65) + '"x"' + ')'.repeat(65);
+  const source = `from django.db import models\n\n\nclass Probe(models.Model, Mixin({${inner}: 1})):\n    text = models.TextField()\n`;
+  assert.deepEqual(parseModelsFile('shop/models.py', source), []);
+});

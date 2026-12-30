@@ -35,6 +35,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TypeVar
 
+from ._text import strip_angle_groups
 from .models import ParsedField, ParsedModel, ParsedRelationship
 
 _K = TypeVar("_K")
@@ -54,11 +55,12 @@ _COLUMN_DECORATORS = frozenset(
         "UpdateDateColumn", "DeleteDateColumn", "VersionColumn", "ObjectIdColumn", "ViewColumn",
     }
 )
-_RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany"})
+_RELATION_DECORATORS = frozenset({"ManyToOne", "OneToOne", "OneToMany", "ManyToMany", "TreeParent"})
 _ENTITY_DECORATORS = frozenset({"Entity", "ChildEntity", "ViewEntity"})
-_TYPEORM_NAMES = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
+_WRAPPER_EXCLUSIONS = _COLUMN_DECORATORS | _RELATION_DECORATORS | _ENTITY_DECORATORS | {
     "JoinColumn", "JoinTable", "Index", "Unique", "TableInheritance",
 }
+_TYPEORM_NAMES = _WRAPPER_EXCLUSIONS | {"Tree"}
 _ON_DELETE = {
     "CASCADE": "CASCADE",
     "SET NULL": "SET_NULL",
@@ -505,12 +507,7 @@ def _class_at(src: _Source, depths: list[int], m: re.Match[str], ends: dict[int,
         # Type arguments go innermost first, however deep:
         # ``IdModel<A<X>, Partial<B<X>>>`` -> ``IdModel``. The ``>`` of an
         # arrow (``Base<() => string>``) closes nothing.
-        expr = src.text[extends_at:stop].replace("=>", "\0")
-        while True:
-            stripped = re.sub(r"<[^<>]*>", "", expr)
-            if stripped == expr:
-                break
-            expr = stripped
+        expr = strip_angle_groups(src.text[extends_at:stop].replace("=>", "\0"))
         base, mixins = _composition(expr.replace("\0", "=>"))
     # The decorators right before ``class`` (or ``export``).
     decorators: list[_Decorator] = []
@@ -754,7 +751,7 @@ class _Project:
         (``FeatureFlagEntity(flag, name)``)."""
         for f in self.files:
             for name, (start, stop) in f.functions.items():
-                if name in _TYPEORM_NAMES:
+                if name in _WRAPPER_EXCLUSIONS or f.typeorm.get(name) == "Tree":
                     continue
                 # ``Entity(...)`` or ``orm.Entity(...)`` after ``import * as orm``.
                 for m in _CALL_RE.finditer(f.source.code[start:stop]):
@@ -776,7 +773,9 @@ class _Project:
             changed = False
             for f in self.files:
                 for name, (start, stop) in f.functions.items():
-                    if (f.source.path, name) in self.kinds or name in _TYPEORM_NAMES:
+                    if (f.source.path, name) in self.kinds or name in _WRAPPER_EXCLUSIONS:
+                        continue
+                    if f.typeorm.get(name) == "Tree":
                         continue
                     for m in _CALL_RE.finditer(f.source.code[start:stop]):
                         called = re.sub(r"\s+", "", m.group(1))
@@ -1273,6 +1272,12 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
         if not child:
             _discriminator(project, f, cls, table)
 
+    # Explicit columns from single-table children take priority over defaults.
+    for f, cls in entities:
+        tree_table = tables.get(id(cls))
+        if tree_table is not None:
+            _tree_columns(project, f, cls, tree_table)
+
     for t in tables.values():
         if len(t.primary_columns()) > 1:
             t.model.meta["primaryKey"] = ", ".join(c.name for c in t.primary_columns())
@@ -1280,9 +1285,14 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     by_class = {id(cls): tables[id(owner[id(cls)][1])] for _, cls in entities if id(cls) in owner}
     keys: list[tuple[_Table, _Table, _Member, list[_Decorator]]] = []
     for table, g, member, d, kind in relations:
-        name = _target(member.source, d)
-        hit = project.resolve(g, name) if name else None
-        target = by_class.get(id(hit[1])) if hit else None
+        target: _Table | None
+        if kind == "TreeParent":
+            target = table
+            kind = "ManyToOne"
+        else:
+            name = _target(member.source, d)
+            hit = project.resolve(g, name) if name else None
+            target = by_class.get(id(hit[1])) if hit else None
         joins = [x for x in member.decorators if project.decorator(g, x) == "JoinColumn"]
         if target is not None and (kind == "ManyToOne" or (kind == "OneToOne" and joins)):
             keys.append((table, target, member, joins))
@@ -1291,9 +1301,15 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
     junctions: list[ParsedModel] = []
     for table, g, member, d, kind in relations:
         src = member.source
-        name = _target(src, d)
-        hit = project.resolve(g, name) if name else None
-        target = by_class.get(id(hit[1])) if hit else None
+        target = None
+        if kind == "TreeParent":
+            name = table.model.name
+            target = table
+            kind = "ManyToOne"
+        else:
+            name = _target(src, d)
+            hit = project.resolve(g, name) if name else None
+            target = by_class.get(id(hit[1])) if hit else None
         table.model.relationships.append(
             ParsedRelationship(
                 name=member.name,
@@ -1392,6 +1408,32 @@ def _discriminator(project: _Project, f: _File, cls: _Class, table: _Table) -> N
             row = ParsedField(name, kind or "varchar", "NOT NULL", False, cls.line, nullable=False)
             table.fields[name] = row
             table.model.fields.append(row)
+
+
+
+def _tree_columns(project: _Project, f: _File, cls: _Class, table: _Table) -> None:
+    """Add TypeORM's default columns for tree strategies on the entity's own table."""
+    for decorator in cls.decorators:
+        if project.decorator(f, decorator) != "Tree" or not decorator.args:
+            continue
+        strategy = _string(f.source.raw(decorator.args[0]))
+        columns: tuple[tuple[str, str, str, bool], ...]
+        if strategy == "materialized-path":
+            columns = (("mpath", "varchar", "DEFAULT ''", True),)
+        elif strategy == "nested-set":
+            columns = (
+                ("nsleft", "integer", "NOT NULL DEFAULT 1", False),
+                ("nsright", "integer", "NOT NULL DEFAULT 2", False),
+            )
+        else:
+            # Closure-table uses a separate table, not columns on this entity.
+            return
+        for name, kind, args, nullable in columns:
+            if name not in table.fields:
+                row = ParsedField(name, kind, args, False, cls.line, nullable=nullable)
+                table.fields[name] = row
+                table.model.fields.append(row)
+        return
 
 
 def _join_specs(src: _Source, joins: list[_Decorator]) -> list[dict[str, str]]:

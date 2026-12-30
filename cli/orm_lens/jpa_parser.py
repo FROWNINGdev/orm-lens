@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
+from ._text import strip_angle_groups
 from .models import ParsedField, ParsedModel, ParsedRelationship
 
 _MAX_BYTES = 2_000_000
@@ -292,13 +293,7 @@ def _class_literal(raw: str | None) -> str | None:
 
 def _base_type(java_type: str) -> str:
     """``java.util.List<Order>[]`` -> ``java.util.List``."""
-    t = java_type
-    while True:
-        stripped = re.sub(r"<[^<>]*>", "", t)
-        if stripped == t:
-            break
-        t = stripped
-    return re.sub(r"[\s\[\]]|\.\.\.", "", t)
+    return re.sub(r"[\s\[\]]|\.\.\.", "", strip_angle_groups(java_type))
 
 
 def _type_args(java_type: str) -> list[str]:
@@ -1340,7 +1335,56 @@ class _Builder:
             _drop_key_unique(t.model)
             models.append(t.model)
         taken = {m.name for m in models}
+        junction_by_table: dict[str, ParsedModel] = {}
         for junction in self.junctions:
+            table_key = (junction.table_name or junction.name).casefold()
+            existing = junction_by_table.get(table_key)
+            if existing is not None:
+                _drop_key_unique(junction)
+                by_name = {f.name.casefold(): f for f in existing.fields}
+                copied: list[ParsedField] = []
+                for f in junction.fields:
+                    kept = by_name.get(f.name.casefold())
+                    if kept is None:
+                        existing.fields.append(f)
+                        by_name[f.name.casefold()] = f
+                    else:
+                        if f.is_relation and not kept.is_relation:
+                            kept.is_relation = True
+                            kept.related_model = f.related_model
+                            kept.relation_kind = f.relation_kind
+                            kept.on_delete = f.on_delete
+                            kept.key_columns = f.key_columns
+                            kept.references = f.references
+                            copied.append(kept)
+                        if f.primary_key:
+                            kept.primary_key = True
+                            kept.nullable = False
+                            flags, default = _split_default(kept.args)
+                            if not (flags == "NOT NULL" or flags.startswith("NOT NULL ")):
+                                kept.args = " ".join(
+                                    ["NOT", "NULL", *flags.split(), *([default] if default else [])]
+                                )
+                for kept in copied:
+                    kept.key_columns = tuple(
+                        by_name[c.casefold()].name if c.casefold() in by_name else c
+                        for c in kept.key_columns
+                    )
+                pk_fields = [f.name for f in existing.fields if f.primary_key]
+                if len(pk_fields) > 1:
+                    existing.meta["primaryKey"] = ", ".join(pk_fields)
+                have_rels = {
+                    (r.name, r.target, r.collection) for r in existing.relationships
+                }
+                for r in junction.relationships:
+                    rel_key = (r.name, r.target, r.collection)
+                    if rel_key not in have_rels:
+                        existing.relationships.append(r)
+                        have_rels.add(rel_key)
+                navigation = self.navigation.get(id(junction))
+                if navigation is not None:
+                    navigation.target = existing.name
+                continue
             base, number = junction.name, 1
             while junction.name in taken:
                 junction.name = f"{base}_join" if number == 1 else f"{base}_join_{number}"
@@ -1350,6 +1394,7 @@ class _Builder:
             if navigation is not None:
                 navigation.target = junction.name
             _drop_key_unique(junction)
+            junction_by_table[table_key] = junction
             models.append(junction)
         return models
 
