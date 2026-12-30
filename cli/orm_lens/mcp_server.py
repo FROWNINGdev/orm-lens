@@ -606,7 +606,9 @@ TOOLS: dict[str, dict[str, Any]] = {
     "impact": {
         "handler": _tool_impact,
         "description": (
-            _DJANGO_ONLY
+            # A text search over .py files and templates: it finds references
+            # in any Python project, so SQLAlchemy code is covered too.
+            _DJANGO_AND_SQLALCHEMY_ONLY
             + "Everything that still references a field or model name, grouped "
             "by Django layer (models, serializers, forms, admin, views, urls, "
             "templates, tests, migrations), each finding tagged certain / "

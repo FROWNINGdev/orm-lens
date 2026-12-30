@@ -135,7 +135,6 @@ class ToolsRegistryTest(unittest.TestCase):
             "suggest_indexes",
             "signal_graph",
             "blast_radius",
-            "impact",
             "describe_migration_dependency",
         }
         sentence = (
@@ -148,12 +147,16 @@ class ToolsRegistryTest(unittest.TestCase):
                     TOOLS[name]["description"].startswith(sentence),
                     f"{name}: description must open with {sentence!r}",
                 )
-        self.assertTrue(
-            TOOLS["nplusone_scan"]["description"].startswith(
-                "Django and SQLAlchemy only: on a project of another ORM "
-                "this returns an empty result."
-            )
-        )
+        # impact is a text search over .py files and templates, so it works
+        # on SQLAlchemy code as well; nplusone_scan reads both ORMs.
+        for name in ("nplusone_scan", "impact"):
+            with self.subTest(tool=name):
+                self.assertTrue(
+                    TOOLS[name]["description"].startswith(
+                        "Django and SQLAlchemy only: on a project of another "
+                        "ORM this returns an empty result."
+                    )
+                )
         for name in (
             "list_apps",
             "list_models",
