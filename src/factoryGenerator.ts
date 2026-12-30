@@ -274,16 +274,77 @@ function findModelByRef(index: WorkspaceIndex, ref: string): ParsedModel | undef
   return undefined;
 }
 
-/**
- * Produce the factory class body for one model. Returns Python source (no
- * imports; the caller aggregates imports once at the top of the output).
- */
-function factoryClassFor(
+/** The model a relation points at, with `self` resolved to its owner. */
+function relatedModelOf(
   model: ParsedModel,
+  field: ParsedField,
   index: WorkspaceIndex,
-  emitted: Set<string>,
-  pending: ParsedModel[],
+): ParsedModel | undefined {
+  if (field.relatedModel === 'self') return model;
+  return findModelByRef(index, field.relatedModel ?? '');
+}
+
+function isSingleRelation(field: ParsedField): boolean {
+  return field.relationKind === 'ForeignKey' || field.relationKind === 'OneToOneField';
+}
+
+/** Whether following FKs and O2Os from `start` arrives at `target`. */
+function leadsTo(start: ParsedModel, target: ParsedModel, index: WorkspaceIndex): boolean {
+  const seen = new Set<ParsedModel>();
+  const queue = [start];
+  while (queue.length > 0) {
+    const model = queue.pop()!;
+    if (model === target) return true;
+    if (seen.has(model)) continue;
+    seen.add(model);
+    for (const field of model.fields) {
+      if (!field.isRelation || !isSingleRelation(field)) continue;
+      const related = relatedModelOf(model, field, index);
+      if (related) queue.push(related);
+    }
+  }
+  return false;
+}
+
+/** What has been written so far while walking the relations. */
+interface FactoryOutput {
+  /** Names of the models whose factory is started, finished or not. */
+  started: Set<string>;
+  /** Finished classes by model name. A factory follows every factory it names. */
+  finished: Map<string, string>;
+}
+
+/** The value of a FK or O2O field. Writes the related factory first. */
+function subFactoryFor(
+  model: ParsedModel,
+  field: ParsedField,
+  index: WorkspaceIndex,
+  out: FactoryOutput,
 ): string {
+  const related = relatedModelOf(model, field, index);
+  if (!related) {
+    return `None  # TODO: set a factory or an object for ${field.relatedModel ?? field.type}`;
+  }
+  // A loop such as Team.captain -> Player.team -> Team would never stop
+  // creating rows. Cut it at a nullable field, or where it closes.
+  const isNullable = /\bnull\s*=\s*True\b/.test(field.args);
+  const closesLoop = out.started.has(related.name) && !out.finished.has(related.name);
+  if (closesLoop || (isNullable && leadsTo(related, model, index))) {
+    return `None  # TODO: leads back to ${model.name}, pass a ${related.name} if you need one`;
+  }
+  writeFactory(related, index, out);
+  return `factory.SubFactory(${related.name}Factory)`;
+}
+
+/**
+ * Write the factory class for one model, after the factories it refers to:
+ * Python evaluates `SubFactory(AuthorFactory)` while reading the class body.
+ * No imports here; the caller puts them once at the top of the output.
+ */
+function writeFactory(model: ParsedModel, index: WorkspaceIndex, out: FactoryOutput): void {
+  if (out.started.has(model.name)) return;
+  out.started.add(model.name);
+
   const factoryName = `${model.name}Factory`;
   const lines: string[] = [];
   lines.push(`class ${factoryName}(factory.django.DjangoModelFactory):`);
@@ -299,13 +360,8 @@ function factoryClassFor(
     }
 
     if (field.isRelation) {
-      const relatedModel = findModelByRef(index, field.relatedModel ?? '');
-      if (field.relationKind === 'ForeignKey' || field.relationKind === 'OneToOneField') {
-        const ref = relatedModel ? `${relatedModel.name}Factory` : "'self'";
-        if (relatedModel && !emitted.has(relatedModel.name) && relatedModel !== model) {
-          pending.push(relatedModel);
-        }
-        lines.push(`    ${field.name} = factory.SubFactory(${ref})`);
+      if (isSingleRelation(field)) {
+        lines.push(`    ${field.name} = ${subFactoryFor(model, field, index, out)}`);
       } else if (field.relationKind === 'ManyToManyField') {
         // M2M — must be added post-generation.
         postM2m.push(field.name);
@@ -333,7 +389,7 @@ function factoryClassFor(
     }
   }
 
-  return lines.join('\n');
+  out.finished.set(model.name, lines.join('\n'));
 }
 
 /** Assemble the full output document. */
@@ -341,18 +397,10 @@ export function generateFactoryCode(
   model: ParsedModel,
   index: WorkspaceIndex,
 ): string {
-  const emitted = new Set<string>();
-  const pending: ParsedModel[] = [model];
-  const factories: string[] = [];
+  const out: FactoryOutput = { started: new Set(), finished: new Map() };
+  writeFactory(model, index, out);
 
-  while (pending.length > 0) {
-    const next = pending.shift()!;
-    if (emitted.has(next.name)) continue;
-    emitted.add(next.name);
-    factories.push(factoryClassFor(next, index, emitted, pending));
-  }
-
-  const importedModelNames = [...emitted].join(', ');
+  const importedModelNames = [...out.finished.keys()].join(', ');
   const header = [
     '"""',
     `Auto-generated by ORM Lens from ${model.appName}.${model.name}.`,
@@ -376,5 +424,5 @@ export function generateFactoryCode(
     '',
   ].join('\n');
 
-  return header + factories.join('\n\n\n') + '\n';
+  return header + [...out.finished.values()].join('\n\n\n') + '\n';
 }

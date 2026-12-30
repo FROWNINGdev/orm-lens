@@ -269,3 +269,78 @@ test('choices= expression that continues after the name or list keeps the placeh
   assert.doesNotMatch(code, /Iterator\(\["s"\]\)/);
   assert.match(code, /kind = factory\.Iterator\(Kind\.values\)/);
 });
+
+/** Shorthand for models that only need names and relations. */
+function modelWith(name, ...relations) {
+  return {
+    name,
+    appName: 'shop',
+    filePath: '/shop/models.py',
+    lineNumber: 1,
+    baseClasses: ['models.Model'],
+    meta: {},
+    fields: relations.map(([field, relatedModel, args = 'on_delete=models.CASCADE']) => ({
+      name: field,
+      type: 'ForeignKey',
+      args,
+      isRelation: true,
+      relatedModel,
+      relationKind: 'ForeignKey',
+      lineNumber: 2,
+    })),
+  };
+}
+
+const NULLABLE = 'null=True, on_delete=models.SET_NULL';
+
+test('a related factory is defined before the factory that uses it', () => {
+  const author = modelWith('Author');
+  const book = modelWith('Book', ['author', 'Author']);
+  const review = modelWith('Review', ['book', 'Book'], ['editor', 'Author']);
+  const code = generateFactoryCode(review, indexOf(author, book, review));
+  assert.deepEqual(
+    [...code.matchAll(/^class (\w+)Factory/gm)].map((m) => m[1]),
+    ['Author', 'Book', 'Review'],
+  );
+  assert.match(code, /book = factory\.SubFactory\(BookFactory\)/);
+  assert.match(code, /editor = factory\.SubFactory\(AuthorFactory\)/);
+});
+
+test('a ForeignKey to self or to an unknown model is left as None', () => {
+  const category = modelWith('Category', ['parent', 'self', NULLABLE]);
+  const post = modelWith('Post', ['owner', 'settings.AUTH_USER_MODEL']);
+  const index = indexOf(category, post);
+  assert.match(generateFactoryCode(category, index), /parent = None {2}# TODO: .*Category/);
+  assert.match(
+    generateFactoryCode(post, index),
+    /owner = None {2}# TODO: .*settings\.AUTH_USER_MODEL/,
+  );
+});
+
+test('a loop between models is cut at the nullable ForeignKey', () => {
+  const team = modelWith('Team', ['captain', 'Player', NULLABLE]);
+  const player = modelWith('Player', ['team', 'Team']);
+  const index = indexOf(team, player);
+  assert.match(generateFactoryCode(team, index), /captain = None {2}# TODO/);
+  const code = generateFactoryCode(player, index);
+  assert.ok(code.indexOf('class TeamFactory') < code.indexOf('class PlayerFactory'));
+  assert.match(code, /captain = None {2}# TODO/);
+  assert.match(code, /team = factory\.SubFactory\(TeamFactory\)/);
+});
+
+test('a loop of required ForeignKeys never names a factory defined later', () => {
+  const a = modelWith('Alpha', ['beta', 'Beta']);
+  const b = modelWith('Beta', ['alpha', 'Alpha']);
+  const code = generateFactoryCode(a, indexOf(a, b));
+  assert.ok(code.indexOf('class BetaFactory') < code.indexOf('class AlphaFactory'));
+  assert.match(code, /alpha = None {2}# TODO/);
+  assert.match(code, /beta = factory\.SubFactory\(BetaFactory\)/);
+});
+
+test('a loop does not cut a second ForeignKey to a factory that is already written', () => {
+  const a = modelWith('Alpha', ['beta', 'Beta'], ['other', 'Beta']);
+  const b = modelWith('Beta', ['alpha', 'Alpha']);
+  const code = generateFactoryCode(a, indexOf(a, b));
+  assert.match(code, /beta = factory\.SubFactory\(BetaFactory\)/);
+  assert.match(code, /other = factory\.SubFactory\(BetaFactory\)/);
+});
