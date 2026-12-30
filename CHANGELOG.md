@@ -115,6 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ADD COLUMN` and `DROP COLUMN` actions with names like `key` or `index`,
   including `IF NOT EXISTS` and `IF EXISTS` forms. Fixes #523 (#529).
 
+- **`nplusone` and `drift` say what they did not check.** On a project with no
+  Django code (Prisma, Rails, TypeORM and the rest) `nplusone` printed "No N+1
+  anti-patterns detected" and `drift` "no drift", which reads as a clean result
+  for a schema neither command looked at. Both now add a note on stderr that
+  counts the models they do not read and names the commands that do (`scan`,
+  `list`, `describe`, `hover`, `er`). stdout and the exit code are unchanged,
+  and `--quiet` drops the note.
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.
