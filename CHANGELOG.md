@@ -111,6 +111,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `onDelete` of the decorator's options. The reader ignored the decorator, so
   tree entities lost the column and their self-reference. Fixes #526 (#534).
 
+- SQL migration risk findings now report the actual column name for explicit
+  `ADD COLUMN` and `DROP COLUMN` actions with names like `key` or `index`,
+  including `IF NOT EXISTS` and `IF EXISTS` forms. Fixes #523 (#529).
+
 ## [py-1.19.0] - 2026-12-17
 
 > Schemas from nine more ORMs, and risk checks for SQL migrations.

@@ -90,7 +90,18 @@ CLASS_START_RE = re.compile(
 # A call in a base list, e.g. ``ExportModelOperationsMixin("recipe")`` — its
 # result can't be resolved statically, so ``_read_multiline_class`` drops the
 # call and keeps the other bases (issue #335).
-_CALL_IN_BASES_RE = re.compile(r"[A-Za-z_][\w.]*\s*\([^()]*\)")
+#
+# The match starts at the beginning of the dotted word, not at whichever of
+# its characters the scan happens to be on: unanchored, a long name was
+# rescanned from each of its characters, so one substitution was quadratic in
+# the length of the name. The group is what comes before the word's first
+# ASCII letter (digits, dots); it is put back, as the unanchored pattern
+# never removed it either.
+_CALL_IN_BASES_RE = re.compile(r"(?<![\w.])((?:[^\WA-Za-z_]|\.)*)[A-Za-z_][\w.]*\s*\([^()]*\)")
+# Each pass drops one level of nested calls and rescans the base list. Real
+# base lists nest two or three deep; a header nested deeper than this is left
+# alone instead of being rescanned once per level.
+_MAX_CALL_NESTING = 64
 
 NON_MODEL_TAIL = re.compile(
     r"^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|"
@@ -244,15 +255,22 @@ def _read_multiline_class(lines: Sequence[str], start: int):
             buffer += " " + src
         if saw_open and depth == 0:
             head, _paren, rest = buffer.partition("(")
-            while True:
+            for _ in range(_MAX_CALL_NESTING):
                 # ``Mixin("label")`` in a base list is a call whose result
                 # can't be resolved statically; drop it, keep the other bases.
                 # The loop strips nested calls from the inside out, so
                 # ``Mixin(get_label("x"))`` is dropped in two passes.
-                stripped = _CALL_IN_BASES_RE.sub("", rest)
+                stripped = _CALL_IN_BASES_RE.sub(r"\1", rest)
                 if stripped == rest:
                     break
                 rest = stripped
+            else:
+                # Every pass still found a call. If one is left, the base
+                # list is only half reduced, and CLASS_RE would take a ``):``
+                # inside it for the end of the header and return the bases
+                # cut off mid-call. Unread is the honest answer.
+                if _CALL_IN_BASES_RE.search(rest):
+                    return None, i
             m = CLASS_RE.match(head + "(" + rest)
             if m:
                 return m, i

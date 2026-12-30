@@ -4,6 +4,7 @@ join tables, single-table inheritance, and the commands that show them."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -297,6 +298,107 @@ def test_single_table_inheritance(tmp_path: Path) -> None:
     assert _row(content, "kind") == ("varchar", "NOT NULL", False, False)
     # A child's column is empty in the other types' rows.
     assert _row(content, "body") == ("varchar", "", True, False)
+
+
+def test_typeorm_tree_strategy_columns(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { Column, Entity, PrimaryGeneratedColumn, Tree as EntityTree } from 'typeorm';
+
+@Entity()
+@EntityTree('materialized-path')
+export class Dept {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('nested-set')
+export class Menu {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('closure-table')
+export class Category {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@Entity()
+@EntityTree('materialized-path')
+export class ExplicitPath {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Dept"], "mpath") == ("varchar", "DEFAULT ''", True, False)
+    assert _row(models["Menu"], "nsleft") == ("integer", "NOT NULL DEFAULT 1", False, False)
+    assert _row(models["Menu"], "nsright") == ("integer", "NOT NULL DEFAULT 2", False, False)
+    assert set(_fields(models["Category"])) == {"id"}
+    explicit = models["ExplicitPath"]
+    assert [field.name for field in explicit.fields].count("mpath") == 1
+    assert _row(explicit, "mpath") == ("varchar(64)", "NOT NULL", False, False)
+
+
+def test_tree_preserves_explicit_child_column(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/tree.ts": """
+import { ChildEntity, Column, Entity, PrimaryGeneratedColumn, TableInheritance, Tree } from 'typeorm';
+
+@Entity()
+@TableInheritance({ column: { name: 'kind', type: 'varchar' } })
+@Tree('materialized-path')
+export class Parent {
+  @PrimaryGeneratedColumn()
+  id: number;
+}
+
+@ChildEntity()
+export class Child extends Parent {
+  @Column({ name: 'mpath', type: 'varchar', length: 64 })
+  path: string;
+}
+""",
+    }))
+    assert _row(models["Parent"], "mpath") == ("varchar(64)", "", True, False)
+
+
+def test_project_decorators_named_tree_remain_discoverable(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": PACKAGE,
+        "src/entity.ts": """
+import { PrimaryGeneratedColumn } from 'typeorm';
+import { Tree } from './wrapper';
+import { Tree as Label } from './columns';
+
+@Tree('wrapped_table')
+export class Wrapped {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Label()
+  label: string;
+}
+""",
+        "src/wrapper.ts": """
+import { Entity } from 'typeorm';
+export function Tree(name: string) { return Entity(name); }
+""",
+        "src/columns.ts": """
+import { Column } from 'typeorm';
+export function Tree() { return Column({ type: 'varchar' }); }
+""",
+    }))
+    assert models["Wrapped"].table_name == "wrapped_table"
+    assert _row(models["Wrapped"], "label") == ("varchar", "NOT NULL", False, False)
 
 
 WRAPPERS = {
@@ -602,6 +704,29 @@ def test_a_malformed_string_is_rejected_quickly() -> None:
     assert time.perf_counter() - start < 1
 
 
+def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) -> None:
+    # The type arguments after ``extends`` used to come off one level per
+    # regex pass. The bound is loose on purpose: the scan takes a fraction of
+    # a second.
+    depth = 64_000
+    base = "Base<" + "A<" * depth + "X" + ">" * depth + ">"
+    files = {
+        "package.json": PACKAGE,
+        "src/base.ts": BASE,
+        "src/probe.ts": (
+            "import { Column, Entity } from 'typeorm';\n"
+            "import { Base } from './base';\n\n"
+            f"@Entity()\nexport class Probe extends {base} {{\n  @Column()\n  label: string;\n}}\n"
+        ),
+    }
+    started = time.perf_counter()
+    models = _models(_write(tmp_path, files))
+    assert time.perf_counter() - started < 10
+    # ``id`` and ``createdAt`` come from Base: they are what proves the
+    # nested ``extends`` was read, ``label`` is declared on Probe itself.
+    assert {"id", "createdAt", "label"} <= set(_fields(models["Probe"]))
+
+
 @pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs named pipes")
 def test_a_package_json_pipe_is_skipped(tmp_path: Path) -> None:
     import os
@@ -779,3 +904,26 @@ def test_a_long_re_export_chain_is_followed(tmp_path: Path) -> None:
         )
     models = _models(_write(tmp_path, files))
     assert _fields(models["Deep1"])["data"].type == "json"
+
+
+def test_tree_parent_adds_self_referential_foreign_key(tmp_path: Path) -> None:
+    models = _models(_write(tmp_path, {
+        "package.json": '{"dependencies": {"typeorm": "^0.3.28"}}',
+        "src/category.entity.ts": """
+import { Entity, Tree, Column, PrimaryGeneratedColumn, TreeChildren, TreeParent } from "typeorm";
+
+@Entity()
+@Tree("closure-table")
+export class Category {
+  @PrimaryGeneratedColumn() id: number;
+  @Column() name: string;
+  @TreeChildren() children: Category[];
+  @TreeParent({ onDelete: "CASCADE" }) parent: Category;
+}
+""",
+    }))
+    parent_id = _fields(models["Category"])["parentId"]
+    assert parent_id.nullable is True
+    assert parent_id.type == "integer"
+    assert parent_id.related_model == "Category"
+    assert parent_id.on_delete == "CASCADE"
