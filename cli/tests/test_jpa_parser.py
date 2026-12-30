@@ -1554,3 +1554,162 @@ def test_association_override_without_a_constraint(tmp_path: Path, member: str, 
         SRC + "Member.java": _java("com.shop", member),
     })
     assert _fk(_models(tmp_path)[model], column)[:3] == ("Role", "ForeignKey", None)
+
+
+def test_bidirectional_owning_join_table_merges_without_phantom_join(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "ROLE_ID"),
+        inverseJoinColumns = @JoinColumn(name = "PERM_ID"))
+    private java.util.Set<Permission> permissions;
+}
+"""),
+        SRC + "Permission.java": _java("com.shop", """@Entity @Table(name = "PERMS")
+public class Permission {
+    @Id @Column(name = "PERM_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "PERM_ID"),
+        inverseJoinColumns = @JoinColumn(name = "ROLE_ID"))
+    private java.util.Set<Role> roles;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    assert sorted(models) == ["Permission", "ROLE_PERM", "Role"]
+    assert "ROLE_PERM_join" not in models
+    assert sorted(_fields(models["ROLE_PERM"])) == ["PERM_ID", "ROLE_ID"]
+    assert _fk(models["ROLE_PERM"], "ROLE_ID")[:2] == ("Role", "ForeignKey")
+    assert _fk(models["ROLE_PERM"], "PERM_ID")[:2] == ("Permission", "ForeignKey")
+
+
+def test_bidirectional_owning_join_table_merges_case_insensitively_and_adds_missing_columns(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+
+    @ManyToMany
+    @JoinTable(name = "role_perm",
+        joinColumns = @JoinColumn(name = "ROLE_ID"),
+        inverseJoinColumns = @JoinColumn(name = "PERM_ID"))
+    private java.util.Set<Permission> permissions;
+}
+"""),
+        SRC + "Permission.java": _java("com.shop", """@Entity @Table(name = "PERMS")
+public class Permission {
+    @Id @Column(name = "PERM_ID") private Long id;
+
+    @ManyToMany
+    @OrderColumn(name = "SORT_ORDER")
+    @JoinTable(name = "ROLE_PERM",
+        joinColumns = @JoinColumn(name = "PERM_ID"),
+        inverseJoinColumns = @JoinColumn(name = "ROLE_ID"))
+    private java.util.List<Role> roles;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    assert sorted(models) == ["Permission", "ROLE_PERM", "Role"]
+    assert sorted(_fields(models["ROLE_PERM"])) == ["PERM_ID", "ROLE_ID", "SORT_ORDER"]
+
+
+def test_merged_join_table_preserves_fk_metadata_primary_key_meta_and_case_sensitive_rels(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+}
+"""),
+        SRC + "FirstEmbed.java": _java("com.shop", """@Embeddable
+public class FirstEmbed {
+    @Column(name = "REF_ID", nullable = false) private Long refId;
+    @ManyToOne @JoinColumn(name = "ROLE_A_ID", nullable = false) private Role role;
+}
+"""),
+        SRC + "SecondEmbed.java": _java("com.shop", """@Embeddable
+public class SecondEmbed {
+    @ManyToOne @JoinColumn(name = "REF_ID", nullable = false) private Role Role;
+}
+"""),
+        SRC + "Holder.java": _java("com.shop", """@Entity @Table(name = "HOLDERS")
+public class Holder {
+    @Id @Column(name = "HOLDER_ID") private Long id;
+
+    @ElementCollection
+    @CollectionTable(name = "SHARED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_ID"))
+    private java.util.Set<FirstEmbed> firsts;
+
+    @ElementCollection
+    @CollectionTable(name = "SHARED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_B_ID"))
+    private java.util.Set<SecondEmbed> seconds;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    shared = models["SHARED_ITEMS"]
+    assert _fk(shared, "REF_ID")[:2] == ("Role", "ForeignKey")
+    rel_names = [r.name for r in shared.relationships]
+    assert "role" in rel_names
+    assert "Role" in rel_names
+    pk_fields = [f.name for f in shared.fields if f.primary_key]
+    assert pk_fields == ["HOLDER_ID", "REF_ID", "ROLE_A_ID", "HOLDER_B_ID"]
+    assert shared.meta["primaryKey"] == "HOLDER_ID, REF_ID, ROLE_A_ID, HOLDER_B_ID"
+
+
+def test_merged_join_table_normalizes_key_columns_and_promoted_pk_nullability(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "pom.xml": HIBERNATE_POM,
+        SRC + "Role.java": _java("com.shop", """@Entity @Table(name = "ROLES")
+public class Role {
+    @Id @Column(name = "ROLE_ID") private Long id;
+}
+"""),
+        SRC + "NullableEmbed.java": _java("com.shop", """@Embeddable
+public class NullableEmbed {
+    @Column(name = "ref_id") private Long refId;
+    @Column(name = "note") private String note;
+}
+"""),
+        SRC + "StrictEmbed.java": _java("com.shop", """@Embeddable
+public class StrictEmbed {
+    @ManyToOne @JoinColumn(name = "REF_ID", nullable = false) private Role role;
+}
+"""),
+        SRC + "Holder.java": _java("com.shop", """@Entity @Table(name = "HOLDERS")
+public class Holder {
+    @Id @Column(name = "HOLDER_ID") private Long id;
+
+    @ElementCollection
+    @CollectionTable(name = "MIXED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_ID"))
+    private java.util.Set<NullableEmbed> firsts;
+
+    @ElementCollection
+    @CollectionTable(name = "MIXED_ITEMS", joinColumns = @JoinColumn(name = "HOLDER_B_ID"))
+    private java.util.Set<StrictEmbed> seconds;
+}
+"""),
+    })
+    models = _models(tmp_path)
+    mixed = models["MIXED_ITEMS"]
+    by_name = {f.name: f for f in mixed.fields}
+    ref = by_name["ref_id"]
+    assert ref.primary_key is True
+    assert ref.nullable is False
+    assert ref.args == "NOT NULL"
+    assert ref.key_columns == ("ref_id",)
+    note = by_name["note"]
+    assert note.primary_key is False
+    assert note.nullable is True
+    assert "NOT NULL" not in note.args
+    assert mixed.meta["primaryKey"] == "ref_id, HOLDER_B_ID"
+
