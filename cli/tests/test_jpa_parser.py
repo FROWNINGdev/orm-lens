@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1379,6 +1380,26 @@ def test_catalog_versions_after_libraries(tmp_path: Path) -> None:
         ),
     })
     assert "address1_line" in _fields(_models(tmp_path)["Place"])
+
+
+def test_deeply_nested_type_arguments_are_read_in_linear_time(tmp_path: Path) -> None:
+    # Type arguments used to come off one level per regex pass, so a field
+    # typed 64,000 levels deep (a 128 KB file) held the scan for over a
+    # minute. The bound is loose on purpose: the scan takes a fraction of a second.
+    depth = 64_000
+    nested = "x<" + "<" * depth + ">" * depth + ">"
+    _write(tmp_path, {
+        "pom.xml": SPRING_POM,
+        SRC + "Probe.java": _java(
+            "com.shop",
+            f"@Entity\npublic class Probe {{\n    @Id private Long id;\n    private {nested} field;\n}}\n",
+        ),
+    })
+    started = time.perf_counter()
+    models = _models(tmp_path)
+    assert time.perf_counter() - started < 10
+    assert _row(models["Probe"], "id")[3] is True
+    assert "field" in _fields(models["Probe"])
 
 
 def test_catalog_aliases_count_by_what_they_resolve_to(tmp_path: Path) -> None:

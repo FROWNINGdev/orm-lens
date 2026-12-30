@@ -35,6 +35,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TypeVar
 
+from ._text import strip_angle_groups
 from .models import ParsedField, ParsedModel, ParsedRelationship
 
 _K = TypeVar("_K")
@@ -505,12 +506,7 @@ def _class_at(src: _Source, depths: list[int], m: re.Match[str], ends: dict[int,
         # Type arguments go innermost first, however deep:
         # ``IdModel<A<X>, Partial<B<X>>>`` -> ``IdModel``. The ``>`` of an
         # arrow (``Base<() => string>``) closes nothing.
-        expr = src.text[extends_at:stop].replace("=>", "\0")
-        while True:
-            stripped = re.sub(r"<[^<>]*>", "", expr)
-            if stripped == expr:
-                break
-            expr = stripped
+        expr = strip_angle_groups(src.text[extends_at:stop].replace("=>", "\0"))
         base, mixins = _composition(expr.replace("\0", "=>"))
     # The decorators right before ``class`` (or ``export``).
     decorators: list[_Decorator] = []
