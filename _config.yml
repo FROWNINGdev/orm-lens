@@ -57,6 +57,17 @@ defaults:
       path: "compat/django-orm-lens/README.md"
     values:
       canonical_url: https://frowningdev.github.io/orm-lens/compat/django-orm-lens/
+  # The privacy note and the agent-skill files are published so that links to
+  # them resolve, but nobody searches for them. Out of sitemap.xml they go, so
+  # it lists only the pages worth a crawl.
+  - scope:
+      path: "docs/PRIVACY.md"
+    values:
+      sitemap: false
+  - scope:
+      path: "skills"
+    values:
+      sitemap: false
   # The rule pages have no front matter (GitHub would render it as a table
   # at the top of the file), so their <title> came from the heading and
   # every one of them shared the site description above. Each gets its own
