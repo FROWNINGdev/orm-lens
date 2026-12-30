@@ -191,22 +191,26 @@ def _unread_models_note(
 
     ``reads`` holds the :data:`ORM_LABELS` keys the command understands. There
     is no note when the workspace has a model of one of them (the command did
-    check something), when it has no models at all (``_load_index`` already
-    says so), or under ``--quiet``. The caller prints it to stderr, so stdout
+    check something), when it has no models at all, or under ``--quiet``. The caller prints it to stderr, so stdout
     and the exit code stay what they were.
 
-    This scans the workspace a second time, with every reader on: call it only
-    once the command's own result is empty. The command has its answer by
+    Call it only once the command's own result is empty. It looks for the
+    command's own models first, which is a walk over the Python files, and
+    turns every reader on only when there are none: a Django project never
+    pays for the Prisma, Go or Java readers. The command has its answer by
     then, so a reader that fails on some file costs the note and nothing else.
     """
     if getattr(args, "quiet", False):
         return None
+    excludes = _resolve_excludes(args.exclude)
     try:
+        own = scan_workspace(
+            args.path, excludes, include_sqlalchemy="sqlalchemy" in reads
+        )
+        if own.total_models():
+            return None
         index = scan_workspace(
-            args.path,
-            _resolve_excludes(args.exclude),
-            include_sqlalchemy=True,
-            include_other_orms=True,
+            args.path, excludes, include_sqlalchemy=True, include_other_orms=True
         )
     except Exception:
         return None
@@ -214,7 +218,7 @@ def _unread_models_note(
     for app in index.apps:
         for model in app.models:
             counts[model.orm] = counts.get(model.orm, 0) + 1
-    if not counts or any(orm in counts for orm in reads):
+    if not counts:
         return None
     unread = ", ".join(
         f"{counts[orm]} {label}" for orm, label in ORM_LABELS.items() if orm in counts
