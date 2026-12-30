@@ -837,6 +837,8 @@ class _Key:
     """(association kind, its onDelete, whether it makes a constraint)."""
     own: str | None = None
     """The attribute's own ``references`` delete policy, which wins."""
+    own_reference: bool = False
+    """Whether the attribute itself declares ``references``."""
     field: str | None = None
     """The column a ``foreignKey`` object's ``field`` gives the key."""
     ref: str | None = None
@@ -850,8 +852,10 @@ def _policy(key: _Key, attr: _Attr) -> str | None:
     """What the database does on delete, as Sequelize creates the key."""
     if key.own is not None:
         return key.own
-    if key.rules and not any(constraints for _, _, constraints in key.rules):
-        return None
+    if not key.rules:
+        return "NO_ACTION" if key.own_reference else None
+    if not any(constraints for _, _, constraints in key.rules):
+        return "NO_ACTION" if key.own_reference else None
     for _, on_delete, _ in key.rules:
         if on_delete:
             return on_delete
@@ -1011,7 +1015,9 @@ def build_models(project: _Project, app_name: str) -> list[ParsedModel]:
             if target is not None and id(target) in names:
                 k = key(model, attr.name, target, attr.line)
                 k.target = target
-                k.own = attr.on_delete or "NO_ACTION"
+                k.own_reference = True
+                if attr.on_delete is not None:
+                    k.own = attr.on_delete
 
     def materialize(k: _Key) -> None:
         """Add the key when the model doesn't declare it, with the type of the
