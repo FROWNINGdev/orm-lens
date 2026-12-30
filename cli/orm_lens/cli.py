@@ -406,8 +406,16 @@ def _cmd_migration_risk(args: argparse.Namespace) -> int:
     if only is not None:
         findings = [f for f in findings if _matches_filter(f, only)]
     findings.sort(key=lambda r: (_SEVERITY_ORDER.get(r.severity, 99), r.file_path, r.line_number))
+    # Count what the severity filter is about to hide (after --only, so a
+    # narrowed report never claims findings outside the given files are
+    # hidden). The text branch uses this instead of claiming nothing was
+    # found when only lower-severity findings exist.
+    hidden_counts: dict[str, int] = {}
     if args.severity != "all":
         threshold = _SEVERITY_ORDER[args.severity]
+        for f in findings:
+            if _SEVERITY_ORDER.get(f.severity, 99) > threshold:
+                hidden_counts[f.severity] = hidden_counts.get(f.severity, 0) + 1
         findings = [
             f for f in findings
             if _SEVERITY_ORDER.get(f.severity, 99) <= threshold
@@ -436,7 +444,34 @@ def _cmd_migration_risk(args: argparse.Namespace) -> int:
         ))
     else:
         if not findings:
-            print("No risky migration operations found.")
+            if hidden_counts:
+                parts = []
+                for severity in ("critical", "warning", "info"):
+                    count = hidden_counts.get(severity, 0)
+                    if not count:
+                        continue
+                    label = f"{severity} finding" if severity == "info" else severity
+                    parts.append(f"{count} {label}" + ("" if count == 1 else "s"))
+                for severity in sorted(set(hidden_counts) - {"critical", "warning", "info"}):
+                    count = hidden_counts[severity]
+                    parts.append(
+                        f"{count} {severity} finding" + ("" if count == 1 else "s")
+                    )
+                hidden_total = sum(hidden_counts.values())
+                shown = {
+                    "critical": "critical",
+                    "warning": "critical or warning",
+                    "info": "critical, warning or info",
+                }[args.severity]
+                print(
+                    f"No {shown} migration risks. "
+                    f"{' and '.join(parts)} "
+                    f"{'is' if hidden_total == 1 else 'are'} hidden: "
+                    f"pass --severity all to see "
+                    f"{'it' if hidden_total == 1 else 'them'}."
+                )
+            else:
+                print("No risky migration operations found.")
         for f in findings:
             print(
                 f"{f.file_path}:{f.line_number}  [{f.severity}/{f.confidence}]  "
