@@ -125,6 +125,50 @@ class ToolsRegistryTest(unittest.TestCase):
                     f"{name}: description must mention 'workspace_root'",
                 )
 
+    def test_django_only_tools_say_so_up_front(self) -> None:
+        # On another ORM these tools return an empty result, so the
+        # description an agent reads in tools/list must say so first --
+        # otherwise the empty result reads as a clean schema (#560).
+        django_only = {
+            "cascade_preview",
+            "drift",
+            "suggest_indexes",
+            "signal_graph",
+            "blast_radius",
+            "impact",
+            "describe_migration_dependency",
+        }
+        sentence = (
+            "Django only: on a project of another ORM "
+            "this returns an empty result."
+        )
+        for name in django_only:
+            with self.subTest(tool=name):
+                self.assertTrue(
+                    TOOLS[name]["description"].startswith(sentence),
+                    f"{name}: description must open with {sentence!r}",
+                )
+        self.assertTrue(
+            TOOLS["nplusone_scan"]["description"].startswith(
+                "Django and SQLAlchemy only: on a project of another ORM "
+                "this returns an empty result."
+            )
+        )
+        for name in (
+            "list_apps",
+            "list_models",
+            "describe_model",
+            "find_relations",
+            "er_diagram",
+            "migration_risk",
+        ):
+            with self.subTest(tool=name):
+                self.assertNotIn(
+                    "only: on a project of another ORM "
+                    "this returns an empty result.",
+                    TOOLS[name]["description"],
+                )
+
     def test_every_handler_is_callable(self) -> None:
         for name, spec in TOOLS.items():
             with self.subTest(tool=name):
