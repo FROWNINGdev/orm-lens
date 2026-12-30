@@ -497,10 +497,14 @@ def _cmd_signals(args: argparse.Namespace) -> int:
     """Print the sender→signal→handler graph from ``@receiver`` decorators."""
     idx = _load_index(args)
     result = signal_graph(args.path, idx)
+    edges = result.get("edges", [])
+    if not edges:
+        note = _unread_models_note(args, "signals", ("django",))
+        if note:
+            print(note, file=sys.stderr)
     if args.format == "json":
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
-    edges = result.get("edges", [])
     if not edges:
         print("No signal receivers found.")
     for e in edges:
