@@ -125,6 +125,30 @@ def test_no_note_when_there_is_django_code_to_check(tmp_path: Path, command: str
 
 
 @pytest.mark.parametrize("command", ["nplusone", "drift"])
+def test_a_reader_that_fails_costs_only_the_note(
+    tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The scan behind the note runs every reader, and the command already has
+    # its answer: a reader that raises on some file must not take it away.
+    import orm_lens.cli as cli
+
+    scan = cli.scan_workspace
+
+    def failing(*args: object, **kwargs: object) -> object:
+        if kwargs.get("include_other_orms"):
+            raise RecursionError("maximum recursion depth exceeded")
+        return scan(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "scan_workspace", failing)
+    project = str(_prisma_project(tmp_path))
+    exit_code, out, err = _run([command, "--path", project, "--format", "json"])
+
+    assert exit_code == 0
+    assert out.strip()
+    assert "note:" not in err
+
+
+@pytest.mark.parametrize("command", ["nplusone", "drift"])
 def test_no_note_in_a_workspace_with_no_models(tmp_path: Path, command: str) -> None:
     _, _, err = _run([command, "--path", str(tmp_path)])
 

@@ -196,16 +196,20 @@ def _unread_models_note(
     and the exit code stay what they were.
 
     This scans the workspace a second time, with every reader on: call it only
-    once the command's own result is empty.
+    once the command's own result is empty. The command has its answer by
+    then, so a reader that fails on some file costs the note and nothing else.
     """
     if getattr(args, "quiet", False):
         return None
-    index = scan_workspace(
-        args.path,
-        _resolve_excludes(args.exclude),
-        include_sqlalchemy=True,
-        include_other_orms=True,
-    )
+    try:
+        index = scan_workspace(
+            args.path,
+            _resolve_excludes(args.exclude),
+            include_sqlalchemy=True,
+            include_other_orms=True,
+        )
+    except Exception:
+        return None
     counts: dict[str, int] = {}
     for app in index.apps:
         for model in app.models:
