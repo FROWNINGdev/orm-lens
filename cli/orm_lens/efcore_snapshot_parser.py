@@ -147,8 +147,8 @@ _NOT_CODE_RE = re.compile(r"//|/\*|[\"']")
 
 def _code(text: str) -> str:
     """``text`` with its comments and string and character literals blanked
-    out (same length, line breaks kept), so a ``using`` line inside one is
-    not read as a directive."""
+    out (same length, line breaks kept), so a ``using`` line or a call inside
+    one is not read as code."""
     parts: list[str] = []
     end = 0
     m = _NOT_CODE_RE.search(text)
@@ -223,7 +223,8 @@ def _calls(statement: str) -> list[tuple[str, str, list[str]]]:
     fluent chain, in order. Only the string literals of the top level of each
     argument list are kept, so a nested lambda's strings stay out."""
     out: list[tuple[str, str, list[str]]] = []
-    for m in _CALL_RE.finditer(statement):
+    # Outside the literals: a column's comment may mention ``.IsRequired()``.
+    for m in _CALL_RE.finditer(_code(statement)):
         start = m.end()
         depth = 1
         i = start
@@ -365,12 +366,9 @@ def _property(statement: str, line: int, usings: Collection[str]) -> _Property |
         elif method == "HasDefaultValue":
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
-    nullable_type = clr_type.endswith("?")
-    reference = _is_reference(clr_type.rstrip("?"), usings)
-    if nullable_type:
-        required = False
-    elif not reference:
-        # A value type (int, Guid, DateTime, an enum) is never null.
+    # A value type (int, Guid, DateTime, an enum) is required unless it has a
+    # ``?``. EF Core 8 and earlier write a required ``int?`` with IsRequired().
+    if not clr_type.endswith("?") and not _is_reference(clr_type, usings):
         required = True
     return _Property(
         name=name,
@@ -542,6 +540,12 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
     for e in entities.values():
         if roots[e.name] is not e:
             members[roots[e.name].name].append(e)
+    # Entities that may live in another one's rows: their key is a foreign key.
+    parts = {
+        r.dependent
+        for r in snapshot.relationships
+        if r.dependent in entities and r.properties == entities[r.dependent].key
+    }
 
     models: dict[str, ParsedModel] = {}
     columns: dict[str, dict[str, ParsedField]] = {}
@@ -593,6 +597,10 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
             if f is None:
                 # A derived type's column is empty in the other types' rows.
                 if prop.required and e is not table and prop.name not in keys:
+                    prop = _Property(**{**prop.__dict__, "required": False})
+                # On a shared table a row may lack such an entity. EF Core makes its
+                # columns nullable then, also a required ``int?``.
+                if table.name in parts and prop.clr_type.endswith("?"):
                     prop = _Property(**{**prop.__dict__, "required": False})
                 # A key column is never null, whatever its CLR type.
                 if prop.name in keys and not prop.required:
