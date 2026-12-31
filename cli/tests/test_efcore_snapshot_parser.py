@@ -816,10 +816,21 @@ def test_a_required_property_of_a_nullable_type_is_not_null(tmp_path: Path) -> N
         ("Id", False, "NOT NULL"),
         ("Zip", True, ""),
     ]
-    # Edited by hand: the last call counts, not the words in the comment.
-    text = REQUIRED.replace('yet");', 'yet").IsRequired().IsRequired(false);')
-    parking = _fields(_models(_write(tmp_path / "edited", {PATH: text}))["Office"])["Parking"]
-    assert (parking.nullable, parking.args) == (True, "")
+
+
+@pytest.mark.parametrize(("calls", "nullable"), [
+    ('.HasComment("Not .IsRequired() yet").IsRequired().IsRequired(false)', True),
+    ('.HasComment("Not .IsRequired(false)").IsRequired(false).IsRequired(true)', False),
+    (".IsRequired((bool)false)", True),
+    ('.HasComment("""Not ".IsRequired()" yet""")', True),
+    (".HasConversion(v => v.IsRequired(), v => v)", True),
+    ("// .IsRequired()\n", True),
+])
+def test_only_its_own_calls_make_a_property_required(tmp_path: Path, calls: str, nullable: bool) -> None:
+    # EF Core writes none of these, but a snapshot can be edited by hand.
+    text = REQUIRED.replace('.HasComment("Not .IsRequired() yet")', calls)
+    parking = _fields(_models(_write(tmp_path, {PATH: text}))["Office"])["Parking"]
+    assert (parking.nullable, parking.args) == (nullable, "" if nullable else "NOT NULL")
 
 
 def test_a_long_hierarchy_is_read_quickly(tmp_path: Path) -> None:

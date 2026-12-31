@@ -346,28 +346,42 @@ def _is_reference(clr_type: str, usings: Collection[str]) -> bool:
     return namespace is not None and namespace in usings
 
 
+def _is_required(statement: str) -> bool:
+    """Whether the last ``IsRequired`` call of a fluent chain makes the property
+    required. One in a comment, a string or another call's arguments doesn't count."""
+    code = _code(statement)
+    required = False
+    for m in re.finditer(r"\.\s*IsRequired\s*\(([^)]*)\)", code):
+        # Inside another call's arguments, more brackets are open than closed.
+        if code.count("(", 0, m.start()) == code.count(")", 0, m.start()):
+            required = m.group(1).strip() in ("", "true")
+    return required
+
+
 def _property(statement: str, line: int, usings: Collection[str]) -> _Property | None:
     calls = _calls(statement)
     if not calls or calls[0][0] != "Property" or not calls[0][2]:
         return None
     _, clr_type, (name, *_) = calls[0]
     column, column_type, default = name, "", None
-    # The last call counts. Not in the raw text: a comment may mention one too.
-    required_args = re.findall(r"\.\s*IsRequired\s*\(([^)]*)\)", _code(statement))
-    required = bool(required_args) and "false" not in required_args[-1]
+    required = False
     for method, _, args in calls[1:]:
         if method == "HasColumnName" and args:
             column = args[0]
         elif method == "HasColumnType" and args:
             column_type = args[0]
+        elif method == "IsRequired":
+            required = "false" not in statement[statement.find("IsRequired") :].split(")", 1)[0]
         elif method == "HasDefaultValueSql" and args:
             default = args[0]
         elif method == "HasDefaultValue":
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
-    # A value type (int, Guid, DateTime, an enum) is required unless it has a
-    # ``?``. EF Core 8 and earlier write a required ``int?`` with IsRequired().
-    if not clr_type.endswith("?") and not _is_reference(clr_type, usings):
+    if clr_type.endswith("?"):
+        # EF Core 8 and earlier write a required ``int?`` with IsRequired().
+        required = _is_required(statement)
+    elif not _is_reference(clr_type, usings):
+        # A value type (int, Guid, DateTime, an enum) is never null.
         required = True
     return _Property(
         name=name,
