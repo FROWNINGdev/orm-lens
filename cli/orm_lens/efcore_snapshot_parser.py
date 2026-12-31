@@ -147,8 +147,8 @@ _NOT_CODE_RE = re.compile(r"//|/\*|[\"']")
 
 def _code(text: str) -> str:
     """``text`` with its comments and string and character literals blanked
-    out (same length, line breaks kept), so a ``using`` line or a call inside
-    one is not read as code."""
+    out (same length, line breaks kept), so a ``using`` line inside one is
+    not read as a directive."""
     parts: list[str] = []
     end = 0
     m = _NOT_CODE_RE.search(text)
@@ -223,8 +223,7 @@ def _calls(statement: str) -> list[tuple[str, str, list[str]]]:
     fluent chain, in order. Only the string literals of the top level of each
     argument list are kept, so a nested lambda's strings stay out."""
     out: list[tuple[str, str, list[str]]] = []
-    # Outside the literals: a column's comment may mention ``.IsRequired()``.
-    for m in _CALL_RE.finditer(_code(statement)):
+    for m in _CALL_RE.finditer(statement):
         start = m.end()
         depth = 1
         i = start
@@ -353,14 +352,14 @@ def _property(statement: str, line: int, usings: Collection[str]) -> _Property |
         return None
     _, clr_type, (name, *_) = calls[0]
     column, column_type, default = name, "", None
-    required = False
+    # The last call counts. Not in the raw text: a comment may mention one too.
+    required_args = re.findall(r"\.\s*IsRequired\s*\(([^)]*)\)", _code(statement))
+    required = bool(required_args) and "false" not in required_args[-1]
     for method, _, args in calls[1:]:
         if method == "HasColumnName" and args:
             column = args[0]
         elif method == "HasColumnType" and args:
             column_type = args[0]
-        elif method == "IsRequired":
-            required = "false" not in statement[statement.find("IsRequired") :].split(")", 1)[0]
         elif method == "HasDefaultValueSql" and args:
             default = args[0]
         elif method == "HasDefaultValue":

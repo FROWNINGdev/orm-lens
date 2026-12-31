@@ -816,6 +816,10 @@ def test_a_required_property_of_a_nullable_type_is_not_null(tmp_path: Path) -> N
         ("Id", False, "NOT NULL"),
         ("Zip", True, ""),
     ]
+    # Edited by hand: the last call counts, not the words in the comment.
+    text = REQUIRED.replace('yet");', 'yet").IsRequired().IsRequired(false);')
+    parking = _fields(_models(_write(tmp_path / "edited", {PATH: text}))["Office"])["Parking"]
+    assert (parking.nullable, parking.args) == (True, "")
 
 
 def test_a_long_hierarchy_is_read_quickly(tmp_path: Path) -> None:
