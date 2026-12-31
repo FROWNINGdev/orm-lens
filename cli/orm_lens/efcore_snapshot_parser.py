@@ -346,6 +346,18 @@ def _is_reference(clr_type: str, usings: Collection[str]) -> bool:
     return namespace is not None and namespace in usings
 
 
+def _is_required(statement: str) -> bool:
+    """Whether the last ``IsRequired`` call of a fluent chain makes the property
+    required. One in a comment, a string or another call's arguments doesn't count."""
+    code = _code(statement)
+    required = False
+    for m in re.finditer(r"\.\s*IsRequired\s*\(([^)]*)\)", code):
+        # Inside another call's arguments, more brackets are open than closed.
+        if code.count("(", 0, m.start()) == code.count(")", 0, m.start()):
+            required = m.group(1).strip() in ("", "true")
+    return required
+
+
 def _property(statement: str, line: int, usings: Collection[str]) -> _Property | None:
     calls = _calls(statement)
     if not calls or calls[0][0] != "Property" or not calls[0][2]:
@@ -365,11 +377,10 @@ def _property(statement: str, line: int, usings: Collection[str]) -> _Property |
         elif method == "HasDefaultValue":
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
-    nullable_type = clr_type.endswith("?")
-    reference = _is_reference(clr_type.rstrip("?"), usings)
-    if nullable_type:
-        required = False
-    elif not reference:
+    if clr_type.endswith("?"):
+        # EF Core 8 and earlier write a required ``int?`` with IsRequired().
+        required = _is_required(statement)
+    elif not _is_reference(clr_type, usings):
         # A value type (int, Guid, DateTime, an enum) is never null.
         required = True
     return _Property(
@@ -542,6 +553,12 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
     for e in entities.values():
         if roots[e.name] is not e:
             members[roots[e.name].name].append(e)
+    # Entities that may live in another one's rows: their key is a foreign key.
+    parts = {
+        r.dependent
+        for r in snapshot.relationships
+        if r.dependent in entities and r.properties == entities[r.dependent].key
+    }
 
     models: dict[str, ParsedModel] = {}
     columns: dict[str, dict[str, ParsedField]] = {}
@@ -593,6 +610,10 @@ def build_models(snapshot: _Snapshot, app_name: str) -> list[ParsedModel]:
             if f is None:
                 # A derived type's column is empty in the other types' rows.
                 if prop.required and e is not table and prop.name not in keys:
+                    prop = _Property(**{**prop.__dict__, "required": False})
+                # On a shared table a row may lack such an entity. EF Core makes its
+                # columns nullable then, also a required ``int?``.
+                if table.name in parts and prop.clr_type.endswith("?"):
                     prop = _Property(**{**prop.__dict__, "required": False})
                 # A key column is never null, whatever its CLR type.
                 if prop.name in keys and not prop.required:
