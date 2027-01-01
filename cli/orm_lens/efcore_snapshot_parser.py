@@ -50,14 +50,24 @@ _ON_DELETE = {
 }
 #: CLR types that are reference types, so optional unless ``IsRequired()``.
 _REFERENCE_TYPES = frozenset({"string", "byte[]", "object"})
-#: Common classes that Npgsql, NetTopologySuite and pgvector map to a column,
-#: so reference types too.
+#: Common classes that EF Core providers and their plugins map to a column
+#: (Npgsql, SQL Server, NetTopologySuite, NodaTime, Json.NET, pgvector), so
+#: reference types too.
 _PROVIDER_CLASSES = frozenset(
     {
         "System.Collections.BitArray",
         "System.Net.IPAddress",
         "System.Net.NetworkInformation.PhysicalAddress",
         "System.Text.Json.JsonDocument",
+        "System.Text.Json.Nodes.JsonArray",
+        "System.Text.Json.Nodes.JsonNode",
+        "System.Text.Json.Nodes.JsonObject",
+        "Microsoft.EntityFrameworkCore.HierarchyId",
+        "Newtonsoft.Json.Linq.JArray",
+        "Newtonsoft.Json.Linq.JObject",
+        "Newtonsoft.Json.Linq.JToken",
+        "NodaTime.DateInterval",
+        "NodaTime.Period",
         "NpgsqlTypes.NpgsqlTsQuery",
         "NpgsqlTypes.NpgsqlTsVector",
         "NetTopologySuite.Geometries.Geometry",
@@ -78,6 +88,23 @@ _PROVIDER_CLASSES = frozenset(
 #: property. So an enum that shares a short name (``App.Point``, or ``Point``
 #: under ``using App;``) stays a value type.
 _PROVIDER_NAMESPACES = {n.rsplit(".", 1)[1]: n.rsplit(".", 1)[0] for n in _PROVIDER_CLASSES}
+_JSON = ("json", "jsonb")
+#: What the JSON, NodaTime and HierarchyId classes are stored as. An app's own
+#: PostgreSQL enum can have the same name: EF Core writes ``Period`` for both and
+#: imports both namespaces, and then the column type tells them apart. It can't
+#: for an own type that is stored as JSON as well.
+#: EF Core 8 and later write ``SqlHierarchyId``, a struct, for ``HierarchyId``.
+_COLUMN_TYPES = {
+    "DateInterval": ("daterange",),
+    "HierarchyId": ("hierarchyid",),
+    "JArray": _JSON,
+    "JObject": _JSON,
+    "JToken": _JSON,
+    "JsonArray": _JSON,
+    "JsonNode": _JSON,
+    "JsonObject": _JSON,
+    "Period": ("interval",),
+}
 #: Generic types that are structs: Npgsql's ranges, ``cidr`` before Npgsql 8
 #: (``ValueTuple<IPAddress, int>``) and SQL Server's ``SqlVector<float>``.
 #: Any other generic type (``List<string>``, ``Dictionary<string, string>``) is
@@ -329,7 +356,7 @@ class _Snapshot:
     relationships: list[_Relationship]
 
 
-def _is_reference(clr_type: str, usings: Collection[str]) -> bool:
+def _is_reference(clr_type: str, column_type: str, usings: Collection[str]) -> bool:
     """Whether ``clr_type`` (without ``?``) is an array or a class. A value
     type (``int``, an enum such as ``App.Status``, ``NpgsqlRange<int>``) is
     never null without ``?``. ``usings`` are the namespaces the snapshot
@@ -340,10 +367,14 @@ def _is_reference(clr_type: str, usings: Collection[str]) -> bool:
     name = name.strip()
     if generic:
         return name.rsplit(".", 1)[-1] not in _GENERIC_STRUCTS
-    if name in _REFERENCE_TYPES or name in _PROVIDER_CLASSES:
+    if name in _REFERENCE_TYPES:
         return True
-    namespace = _PROVIDER_NAMESPACES.get(name)
-    return namespace is not None and namespace in usings
+    if name not in _PROVIDER_CLASSES and _PROVIDER_NAMESPACES.get(name) not in usings:
+        return False
+    short = name.rsplit(".", 1)[-1]
+    # ``interval (3)`` and ``INTERVAL`` are intervals too.
+    stored_as = column_type.partition("(")[0].strip().lower()
+    return short not in _COLUMN_TYPES or stored_as in _COLUMN_TYPES[short]
 
 
 def _property(statement: str, line: int, usings: Collection[str]) -> _Property | None:
@@ -366,7 +397,7 @@ def _property(statement: str, line: int, usings: Collection[str]) -> _Property |
             m = re.search(r"HasDefaultValue\s*\((.*?)\)\s*(?:\.|$)", statement, re.S)
             default = m.group(1).strip() if m else None
     nullable_type = clr_type.endswith("?")
-    reference = _is_reference(clr_type.rstrip("?"), usings)
+    reference = _is_reference(clr_type.rstrip("?"), column_type, usings)
     if nullable_type:
         required = False
     elif not reference:
